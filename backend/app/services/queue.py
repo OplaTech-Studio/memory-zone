@@ -1,0 +1,131 @@
+"""The ingestion queue: a table in the app database, drained by in-process worker threads.
+
+Replaces the Kafka topics of the multi-tenant build. One process, one user — a broker would be
+a second service to run for no gain. A row is the durable copy of a job and is deleted only
+after the job reached a conclusion (see app/worker.py), so a restart mid-job reruns it rather
+than losing it; the ``attempts`` count in ``ingestion_jobs`` bounds that loop.
+
+Within a project, rows are consumed in insertion order and never two at a time, which keeps a
+project's jobs ordered: a knowledge-base document's removal lands before the chunks replacing
+it. Different projects run concurrently (see INGEST_CONCURRENCY in app/worker.py), so one
+project's long document does not hold up another project's memory.
+"""
+
+import asyncio
+import datetime
+import json
+import logging
+import threading
+
+from app.models.database import DBQueueItem, SessionLocal
+
+logger = logging.getLogger(__name__)
+
+INGEST = "ingest"
+COMMUNITIES = "communities"
+KB_DELETE = "kb_delete"
+
+# Set on every insert so an idle worker wakes immediately instead of on its next poll.
+wake = {INGEST: threading.Event(), COMMUNITIES: threading.Event()}
+
+
+def topic_for(kind: str) -> str:
+    """Communities get their own worker: a rebuild can run for half an hour, and ingest jobs
+    must not wait behind it. ``kb_delete`` rides with ingest so it stays ordered against the
+    chunks of the same document."""
+    return COMMUNITIES if kind == COMMUNITIES else INGEST
+
+
+def encode(payload: dict) -> str:
+    """JSON, with every datetime converted — a retry re-encodes a payload ``decode`` already
+    turned back into datetimes."""
+    return json.dumps(
+        {k: v.isoformat() if isinstance(v, datetime.datetime) else v for k, v in payload.items()}
+    )
+
+
+def decode(raw: str) -> dict:
+    body = json.loads(raw)
+    for key in ("reference_time", "produced_at"):
+        if body.get(key):
+            body[key] = datetime.datetime.fromisoformat(body[key])
+    return body
+
+
+def enqueue(payload: dict) -> None:
+    """Append one job. Sync — callers on an event loop go through ``publish``."""
+    topic = topic_for(payload["kind"])
+    db = SessionLocal()
+    try:
+        db.add(
+            DBQueueItem(
+                topic=topic,
+                payload=encode(payload),
+                project_id=payload.get("project_id"),
+                job_id=payload.get("job_id"),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    wake[topic].set()
+
+
+async def publish(payload: dict) -> None:
+    """Queue one job. Returns once the row is committed, so a 200 means the job is durable."""
+    payload = dict(payload)
+    payload.setdefault("attempts", 0)
+    payload.setdefault("produced_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    await asyncio.to_thread(enqueue, payload)
+
+
+def next_item(
+    topic: str,
+    busy_projects: frozenset[str] = frozenset(),
+    running_ids: frozenset[int] = frozenset(),
+) -> tuple[int, dict] | None:
+    """The oldest job on ``topic`` whose project is not in ``busy_projects`` and that is not
+    already running, or None. Skipping a busy project's rows, rather than taking a later row of
+    it, is what keeps each project's jobs in order. An undecodable row is dropped and logged —
+    it can never become readable, and leaving it would block the topic forever."""
+    db = SessionLocal()
+    try:
+        while True:
+            query = db.query(DBQueueItem).filter(DBQueueItem.topic == topic)
+            if busy_projects:
+                query = query.filter(
+                    (DBQueueItem.project_id.is_(None))
+                    | (DBQueueItem.project_id.notin_(busy_projects))
+                )
+            if running_ids:
+                query = query.filter(DBQueueItem.id.notin_(running_ids))
+            row = query.order_by(DBQueueItem.id).first()
+            if row is None:
+                return None
+            try:
+                return row.id, decode(row.payload)
+            except Exception:
+                logger.exception("Dropping undecodable queue row %s", row.id)
+                db.delete(row)
+                db.commit()
+    finally:
+        db.close()
+
+
+def is_queued(job_id: str) -> bool:
+    db = SessionLocal()
+    try:
+        return (
+            db.query(DBQueueItem.id).filter(DBQueueItem.job_id == job_id).first() is not None
+        )
+    finally:
+        db.close()
+
+
+def delete_item(item_id: int) -> None:
+    db = SessionLocal()
+    try:
+        db.query(DBQueueItem).filter(DBQueueItem.id == item_id).delete()
+        db.commit()
+    finally:
+        db.close()

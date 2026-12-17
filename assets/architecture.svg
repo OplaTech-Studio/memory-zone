@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 900" width="1300" height="900">
+<title>Memory Zone architecture</title><desc>Clients reach one app container over MCP and REST. The container holds the MCP endpoint, the REST API, the memory and code index services and an embedded SQLite database; Neo4j and an OpenAI-compatible model endpoint sit outside it.</desc>
+<defs><marker id="arr" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#a1a1aa"/></marker></defs>
+<rect width="1300" height="900" fill="#09090b"/>
+<rect x="60" y="270" width="1180" height="400" rx="14" fill="#0c0c0e" stroke="#52525b" stroke-width="1.2" stroke-dasharray="6 5"/>
+<text x="1216" y="296" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="end" letter-spacing="1.6">APP CONTAINER  :8080</text>
+<path d="M240,220 L240,314" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M600,220 L600,314" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M880,220 L880,314" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M380,361 L458,361" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M520,406 L520,474" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M800,406 L800,474" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M280,596 L280,746" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M700,596 L700,746" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M1040,596 L1040,730" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M480,596 L480,636 L692,636 A8,8 0 0 1 708,636 L960,636 L960,730" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="60" y="58" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="24" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Memory Zone architecture</text>
+<text x="60" y="86" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">One application process and one Neo4j instance. Every client goes through the same REST API.</text>
+<text x="100" y="128" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="start" letter-spacing="1.6">CLIENTS</text>
+<rect x="100" y="140" width="280" height="80" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="120" y="173" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">MCP clients</text>
+<text x="120" y="194" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Claude Code, Cursor, Codex CLI</text>
+<rect x="460" y="140" width="280" height="80" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="480" y="173" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">kode CLI</text>
+<text x="480" y="194" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Code sync and fact mirror</text>
+<rect x="820" y="140" width="280" height="80" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="840" y="173" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Web dashboard</text>
+<text x="840" y="194" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Graph, facts, KB, code search</text>
+<rect x="100" y="316" width="280" height="90" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<text x="120" y="349" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">MCP endpoint  /mcp</text>
+<text x="120" y="370" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Bearer key guard</text>
+<text x="120" y="391" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">9 async tools, stateless</text>
+<rect x="460" y="316" width="500" height="90" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<text x="480" y="349" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">REST API</text>
+<text x="480" y="370" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">FastAPI, JWT session or API key</text>
+<text x="480" y="391" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Also serves the dashboard's static files</text>
+<rect x="1020" y="316" width="180" height="90" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="1040" y="349" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">SQLite (WAL)</text>
+<text x="1040" y="370" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Metadata, job queue,</text>
+<text x="1040" y="391" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">manifests, fact log</text>
+<rect x="100" y="476" width="460" height="120" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="120" y="509" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Memory and ingestion</text>
+<text x="120" y="530" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Handlers queue jobs; worker threads run Graphiti</text>
+<text x="120" y="551" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">extraction, in order within each project</text>
+<text x="120" y="573" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">token-budgeted context, fact change log</text>
+<rect x="640" y="476" width="560" height="120" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="660" y="509" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Code index</text>
+<text x="660" y="530" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Diff, sync, hybrid BM25 + vector search</text>
+<text x="660" y="551" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">SHA-256 vector reuse, secret-path filter</text>
+<text x="660" y="573" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">one lock per (repo_key, tree_id)</text>
+<rect x="100" y="732" width="700" height="130" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<rect x="120" y="748" width="320" height="74" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<text x="140" y="781" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Temporal graph</text>
+<text x="140" y="802" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Partition: group_id</text>
+<rect x="480" y="748" width="300" height="74" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<text x="500" y="781" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Code chunks</text>
+<text x="500" y="802" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Partition: (repo_key, tree_id)</text>
+<text x="120" y="846" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Neo4j 5.26+</text>
+<text x="212" y="846" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">own container, neo4j_data volume</text>
+<rect x="880" y="732" width="320" height="130" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="900" y="765" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Model endpoint</text>
+<text x="900" y="786" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Any OpenAI-compatible API</text>
+<text x="900" y="807" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Chat model and embedder</text>
+<text x="900" y="829" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">OpenAI, vLLM, Ollama, ...</text>
+<rect x="180.5" y="235" width="119.0" height="20" rx="4" fill="#09090b"/>
+<text x="240" y="250" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">Streamable HTTP</text>
+<rect x="544.0" y="235" width="112.0" height="20" rx="4" fill="#09090b"/>
+<text x="600" y="250" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">REST + API key</text>
+<rect x="855.5" y="235" width="49.0" height="20" rx="4" fill="#09090b"/>
+<text x="880" y="250" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">HTTPS</text>
+<rect x="385.0" y="329" width="70.0" height="20" rx="4" fill="#09090b"/>
+<text x="420" y="344" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">loopback</text>
+<rect x="474.5" y="429" width="91.0" height="20" rx="4" fill="#09090b"/>
+<text x="520" y="444" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">/memory /kb</text>
+<rect x="775.5" y="429" width="49.0" height="20" rx="4" fill="#09090b"/>
+<text x="800" y="444" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">/code</text>
+<rect x="234.5" y="689" width="91.0" height="20" rx="4" fill="#09090b"/>
+<text x="280" y="704" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">read, write</text>
+<rect x="651.0" y="689" width="98.0" height="20" rx="4" fill="#09090b"/>
+<text x="700" y="704" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">BM25, vector</text>
+<rect x="1015.5" y="689" width="49.0" height="20" rx="4" fill="#09090b"/>
+<text x="1040" y="704" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">embed</text>
+<rect x="779.0" y="625" width="112.0" height="20" rx="4" fill="#09090b"/>
+<text x="835" y="640" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#d4d4d8" font-weight="400" text-anchor="middle" letter-spacing="0">extract, embed</text>
+</svg>

@@ -1,0 +1,136 @@
+"""Authentication endpoint — /auth/login for the single admin account."""
+
+import datetime
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session
+
+from app.auth import create_access_token, verify_password
+from app.config import settings
+from app.dependencies import get_db
+from app.models.database import DBLoginAttempt, DBUser
+from app.models.schemas import LoginRequest, Token
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+# Failed-login budget per (client ip, username), stored in the database so it survives a
+# restart. Only failures are stored; a success clears the caller's rows.
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort client address.
+
+    Behind the TLS proxy, request.client.host is the proxy unless uvicorn is started with
+    proxy_headers and a trusted forwarded-for list — run.py sets proxy_headers, so this is the
+    real client there. Falls back to the literal peer, which is still better than one global
+    bucket: worst case the limit applies per-proxy rather than per-client, and the limiter
+    degrades to coarse instead of absent.
+    """
+    return request.client.host if request.client else "unknown"
+
+
+def _window_start() -> datetime.datetime:
+    """Oldest timestamp still inside the window. Naive UTC, matching the column."""
+    return datetime.datetime.utcnow() - datetime.timedelta(
+        seconds=settings.login_window_seconds
+    )
+
+
+def _check_rate_limit(db: Session, ip: str, username: str) -> None:
+    """Raise 429 when this (ip, username) pair has failed too often in the window."""
+    if settings.login_max_attempts <= 0:  # 0 disables the limiter
+        return
+    cutoff = _window_start()
+    # Prune every bucket, not just this one — otherwise a spray across usernames grows the
+    # table without bound and nothing ever cleans it up. Cheap: the table only ever holds
+    # recent failures.
+    db.query(DBLoginAttempt).filter(DBLoginAttempt.created_at < cutoff).delete(
+        synchronize_session=False
+    )
+    # One query for both the count and the oldest attempt, which is what Retry-After needs.
+    # At most login_max_attempts rows come back by construction.
+    recent = (
+        db.query(DBLoginAttempt)
+        .filter(
+            DBLoginAttempt.ip == ip,
+            DBLoginAttempt.username == username,
+            DBLoginAttempt.created_at >= cutoff,
+        )
+        .order_by(DBLoginAttempt.created_at)
+        .all()
+    )
+    # Commit the prune whether or not this request is throttled: raising below would otherwise
+    # roll it back, and the pruning would never stick on a bucket that keeps failing.
+    db.commit()
+    if len(recent) >= settings.login_max_attempts:
+        elapsed = (datetime.datetime.utcnow() - recent[0].created_at).total_seconds()
+        retry_after = int(settings.login_window_seconds - elapsed) + 1
+        logger.warning(
+            "Login rate limit hit for %r from %s (%d failures in %ds)",
+            username, ip, len(recent), settings.login_window_seconds,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Try again later.",
+            headers={"Retry-After": str(max(retry_after, 1))},
+        )
+
+
+def _record_failure(db: Session, ip: str, username: str) -> None:
+    db.add(DBLoginAttempt(ip=ip, username=username))
+    db.commit()
+
+
+def _clear_failures(db: Session, ip: str, username: str) -> None:
+    """A success clears the budget, so someone who mistypes twice and then gets it right is not
+    left one attempt from a lockout for the rest of the window."""
+    db.query(DBLoginAttempt).filter(
+        DBLoginAttempt.ip == ip, DBLoginAttempt.username == username
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+@router.post("/login", response_model=Token)
+def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    """Authenticate username & password, returning JWT token with role info.
+
+    Deliberately sync, not async: verify_password runs bcrypt, which is CPU-bound by design
+    and takes on the order of 100ms. In an async handler that blocks the event loop for the
+    whole duration, stalling every other request in flight. Declared sync, FastAPI runs it in
+    the worker threadpool instead, where blocking is what threads are for.
+
+    Rate limited on failures only. That bcrypt cost is also the reason the limit matters twice
+    over: unlimited guessing is both a credential risk and a cheap way to saturate the
+    threadpool, since every attempt occupies a worker for ~100ms whether or not it succeeds.
+    """
+    ip = _client_ip(request)
+    _check_rate_limit(db, ip, req.username)
+
+    user = db.query(DBUser).filter(DBUser.username == req.username).first()
+    if user is None or not verify_password(req.password, user.hashed_password):
+        # Recorded after the check, so the Nth failure is what trips the (N+1)th attempt.
+        _record_failure(db, ip, req.username)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+        )
+
+    _clear_failures(db, ip, req.username)
+
+    # Issue JWT token containing username, ID, and role in claims
+    token_data = {
+        "sub": user.username,
+        "user_id": user.id,
+        "role": user.role,
+    }
+    access_token = create_access_token(data=token_data)
+
+    return Token(
+        access_token=access_token,
+        token_type="bearer",
+        role=user.role,
+        username=user.username,
+    )

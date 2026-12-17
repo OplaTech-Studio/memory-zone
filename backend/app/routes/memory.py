@@ -1,0 +1,1212 @@
+import copy
+import hashlib
+import logging
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import anyio.to_thread
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from graphiti_core import Graphiti
+from graphiti_core.search.search_config_recipes import COMBINED_HYBRID_SEARCH_RRF
+from graphiti_core.search.search_filters import (
+    ComparisonOperator,
+    DateFilter,
+    SearchFilters,
+)
+from graphiti_core.prompts.prompt_helpers import to_prompt_json
+from sqlalchemy.orm import Session
+
+from app.auth import verify_caller
+from app.config import settings
+from app.dependencies import get_db, get_graphiti
+from app.groups import enforce_scope, memory_group_id, resolve_group_ids, scope_error
+from app.models.database import DBIngestionJob, DBKbDocument, DBUser, SessionLocal
+from app.models.schemas import (
+    AddMessageRequest,
+    KbDiffRequest,
+    KbEditRequest,
+    RetrieveContextRequest,
+)
+from app.services.kb import DOC_SAGA_PREFIX, chunk, parse_document, saga_for, slugify
+from app.services.queue import INGEST, KB_DELETE, is_queued, publish
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["Memory"])
+
+
+def _record_retrieval(project_id: str, token_estimate: int) -> None:
+    """Accumulate this project's real retrieval size, for /admin/metrics' savings estimate.
+
+    Blocking DB call — dispatched to a worker thread by the caller, since get_context runs on
+    the event loop.
+    """
+    from app.models.database import DBRetrievalStats, SessionLocal
+
+    db = SessionLocal()
+    try:
+        row = db.query(DBRetrievalStats).filter(DBRetrievalStats.project_id == project_id).first()
+        if row is None:
+            row = DBRetrievalStats(project_id=project_id, calls=0, total_tokens=0)
+            db.add(row)
+        row.calls += 1
+        row.total_tokens += max(0, token_estimate)
+        db.commit()
+    except Exception:
+        logger.exception("Failed to record retrieval size for project %s", project_id)
+    finally:
+        db.close()
+
+
+def _parse_bounds(
+    start_date: str | None, end_date: str | None
+) -> tuple[datetime | None, datetime | None]:
+    """Parse the ISO range into (lower, upper), dropping anything unparseable.
+
+    Naive input is read as UTC. Graph timestamps come back timezone-aware, and comparing the
+    two kinds raises TypeError — a 500 on a request whose only sin was ``2026-03-01``.
+    """
+    parsed: list[datetime | None] = []
+    for raw in (start_date, end_date):
+        if not raw:
+            parsed.append(None)
+            continue
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("Ignoring invalid date filter: %s", raw)
+            parsed.append(None)
+            continue
+        parsed.append(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+    return parsed[0], parsed[1]
+
+
+def _build_search_filter(start_date: str | None, end_date: str | None) -> SearchFilters | None:
+    """Build a SearchFilters constraining ``valid_at`` to the given ISO date range, or None.
+
+    Only edges are actually constrained by this — see ``_apply_date_scope``.
+    """
+    lo, hi = _parse_bounds(start_date, end_date)
+    date_filters = [
+        DateFilter(date=dt, comparison_operator=op)
+        for dt, op in (
+            (lo, ComparisonOperator.greater_than_equal),
+            (hi, ComparisonOperator.less_than_equal),
+        )
+        if dt is not None
+    ]
+    return SearchFilters(valid_at=[date_filters]) if date_filters else None
+
+
+_AUTHOR_PREFIX = "Added by developer: "
+
+
+async def _fact_authors(graphiti, edges: list, project_id: str) -> dict[str, list[str]]:
+    """Map each edge uuid to the people whose messages the fact was extracted from.
+
+    An edge stores the uuids of the episodes it came from, and every episode this service
+    ingests records its writer in ``source_description`` (see memory_service). So authorship of
+    a fact is already in the graph — it has simply never been shown anywhere except the
+    per-edge lineage endpoint, which you have to already know a uuid to call.
+
+    One batched lookup for every episode across every edge, not one per edge: this runs on the
+    read path that agents call constantly, and a query per fact would put N round trips on the
+    event loop for a single request.
+
+    Scoped like lineage is, and for the same reason: the uuid list lives on the edge, so it is
+    only as trustworthy as whatever wrote it. An episode that resolves outside this project is
+    dropped rather than attributed.
+    """
+    wanted = {uuid for e in edges for uuid in (getattr(e, "episodes", None) or [])}
+    if not wanted:
+        return {}
+    episodes = enforce_scope(
+        await graphiti.nodes.episode.get_by_uuids(list(wanted)), project_id, "fact attribution"
+    )
+    by_uuid: dict[str, str] = {}
+    for ep in episodes:
+        desc = getattr(ep, "source_description", "") or ""
+        # Fall back to the raw description rather than dropping the row: an episode written by
+        # an older version of this service, or injected by hand, still came from someone.
+        by_uuid[ep.uuid] = desc[len(_AUTHOR_PREFIX):] if desc.startswith(_AUTHOR_PREFIX) else desc
+    out: dict[str, list[str]] = {}
+    for e in edges:
+        names = sorted({by_uuid[u] for u in (getattr(e, "episodes", None) or []) if u in by_uuid})
+        if names:
+            out[e.uuid] = names
+    return out
+
+
+def _render_context(facts: list, entities: list, episodes: list) -> str:
+    """The block itself. Section names and order match what callers' prompts already expect."""
+    return f"""
+    FACTS and ENTITIES represent relevant context to the current conversation.
+
+    These are the most relevant facts and their valid and invalid dates. Facts are considered
+    valid between their valid_at and invalid_at dates. Facts with an invalid_at date of
+    "Present" are considered valid. contributed_by names the teammates whose messages the fact
+    was extracted from.
+    <FACTS>
+            {to_prompt_json(facts)}
+    </FACTS>
+    <ENTITIES>
+            {to_prompt_json(entities)}
+    </ENTITIES>
+    <EPISODES>
+            {to_prompt_json(episodes)}
+    </EPISODES>
+"""
+
+
+def _estimate_tokens(text: str) -> int:
+    """Token estimate without a tokenizer, erring high so a ``max_tokens`` budget holds.
+
+    ASCII text runs about four characters per token in every common tokenizer. Characters
+    outside ASCII do not: a Vietnamese syllable with its diacritics, or a CJK character, is
+    commonly one token or more on its own. Counting them at 1/4 (the previous estimate) made a
+    Vietnamese context block come out far larger than the budget it was cut to. Here each
+    non-ASCII character counts as a whole token and ASCII as a quarter; English estimates are
+    unchanged, and other scripts are overestimated rather than under.
+    """
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - non_ascii
+    return (ascii_chars + 3) // 4 + non_ascii
+
+
+def _assemble_context(
+    results, authors: dict[str, list[str]], max_tokens: int | None
+) -> tuple[str, dict]:
+    """Build the block an agent injects, bounded to ``max_tokens``. Returns (block, report).
+
+    Replaces graphiti's ``search_results_to_context_string``, which emits facts as
+    ``{fact, valid_at, invalid_at}`` — nowhere to put an author, and all-or-nothing about size.
+
+    Two things it adds, and both need per-item control, which is why the helper had to be
+    replaced rather than wrapped:
+
+    *Attribution.* Facts carry ``contributed_by``; entities deliberately do not. A fact comes
+    from specific episodes, while an entity summary is synthesised across everything that ever
+    mentioned it, so crediting one person for it would be a guess dressed as provenance.
+    Episodes already carry their own author in ``source_description``.
+
+    *A bound.* ``num_results`` caps how many items come back, not how long they are, and
+    ``<EPISODES>`` prints the ingested message verbatim — so one long ``add_memory`` call made
+    every later read of that project expensive, with no way for a caller to know in advance what
+    injecting memory would cost them. A count is not a budget.
+
+    Dropped tail-first, and by section in the order episodes, entities, facts. Search already
+    ranked each list, so the tail is the least relevant. Episodes go first because they are the
+    bulkiest and the most redundant — facts are extracted *from* them — and facts go last
+    because they are the highest value per token and the only section carrying dates and
+    authorship.
+
+    Whole items are dropped, never truncated mid-content: half a sentence of someone's memory
+    presented as context is worse than its absence, and a model cannot tell it was cut. So a
+    single episode larger than the whole budget costs every episode, which is the right trade.
+
+    The final string is measured, not predicted: item costs are estimated to choose what fits,
+    then the rendered block is re-measured and one more item dropped until it really is under
+    budget. Estimating alone would make the bound approximate, and an approximate cap is not a
+    guarantee anyone can build on.
+
+    No COMMUNITIES section — excluded upstream (see get_context), because a cluster summary
+    cannot be attributed to any single subject.
+    """
+    facts = [
+        {
+            "fact": e.fact,
+            "valid_at": str(e.valid_at),
+            "invalid_at": str(e.invalid_at or "Present"),
+            # A reader — human or model — can see the answer came from a teammate, which is
+            # what makes writing memory feel worth doing.
+            "contributed_by": authors.get(e.uuid, []),
+        }
+        for e in results.edges
+    ]
+    entities = [{"entity_name": n.name, "summary": n.summary} for n in results.nodes]
+    episodes = [
+        {"source_description": ep.source_description, "content": ep.content}
+        for ep in results.episodes
+    ]
+    offered = {"facts": len(facts), "entities": len(entities), "episodes": len(episodes)}
+
+    if not max_tokens or max_tokens <= 0:
+        block = _render_context(facts, entities, episodes)
+        return block, {
+            "max_tokens": None, "truncated": False, "dropped": {},
+            "kept": offered, "offered": offered,
+        }
+
+    # Drop order: bulkiest and most redundant section first, tail of each list first.
+    sections = {"facts": facts, "entities": entities, "episodes": episodes}
+    for name in ("episodes", "entities", "facts"):
+        while _estimate_tokens(_render_context(facts, entities, episodes)) > max_tokens and sections[name]:
+            sections[name].pop()
+    kept = {"facts": len(facts), "entities": len(entities), "episodes": len(episodes)}
+    dropped = {k: offered[k] - kept[k] for k in offered if offered[k] != kept[k]}
+
+    if not any(kept.values()):
+        # Either way the block is returned empty rather than as a well-formed shell: the wrapper
+        # — preamble plus tags plus empty arrays — costs about 110 tokens on its own, and
+        # charging a caller for those to be told nothing is worse than answering nothing. An
+        # empty string costs zero and reads correctly at the call site (`if context:`).
+        #
+        # But the two reasons for it are different claims and must not be conflated. Nothing
+        # offered means the search simply found nothing — an ordinary, common answer that is
+        # neither a warning nor something a bigger budget would fix. Items offered and none kept
+        # means the budget was too small to fit even one, which IS worth saying, because
+        # otherwise a caller cannot tell "this project has no memory yet" from "your cap hid all
+        # of it". Reporting the first as the second told every reader of an empty project to go
+        # and raise their budget, and logged a warning on each read for good measure.
+        too_small = any(offered.values())
+        if too_small:
+            logger.warning(
+                "Context budget %d left no room for any of %d matching item(s) (the empty block "
+                "alone costs ~%d); returning nothing. Raise max_tokens or CONTEXT_MAX_TOKENS.",
+                max_tokens, sum(offered.values()), _estimate_tokens(_render_context([], [], [])),
+            )
+        return "", {
+            "max_tokens": max_tokens, "truncated": too_small, "dropped": dropped,
+            "kept": kept, "offered": offered, "budget_too_small": too_small,
+        }
+
+    block = _render_context(facts, entities, episodes)
+    return block, {
+        "max_tokens": max_tokens,
+        "truncated": bool(dropped),
+        "dropped": dropped,
+        "kept": kept,
+        "offered": offered,
+        "budget_too_small": False,
+    }
+
+
+def _apply_date_scope(results, start_date: str | None, end_date: str | None) -> bool:
+    """Make a date-range request mean the same thing for every result type. Returns whether
+    a range was applied.
+
+    Graphiti honours ``SearchFilters.valid_at`` on edges only. Its node filter builder handles
+    labels and nothing else, its episode search names the parameter ``_search_filter`` and
+    never reads it, and community search is not passed a filter at all. So a request for one
+    month returned that month's facts alongside entities and episodes from any time — and in
+    /memory/context all of it is assembled into one block with no dates attached, so the caller
+    cannot see which rows honoured the range. Worse than a wrong answer: a confidently
+    mistimed one, on the very axis this service exists to get right.
+
+    Episodes carry ``valid_at``, so they are filtered here. Entities do not have a validity
+    interval at all — only ``created_at``, which is when the graph first heard of them, not
+    when anything about them was true — so a range cannot be honoured for them and they are
+    dropped rather than silently passed through as current. A dated question is a question
+    about facts; ``<FACTS>`` is the section that can answer it.
+    """
+    lo, hi = _parse_bounds(start_date, end_date)
+    if lo is None and hi is None:
+        return False
+
+    def in_range(dt: datetime | None) -> bool:
+        if dt is None:
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (lo is None or dt >= lo) and (hi is None or dt <= hi)
+
+    results.episodes = [ep for ep in results.episodes if in_range(getattr(ep, "valid_at", None))]
+    results.nodes = []
+    return True
+
+
+def _check_scope(project_id: str, agent_id: str | None) -> None:
+    """Reject ids Graphiti will refuse, with a message that names the offending field.
+
+    Covers projects created before this was validated at creation time — those ids cannot be
+    repaired, so the useful thing is to say so plainly instead of raising a 500 from inside
+    graphiti's search on every call.
+    """
+    for value, field in ((project_id, "project_id"), (agent_id, "agent_id")):
+        if value is None:
+            continue
+        if problem := scope_error(value, field):
+            raise HTTPException(status_code=400, detail=problem)
+
+
+def _job_state(job_id: str) -> str | None:
+    """``running``/``done``/``failed`` from the ledger, ``pending`` if only queued, else None.
+
+    The ledger wins over the queue: a job that failed and was re-queued for another attempt
+    has both, and its ledger row says what is actually happening to it.
+    """
+    db = SessionLocal()
+    try:
+        row = db.query(DBIngestionJob.status).filter(DBIngestionJob.id == job_id).first()
+    finally:
+        db.close()
+    if row is not None:
+        return row[0]
+    return "pending" if is_queued(job_id) else None
+
+
+@router.post("/memory/add")
+async def add_memory(
+    req: AddMessageRequest,
+    api_user: DBUser = Depends(verify_caller),
+):
+    """Queue an episode for ingestion. Returns immediately with a job id to poll.
+
+    Writes only the queue row; the worker writes the job's ledger row when it starts, so
+    ``GET /memory/jobs/{id}`` reads "no row" as "not started yet".
+    """
+    _check_scope(req.project_id, req.agent_id)
+
+    reference_time = None
+    if req.timestamp:
+        try:
+            reference_time = datetime.fromisoformat(req.timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("Ignoring invalid timestamp: %s", req.timestamp)
+
+    if req.job_id is not None:
+        job_id = str(req.job_id)
+        state = await anyio.to_thread.run_sync(_job_state, job_id)
+        if state is not None:
+            # Not queued again, whatever the state: a failed job already used its attempts,
+            # and a caller that wants it re-run sends a new id.
+            return {
+                "status": "success", "message": "Job already exists",
+                "job_id": job_id, "state": state,
+            }
+    else:
+        job_id = str(uuid4())
+    await publish(
+        {
+            "job_id": job_id,
+            "kind": INGEST,
+            "project_id": req.project_id,
+            "agent_id": req.agent_id,
+            "message": req.message,
+            "saga": req.session_id or req.saga,  # session thread wins; falls back to saga
+            "role": req.role,
+            "reference_time": reference_time,
+            "username": api_user.username,
+        }
+    )
+    return {
+        "status": "success",
+        "message": "Queued for ingestion",
+        "job_id": job_id,
+    }
+
+
+@router.get("/memory/jobs/{job_id}")
+def get_ingestion_job(
+    job_id: str,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Poll the status of a queued ingestion (pending | done | failed).
+
+    A missing row is ``pending``, not 404: the worker writes the row when it starts the job,
+    so "no row" means still queued — or a job id that was never issued.
+    """
+    job = db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).first()
+    if job is None:
+        return {
+            "status": "success",
+            "job": {"id": job_id, "state": "pending", "error": None, "created_at": None},
+        }
+    return {
+        "status": "success",
+        "job": {
+            "id": job.id,
+            "state": job.status,
+            "error": job.error,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+        },
+    }
+
+
+@router.post("/memory/search")
+async def search_memory(
+    req: RetrieveContextRequest,
+    graphiti: Graphiti = Depends(get_graphiti),
+    api_user: DBUser = Depends(verify_caller),
+):
+    """Search project memories (API key or signed-in session)."""
+    _check_scope(req.project_id, req.agent_id)
+    try:
+        search_filter = _build_search_filter(req.start_date, req.end_date)
+        # Same resolution as the list endpoints: one agent's subgroup, or the whole
+        # project (all subgroups + legacy) when no agent_id is given.
+        group_ids = await resolve_group_ids(req.project_id, req.agent_id)
+
+        if req.search_type == "hybrid":
+            search_config = copy.deepcopy(COMBINED_HYBRID_SEARCH_RRF)
+            search_config.limit = req.num_results
+            results = await graphiti.search_(
+                query=req.query,
+                group_ids=group_ids,
+                search_filter=search_filter,
+                config=search_config,
+            )
+            date_scoped = _apply_date_scope(results, req.start_date, req.end_date)
+            scope = lambda items, kind: enforce_scope(  # noqa: E731
+                items, req.project_id, f"/memory/search {kind}"
+            )
+            scoped_edges = scope(results.edges, "edges")
+            authors = await _fact_authors(graphiti, scoped_edges, req.project_id)
+            return {
+                "status": "success",
+                "search_type": "hybrid",
+                # Entities are omitted entirely under a date range rather than returned
+                # unfiltered — they have no validity interval to filter on.
+                "date_scoped": date_scoped,
+                # Edge uuid -> the teammates whose messages each fact came from.
+                "contributors": authors,
+                "edges": [
+                    {**e.model_dump(), "contributed_by": authors.get(e.uuid, [])}
+                    for e in scoped_edges
+                ],
+                "nodes": [n.model_dump() for n in scope(results.nodes, "nodes")],
+                "episodes": [ep.model_dump() for ep in scope(results.episodes, "episodes")],
+                "communities": [
+                    c.model_dump() for c in scope(results.communities, "communities")
+                ],
+            }
+        else:
+            results = await graphiti.search(
+                query=req.query,
+                group_ids=group_ids,
+                num_results=req.num_results,
+                search_filter=search_filter,
+            )
+
+            results = enforce_scope(results, req.project_id, "/memory/search edges")
+            context_items = [edge.fact for edge in results]
+            return {
+                "status": "success",
+                "search_type": "edges",
+                "context": context_items,
+                "raw_edges": [e.model_dump() for e in results],
+            }
+    except Exception:
+        logger.exception("Memory search failed")
+        raise HTTPException(status_code=500, detail="internal error")
+
+
+@router.post("/memory/context")
+async def get_context(
+    req: RetrieveContextRequest,
+    graphiti: Graphiti = Depends(get_graphiti),
+    api_user: DBUser = Depends(verify_caller),
+):
+    """Return a single LLM-ready context block assembled from the top matches.
+
+    This is the endpoint an agent injects directly into its prompt — one string with
+    <FACTS>/<ENTITIES>/<EPISODES>/<COMMUNITIES> sections, instead of raw search rows.
+    """
+    _check_scope(req.project_id, req.agent_id)
+    try:
+        group_ids = await resolve_group_ids(req.project_id, req.agent_id)
+        search_config = copy.deepcopy(COMBINED_HYBRID_SEARCH_RRF)
+        search_config.limit = req.num_results
+        # No communities in the assembled block. A community is a *cluster* of entities, and
+        # search_results_to_context_string emits only {community_name, summary} — the member
+        # list is dropped. So the reader gets one paragraph covering several entities with no
+        # way to tell which attribute belongs to whom, and attributes migrate to whichever
+        # entity the caller happened to ask about. Individual FACTS and ENTITIES each name
+        # their own subject, so they survive assembly; a cluster summary does not.
+        # /memory/search still returns communities, where they stay a labelled array the
+        # caller can inspect rather than prose going straight into a prompt.
+        search_config.community_config = None
+        results = await graphiti.search_(
+            query=req.query,
+            group_ids=group_ids,
+            search_filter=_build_search_filter(req.start_date, req.end_date),
+            config=search_config,
+        )
+        date_scoped = _apply_date_scope(results, req.start_date, req.end_date)
+        # Before assembly, not after: this endpoint returns one opaque string that goes
+        # straight into an agent's prompt, so a foreign row that reaches this point is
+        # unreviewable by the caller and indistinguishable from its own project's memory.
+        for field in ("edges", "nodes", "episodes", "communities"):
+            setattr(
+                results,
+                field,
+                enforce_scope(getattr(results, field), req.project_id, f"/memory/context {field}"),
+            )
+        authors = await _fact_authors(graphiti, results.edges, req.project_id)
+        # None means "use the configured default"; 0 means "no cap, give me everything".
+        budget = settings.context_max_tokens if req.max_tokens is None else req.max_tokens
+        context, budget_report = _assemble_context(results, authors, budget)
+        assembled = sum(budget_report["kept"].values())
+        token_estimate = _estimate_tokens(context)
+        await anyio.to_thread.run_sync(_record_retrieval, req.project_id, token_estimate)
+        return {
+            "status": "success",
+            "context": context,
+            "num_results": assembled,  # actual items assembled, not just the requested cap
+            "token_estimate": token_estimate,
+            # What the cap was and what it cost. A caller can size its own prompt from this
+            # before deciding to inject, and can tell "memory knows little about this" from
+            # "memory knew more than your budget allowed" — which the block itself cannot show.
+            "budget": budget_report,
+            # True when a date range was applied. The block itself carries no dates outside
+            # <FACTS>, so without this a caller cannot tell a range that matched little from
+            # one that was never applied.
+            "date_scoped": date_scoped,
+            # Who contributed the facts in this block, edge uuid -> usernames. Returned
+            # alongside the string so a UI can credit people without re-parsing the prompt.
+            "contributors": authors,
+            # What was actually searched. The context string carries no group_id — Graphiti
+            # strips it during assembly — so without this a caller looking at an unexpected
+            # fact has no way to tell "another project leaked in" from "this project really
+            # does contain that". enforce_scope guarantees every assembled row came from one
+            # of these, so listing them is enough to settle the question.
+            "group_ids": group_ids,
+        }
+    except Exception:
+        logger.exception("Context assembly failed")
+        raise HTTPException(status_code=500, detail="internal error")
+
+
+
+# ── Knowledge base: documents the team uploads so memory knows the project ────────────
+
+async def _kb_publish(project_id: str, saga: str, username: str, kind: str,
+                      message: str | None = None, cutoff: datetime | None = None) -> str:
+    """Queue one knowledge-base job. Returns the job id.
+
+    The queue is consumed in order, so a document's removal runs before the chunks replacing
+    it. ``cutoff`` is the guarantee — a retried job goes to the back of the queue, and the
+    removal must still only remove the previous version. See _delete_doc.
+    """
+    job_id = str(uuid4())
+    await publish(
+        {
+            "job_id": job_id,
+            "kind": kind,
+            "project_id": project_id,
+            # Documents are always project-level, never agent-scoped: they describe the
+            # project, and resolve_group_ids always includes the bare project group, so every
+            # agent reading this project sees them. Scoping a document to one agent would hide
+            # it from the others silently.
+            "agent_id": None,
+            "message": message,
+            "saga": saga,
+            "role": None,
+            # Only a kb_delete uses this, as the "delete nothing newer than" cutoff.
+            "reference_time": cutoff,
+            "username": username,
+        }
+    )
+    return job_id
+
+
+def _chunk_or_refuse(text: str, title: str) -> list[str]:
+    """Split a document, or refuse it with the reason. Shared by upload and edit.
+
+    Both limits are about the worker, not the disk. Every chunk is one LLM extraction pass, and
+    a project's jobs run one at a time, so an oversized document holds up every later memory
+    of its project (and one of the few ingest slots) for hours. It is refused whole rather
+    than half-accepted — half of a handbook in memory, with no sign which half, is worse than
+    none of it.
+    """
+    chunks = chunk(text, title)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No text found in this document")
+    if len(chunks) > settings.kb_max_chunks:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"This document splits into {len(chunks)} chunks, over the limit of "
+                f"{settings.kb_max_chunks}. Each chunk costs one LLM extraction pass, and "
+                "a project's jobs run one at a time, so a document this size would block "
+                "this project's memory for hours. Split it into smaller documents."
+            ),
+        )
+    return chunks
+
+
+async def _republish(project_id: str, saga: str, username: str, chunks: list[str], cutoff):
+    """Remove a document's previous memory, then queue the new chunks. Returns the job ids.
+
+    The order here is the whole correctness argument for replacing a document, and it is
+    shared by re-upload and by edit so there is one copy to keep right.
+
+    The removal goes first and carries ``cutoff``: partition order (both are keyed by
+    project_id) usually delivers it before the chunks, but a failed message is re-produced and
+    loses its place, so ordering is the optimisation and the cutoff is the guarantee — the
+    consumer matches ``e.created_at < $cutoff`` and therefore removes the previous version and
+    nothing else, whichever order the two actually run in. See _delete_doc in app/worker.py.
+
+    The chunks are published one at a time rather than gathered, because gathering lets them
+    ack out of order behind the removal.
+    """
+    await _kb_publish(project_id, saga, username, kind=KB_DELETE, cutoff=cutoff)
+    return [
+        await _kb_publish(project_id, saga, username, kind=INGEST, message=body)
+        for body in chunks
+    ]
+
+
+@router.post("/kb/documents")
+async def upload_document(
+    project_id: str = Form(...),
+    file: UploadFile = File(...),
+    doc_id: str | None = Form(None),
+    title: str | None = Form(None),
+    # Re-extract even when the bytes are unchanged. The escape hatch for the one case the
+    # hash cannot see: the chunker or the extraction prompt changed, so the same file should
+    # now produce different facts.
+    force: bool = Form(False),
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Upload a document (.md, .txt, .pdf, .docx, .pptx, .xlsx) into a project's memory.
+
+    Everything that talks to Neo4j or the LLM happens in the worker, including removing a
+    previous version.
+
+    Re-uploading the same ``doc_id`` replaces it. That is not tidiness: without the removal the
+    graph holds both versions, the old one keeps asserting what the document used to say, and
+    nothing anywhere reports a contradiction. The removal is queued *before* the new chunks,
+    so it runs first — and it carries a cutoff so it is
+    still correct if a retry reorders them.
+    """
+    _check_scope(project_id, None)
+
+    filename = file.filename or "document"
+    doc_id = (doc_id or "").strip() or slugify(filename)
+    if problem := scope_error(doc_id, "doc_id"):
+        raise HTTPException(status_code=400, detail=problem)
+
+    data = file.file.read(settings.kb_max_upload_bytes + 1)
+    if len(data) > settings.kb_max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File is larger than the {settings.kb_max_upload_bytes} byte limit",
+        )
+    if not data:
+        raise HTTPException(status_code=400, detail="File is empty")
+
+    digest = hashlib.sha256(data).hexdigest()
+    existing = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id)
+        .first()
+    )
+
+    # Looked up *before* parsing, so an unchanged file costs neither a PDF parse nor a chunk
+    # pass. That matters at folder scale: re-uploading fifty documents to change two should
+    # cost two, and the parse of the other forty-eight is pure waste.
+    if existing is not None:
+        # Two different paths can slugify to one doc_id — "agent-memory/README.md" and
+        # "agent/memory/README.md" both become "agent-memory-README", because slugify maps
+        # "/" to the same character a folder name may already contain. Without this check the
+        # second upload is byte-for-byte the request that means *replace the first*: it
+        # succeeds, answers 200, and one of the two documents is gone. Refusing is the only
+        # honest option — the ids collided, and neither file is wrong.
+        if existing.filename and filename and existing.filename != filename:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Two different paths produce the same document id {doc_id!r}: "
+                    f"{existing.filename!r} is already stored and {filename!r} would replace "
+                    "it. Rename one of them, or pass an explicit doc_id."
+                ),
+            )
+        # Identical bytes are only a reason to skip if the previous attempt actually worked.
+        # It did not, for a whole afternoon of ingests: a chunk that dead-lettered left the
+        # document indexed, with its facts missing, and re-uploading the same file — the one
+        # thing anybody would try — answered 200 "unchanged" with no job ids and did nothing.
+        # The team reads that as "already there". A failed row for this saga is the consumer's
+        # own record that it is not, so it overrides the shortcut. Replay deletes the row it
+        # requeues, so a job recovered by `python -m app.replay_dlq` leaves nothing here.
+        # Scoped to the current version, exactly as list_documents does it: a re-upload keeps
+        # the saga, so the previous version's failed rows are still here, and counting them
+        # would disable the shortcut for this document forever — every folder upload
+        # re-extracting a file that has been fine for weeks.
+        unfinished = (
+            db.query(DBIngestionJob.id)
+            .filter(
+                DBIngestionJob.group_id == project_id,
+                DBIngestionJob.saga == saga_for(doc_id),
+                DBIngestionJob.status == "failed",
+                DBIngestionJob.created_at >= (existing.updated_at or existing.created_at),
+            )
+            .count()
+        )
+        if unfinished:
+            logger.info(
+                "Re-ingesting %s despite unchanged bytes: %d chunk(s) failed last time",
+                doc_id, unfinished,
+            )
+        if existing.source_sha256 == digest and not force and not unfinished:
+            # Identical bytes and nothing outstanding. Re-extracting would delete this
+            # document's facts and rebuild exactly the same ones, one LLM pass per chunk.
+            return {
+                "status": "unchanged",
+                "doc_id": doc_id,
+                "title": existing.title,
+                "chars": existing.chars,
+                "chunks": existing.chunks,
+                "replaced": False,
+                "job_ids": [],
+            }
+
+    try:
+        text = parse_document(filename, data)
+    except ValueError as e:
+        # Everything parse_document refuses is the caller's file, not a server fault — an
+        # unsupported extension, or a PDF with no text layer. Saying which, in the response,
+        # is the whole difference between "OCR it and try again" and a mystery.
+        raise HTTPException(status_code=400, detail=str(e))
+
+    title = (title or "").strip() or filename
+    chunks = _chunk_or_refuse(text, title)
+
+    saga = saga_for(doc_id)
+    # One instant for the whole upload, carried on the removal as the cutoff it must not delete
+    # past. Partition order puts the removal ahead of the new chunks; the cutoff is what keeps
+    # it correct anyway if a retry reorders them. See _delete_doc in app/worker.py.
+    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    if existing:
+        existing.title = title
+        existing.filename = filename
+        existing.text = text
+        existing.chars = len(text)
+        existing.chunks = len(chunks)
+        existing.uploaded_by = api_user.username
+        existing.source_sha256 = digest
+        # Naive UTC, matching the column default. The two were mixed, and comparing an
+        # aware value against a naive one raises rather than answering.
+        existing.updated_at = base
+    else:
+        db.add(
+            DBKbDocument(
+                project_id=project_id,
+                doc_id=doc_id,
+                title=title,
+                filename=filename,
+                text=text,
+                chars=len(text),
+                chunks=len(chunks),
+                uploaded_by=api_user.username,
+                source_sha256=digest,
+            )
+        )
+
+    # Committed *before* the chunks are queued. A failure midway then leaves an index row with
+    # chunks outstanding — visible, and fixed by re-uploading — rather than queued content the
+    # listing cannot show and DELETE cannot remove.
+    db.commit()
+
+    if existing:
+        job_ids = await _republish(project_id, saga, api_user.username, chunks, base)
+    else:
+        # Nothing to remove on a first upload, so no cutoff and no sweep.
+        job_ids = [
+            await _kb_publish(project_id, saga, api_user.username, kind=INGEST, message=body)
+            for body in chunks
+        ]
+    return {
+        "status": "success",
+        "doc_id": doc_id,
+        "title": title,
+        "chars": len(text),
+        "chunks": len(chunks),
+        "replaced": bool(existing),
+        "job_ids": job_ids,
+    }
+
+
+@router.get("/kb/documents")
+def list_documents(
+    project_id: str,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """List a project's documents, newest first, with how much of each is still ingesting.
+
+    ``failed`` is exact — it counts terminal rows the worker wrote. ``pending`` is
+    ``chunks - done - failed``, an inference rather than an observation: it counts both "still
+    queued" and "vanished without a trace". A document whose chunks all failed still appears — silently showing nothing
+    would be indistinguishable from never having uploaded it.
+    """
+    docs = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == project_id)
+        .order_by(DBKbDocument.updated_at.desc())
+        .all()
+    )
+    # One query for the whole project, not one per document. `pending` is a subtraction (chunks
+    # sent minus chunks finished), not an observation. `failed` is exact.
+    #
+    # Filtered by group_id as well as saga. A saga is only "doc__<doc_id>", and a doc id is
+    # unique inside a project rather than globally, so two projects that both uploaded a
+    # "handbook" share the string — counting by saga alone reports another project's progress,
+    # and its failures, as this one's.
+    rows = (
+        db.query(DBIngestionJob.saga, DBIngestionJob.status, DBIngestionJob.created_at)
+        .filter(
+            DBIngestionJob.group_id == project_id,
+            DBIngestionJob.saga.startswith(DOC_SAGA_PREFIX),
+        )
+        .all()
+    )
+    by_saga: dict[str, list] = {}
+    for row in rows:
+        by_saga.setdefault(row.saga, []).append(row)
+
+    out = []
+    for doc in docs:
+        # Only jobs from the current version count. A re-upload keeps the same saga, so the
+        # previous version's terminal rows are still here — and with a smaller new version they
+        # can outnumber `chunks`, making `pending` clamp to 0 while the new chunk is still in
+        # flight. That reads as "finished" at the exact moment it is least true.
+        since = doc.updated_at or doc.created_at
+        states = [r for r in by_saga.get(saga_for(doc.doc_id), []) if r.created_at >= since]
+        done = sum(1 for r in states if r.status == "done")
+        failed = sum(1 for r in states if r.status == "failed")
+        out.append(
+            {
+                "doc_id": doc.doc_id,
+                "title": doc.title,
+                "filename": doc.filename,
+                "chars": doc.chars,
+                "chunks": doc.chunks,
+                "uploaded_by": doc.uploaded_by,
+                "created_at": doc.created_at.isoformat() if doc.created_at else None,
+                "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
+                "pending": max(0, doc.chunks - done - failed),
+                "failed": failed,
+            }
+        )
+    return {"documents": out}
+
+
+@router.post("/kb/documents/diff")
+def diff_documents(
+    req: KbDiffRequest,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Say, for each file the caller holds, whether uploading it would change anything.
+
+    ``def`` rather than ``async def``: this touches the database and nothing else, so declared
+    sync FastAPI runs it in the threadpool instead of blocking the event loop.
+
+    This is the endpoint that makes re-uploading a folder cheap. Without it, dropping the same
+    documentation folder twice re-extracts every file — each one a saga sweep plus one LLM
+    pass per chunk — to rebuild facts identical to the ones just deleted. With it the client
+    uploads only what actually differs, which for a folder people edit a file or two at a time
+    is the difference between fifty extractions and two.
+
+    Five answers, because they call for different actions and collapsing them hides the two
+    that matter:
+
+    - ``new`` — nothing stored under this id.
+    - ``modified`` — stored, and the bytes differ.
+    - ``unchanged`` — stored, byte-identical. Skip it; uploading achieves nothing.
+    - ``edited`` — stored with no hash, so its text was either hand-edited through
+      ``PUT /kb/documents/{doc_id}`` or uploaded before hashing existed. Re-uploading
+      **discards** that text, so a client must ask first rather than assume.
+    - ``collision`` — stored under this id but from a *different* path. Two paths slugified to
+      one id; uploading would silently destroy the other document. See upload_document.
+
+    Reports only what the caller already named. It is not a listing: ``GET /kb/documents``
+    answers "what is in here", and a caller must not learn a document exists by guessing paths.
+    """
+
+    rows = {
+        r.doc_id: r
+        for r in db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == req.project_id)
+        .all()
+    }
+
+    out = []
+    for entry in req.files:
+        doc_id = slugify(entry.path)
+        row = rows.get(doc_id)
+        if row is None:
+            status = "new"
+        elif row.filename and row.filename != entry.path:
+            status = "collision"
+        elif row.source_sha256 is None:
+            status = "edited"
+        elif entry.sha256 is not None and row.source_sha256 == entry.sha256:
+            status = "unchanged"
+        else:
+            # Includes entry.sha256 being None: an unknown hash is not a match. Guessing
+            # "unchanged" here would drop a real update and report nothing wrong.
+            status = "modified"
+        out.append(
+            {
+                "path": entry.path,
+                "doc_id": doc_id,
+                "status": status,
+                "title": row.title if row else None,
+                "stored_path": row.filename if row else None,
+                "updated_at": row.updated_at.isoformat() if row and row.updated_at else None,
+                "uploaded_by": row.uploaded_by if row else None,
+            }
+        )
+    return {"files": out}
+
+
+@router.get("/kb/documents/{doc_id}")
+async def get_document(
+    doc_id: str,
+    project_id: str,
+    graphiti: Graphiti = Depends(get_graphiti),
+    api_user: DBUser = Depends(verify_caller),
+):
+    """One document: what went in, and what the graph made of it.
+
+    The second half is the reason this exists. The listing can say "27 chunks, finished", and
+    that answers nothing a person actually wants to know after paying for 27 extraction passes:
+    whether the model understood the document, or misread it and is now about to answer
+    questions wrongly with the document's authority behind it. Facts are the only place that is
+    visible before an agent surfaces them in someone's editor.
+
+    Facts, not entities, and that is the same distinction ``/memory/context`` already makes: a
+    fact comes from specific episodes so it can be traced to this document, while an entity
+    summary is synthesised across everything that ever mentioned it, so attributing one to a
+    single document would be a guess presented as provenance.
+
+    ``text`` is the *extracted* text, not the uploaded file — the file is deliberately not kept
+    (see app/services/kb.py). Re-reading a scanned table here shows what the parser saw, which
+    is usually the explanation when extraction produced something strange.
+    """
+    _check_scope(project_id, None)
+
+    def _load() -> DBKbDocument | None:
+        # Blocking, so off the event loop: this handler is async because it awaits Neo4j below.
+        db = SessionLocal()
+        try:
+            return (
+                db.query(DBKbDocument)
+                .filter(DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id)
+                .first()
+            )
+        finally:
+            db.close()
+
+    doc = await anyio.to_thread.run_sync(_load)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
+
+    saga, group_id = saga_for(doc_id), memory_group_id(project_id, None)
+    facts: list[dict] = []
+    summary = None
+    try:
+        found = await graphiti.driver.execute_query(
+            "MATCH (s:Saga {name: $saga, group_id: $g})-[:HAS_EPISODE]->(e:Episodic) "
+            "RETURN s.summary AS summary, collect(e.uuid) AS uuids",
+            saga=saga,
+            g=group_id,
+        )
+        record = found.records[0] if found.records else None
+        summary = record["summary"] if record else None
+        uuids = set(record["uuids"] or []) if record else set()
+
+        if uuids:
+            # Every edge in this project, then kept if it came from one of this document's
+            # episodes. Reading the whole project's edges is the same thing /memories already
+            # does; filtering in Cypher on an array-contains would push the scope decision into
+            # a hand-written query, and enforce_scope exists precisely because hand-written
+            # queries are where scoping gets lost.
+            edges = enforce_scope(
+                await graphiti.edges.entity.get_by_group_ids([group_id]),
+                project_id,
+                "/kb/documents/{doc_id} facts",
+            )
+            facts = [
+                {
+                    "uuid": e.uuid,
+                    "fact": e.fact,
+                    "name": e.name,
+                    "valid_at": e.valid_at.isoformat() if e.valid_at else None,
+                    "invalid_at": e.invalid_at.isoformat() if e.invalid_at else None,
+                }
+                for e in edges
+                if uuids.intersection(getattr(e, "episodes", None) or [])
+            ]
+    except Exception:
+        # The stored text is the half that always works, and it is worth more than a 500. A
+        # graph that is down or an upload still in flight both land here, and both should show
+        # the document rather than an error page.
+        logger.exception("Could not read graph output for document %s", doc_id)
+
+    return {
+        "status": "success",
+        "document": {
+            "doc_id": doc.doc_id,
+            "title": doc.title,
+            "filename": doc.filename,
+            "chars": doc.chars,
+            "chunks": doc.chunks,
+            "uploaded_by": doc.uploaded_by,
+            "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
+            # The extracted text, never the uploaded bytes.
+            "text": doc.text,
+        },
+        # Written by POST /projects/{id}/sagas/run, which summarises every saga — and a document
+        # is a saga, so that endpoint already generates a page per document. Null until it runs.
+        "summary": summary,
+        "facts": facts,
+    }
+
+
+@router.put("/kb/documents/{doc_id}")
+async def edit_document(
+    doc_id: str,
+    req: KbEditRequest,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Replace a document's text by hand and rebuild its memory from the new text.
+
+    This exists because the alternative was re-uploading the whole file to fix one sentence,
+    and the sentence is usually not in the file — it is in what the *parser* made of the file.
+    A PDF whose two-column layout interleaved, a docx table that lost its header row, a slide
+    whose text box arrived out of order: the source is fine and re-uploading it reproduces the
+    same mistake. Until now nothing could correct that, so a wrong fact stayed wrong and an
+    agent kept answering with the document's authority behind it.
+
+    No object storage is involved, and none is needed. ``kb_documents.text`` already holds
+    exactly what ``chunk()`` consumes, so editing that text and re-chunking is the whole
+    operation. Keeping the original upload in S3 would buy "give me back the file I sent" —
+    and after an edit that file no longer describes what is in memory, so it would be a
+    misleading artefact rather than a useful one.
+
+    ``source_sha256`` is cleared, and that is load-bearing rather than bookkeeping: it is what
+    makes ``POST /kb/documents/diff`` answer ``edited`` for this path afterwards, so a later
+    folder upload can warn that re-uploading the original file would discard this edit instead
+    of silently doing it.
+    """
+    _check_scope(req.project_id, None)
+
+    row = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == req.project_id, DBKbDocument.doc_id == doc_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No document {doc_id!r} in this project")
+
+    text = req.text.strip()
+    if not text:
+        # Saving an empty document would sweep every fact and queue nothing to replace them,
+        # which is DELETE wearing a different name — and not what anyone means by "save".
+        raise HTTPException(
+            status_code=400,
+            detail="The document is empty. To remove it and its facts, delete it instead.",
+        )
+
+    title = (req.title or "").strip() or row.title
+    chunks = _chunk_or_refuse(text, title)
+
+    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    row.title = title
+    row.text = text
+    row.chars = len(text)
+    row.chunks = len(chunks)
+    row.uploaded_by = api_user.username
+    row.source_sha256 = None
+    row.updated_at = base
+    # Committed before publishing, for the reason spelled out in upload_document: of the two
+    # orphans a failure here can leave, a row whose chunks are outstanding is the one a person
+    # can see in the listing and repair by saving again.
+    db.commit()
+
+    job_ids = await _republish(req.project_id, saga_for(doc_id), api_user.username, chunks, base)
+    return {
+        "status": "success",
+        "doc_id": doc_id,
+        "title": title,
+        "chars": len(text),
+        "chunks": len(chunks),
+        "job_ids": job_ids,
+    }
+
+
+@router.post("/kb/documents/{doc_id}/reingest")
+async def reingest_document(
+    doc_id: str,
+    project_id: str,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Rebuild a document's memory from the text already stored — no need for the original
+    file. ``kb_documents.text`` holds exactly what ``chunk()`` consumes.
+
+    Identical to an edit that changes nothing, with one deliberate difference: ``source_sha256``
+    is **kept**. Clearing it is how an edit tells ``POST /kb/documents/diff`` to answer
+    ``edited`` and warn that re-uploading the file would discard someone's correction. Nothing
+    was corrected here, the bytes on disk still describe this document exactly, and a retry
+    that started warning people off their own source file would be lying to them.
+
+    ``updated_at`` is bumped, and that is load-bearing rather than cosmetic: it is the instant
+    both ``list_documents`` and the unchanged-upload check measure "this version" from, so the
+    failed rows this retry exists to clear stop being counted the moment it is queued.
+    """
+    _check_scope(project_id, None)
+
+    row = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No document {doc_id!r} in this project")
+    if not (row.text or "").strip():
+        # Only reachable for a row written before the text column was populated. Re-chunking
+        # nothing would sweep the document's facts and queue nothing to replace them.
+        raise HTTPException(
+            status_code=409,
+            detail="This document has no stored text to rebuild from. Upload the file again.",
+        )
+
+    chunks = _chunk_or_refuse(row.text, row.title)
+    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    row.chunks = len(chunks)
+    row.updated_at = base
+    db.commit()
+
+    job_ids = await _republish(project_id, saga_for(doc_id), api_user.username, chunks, base)
+    logger.info("Reingesting %s: %d chunk(s) queued by %s", doc_id, len(chunks), api_user.username)
+    return {
+        "status": "success",
+        "doc_id": doc_id,
+        "title": row.title,
+        "chunks": len(chunks),
+        "job_ids": job_ids,
+    }
+
+
+@router.delete("/kb/documents/{doc_id}")
+async def delete_document(
+    doc_id: str,
+    project_id: str,
+    api_user: DBUser = Depends(verify_caller),
+    db: Session = Depends(get_db),
+):
+    """Remove a document and everything extracted from it.
+
+    The index row goes now, the graph in the worker — so the document stops being listed
+    immediately, and the episodes, plus any entity or edge that came only from them, are
+    removed by ``remove_episode`` where the Neo4j round trips do not sit on a request.
+    """
+    doc = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id)
+        .first()
+    )
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
+    # No cutoff: a delete removes the document outright, so there is no newer version to spare.
+    job_id = await _kb_publish(project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE)
+    db.delete(doc)
+    db.commit()
+    return {"status": "success", "doc_id": doc_id, "job_id": job_id}

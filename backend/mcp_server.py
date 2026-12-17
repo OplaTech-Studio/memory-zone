@@ -1,0 +1,552 @@
+"""MCP Server for Zep Context Lake — uses centralised app.config for settings."""
+
+import httpx
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_headers, get_http_request
+
+from app.config import settings
+
+# Read all config from centralised settings
+ZEP_API_URL = settings.zep_api_url
+# No fallback to default_admin_key: silently borrowing the platform admin key would give a
+# misconfigured stdio client unrestricted cross-tenant access. Unset means unset.
+ZEP_API_KEY = settings.zep_api_key
+ZEP_PROJECT_ID = settings.zep_project_id
+ZEP_DEFAULT_SAGA = settings.zep_default_saga
+
+# Read is generous because ingestion and search can be slow, but never unbounded: a hung
+# backend would otherwise keep a caller waiting forever.
+TIMEOUT = httpx.Timeout(60.0, connect=5.0)
+
+# Every tool is `async def` and uses httpx rather than `def` + requests, and that is load
+# bearing rather than stylistic. FastMCP runs a sync tool in anyio's worker threadpool,
+# whose default size is 40 — the same pool FastAPI uses for sync dependencies such as
+# get_db. Because these tools call the backend over ZEP_API_URL, which loops back into this
+# very process, 40 concurrent agents filled the pool with threads all blocked on a loopback
+# request that itself needed a thread to be served. Nothing crashed and nothing logged; the
+# server simply stopped responding. Measured with 45 concurrent sessions: sync tools gave
+# 5 of 45 calls succeeding and unrelated user requests timing out, async tools gave 45 of 45
+# with none. An async tool awaits on the event loop and holds no thread at all.
+
+mcp = FastMCP("Agent Memory")
+
+
+def _in_http_context() -> bool:
+    """True when running as the mounted SSE bridge (a live HTTP request is in scope),
+    False for the local stdio subprocess (Claude Desktop/Cursor spawning this script)."""
+    try:
+        get_http_request()
+        return True
+    except RuntimeError:
+        return False
+
+
+def get_headers() -> dict:
+    """Bearer header to call the backend with.
+
+    Over SSE, forward the connecting client's own Authorization header untouched — the
+    backend's verify_api_key/check_project_access enforce that key's real access, so this
+    layer never needs (or gets) elevated privileges of its own. Over stdio, use the
+    env-configured key for local single-user use.
+
+    Both paths fail loudly rather than falling back: an empty header would surface as a
+    confusing 401 from the backend, and a missing stdio key must never silently become
+    the platform admin key.
+    """
+    if _in_http_context():
+        auth = get_http_headers(include_all=True).get("authorization", "")
+        if not auth.strip():
+            raise ToolError(
+                "Missing Authorization header. Connect with 'Authorization: Bearer <your Zep API key>'."
+            )
+        return {"Authorization": auth, "Content-Type": "application/json"}
+    if not ZEP_API_KEY:
+        raise ToolError(
+            "ZEP_API_KEY is not configured. Set it in the environment for stdio use "
+            "(it is intentionally not defaulted to DEFAULT_ADMIN_KEY)."
+        )
+    return {
+        "Authorization": f"Bearer {ZEP_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def _resolve_project_id() -> str:
+    """Project to operate on: the connecting client's X-Zep-Project-Id header over SSE,
+    else the env-configured project for local stdio use.
+
+    Over SSE the header is required — falling back to the env-configured project would
+    quietly aim a client at someone else's tenant and surface as an opaque 403.
+    """
+    if _in_http_context():
+        project_id = get_http_headers(include_all=True).get("x-zep-project-id", "").strip()
+        if not project_id:
+            raise ToolError(
+                "Missing X-Zep-Project-Id header. Send the project this connection should "
+                "operate on; one connection maps to one project."
+            )
+        return project_id
+    if not ZEP_PROJECT_ID:
+        raise ToolError("ZEP_PROJECT_ID is not configured.")
+    return ZEP_PROJECT_ID
+
+
+
+def _reject_project_id(project_id: str | None) -> None:
+    """Turn a passed project_id into a clear error instead of an opaque schema rejection.
+
+    The tool descriptions talk about "the project", and X-Zep-Project-Id sits in the client's
+    own MCP config, so an agent reasonably infers project_id is an argument. It is not — the
+    project comes from the connection header. Without this parameter FastMCP answered any
+    such call with INVALID_PARAMS, surfacing in clients as a bare "Invalid request
+    parameters" that suggests a broken server rather than one extra argument.
+
+    Rejecting rather than ignoring is deliberate: silently dropping it would let an agent
+    believe it wrote to the project it named while the write landed in the header's project.
+    """
+    if project_id is not None:
+        raise ToolError(
+            "Do not pass project_id — the project is fixed by the X-Zep-Project-Id header on "
+            "this connection, and one connection serves exactly one project. Retry without it. "
+            f"This connection is bound to project {_resolve_project_id()!r}."
+        )
+
+
+@mcp.tool()
+async def add_memory(
+    message: str,
+    agent_id: str | None = None,
+    session: str | None = None,
+    role: str | None = None,
+    saga: str | None = None,
+    project_id: str | None = None,
+) -> str:
+    """
+    Record a durable fact in the project's long-term memory graph.
+
+    Use this for knowledge that outlives the current session and that a future session — or
+    a teammate's agent — would otherwise have to rediscover:
+      - architecture and design decisions, and the reasoning behind them
+      - conventions, invariants and constraints that are not obvious from the code
+      - operational gotchas: startup ordering, prerequisites, footguns
+      - incidents and their causes ("auto-commit lost messages in March")
+      - something that changed, and why (the graph keeps the old fact as history)
+
+    Do NOT record transient detail: the current diff, a passing test run, a file you just
+    read, or anything already stated plainly in the code. Writing costs an LLM extraction
+    pass, so the value comes from facts that get read back many times.
+
+    Write one self-contained fact per call, in full sentences, naming the subject explicitly
+    ("<component> must start before <other> because ...") rather than relying on the
+    surrounding conversation for context — the graph stores it without that context.
+
+    Pass `session` to group related calls into a thread and `role` to preserve who said what.
+
+    `agent_id` is optional and usually best left unset — the fact then belongs to the project
+    as a whole, which is what a read with no agent_id finds. Set it only to deliberately
+    partition memory (for example per repository), and then keep the value consistent, since
+    a read narrowed to a different value returns nothing rather than an error.
+    """
+    _reject_project_id(project_id)
+    payload = {
+        "project_id": _resolve_project_id(),
+        "agent_id": agent_id,
+        "message": message,
+        "session_id": session,
+        "role": role,
+        "saga": saga or ZEP_DEFAULT_SAGA,
+    }
+    headers = get_headers()  # outside the try: a config/auth ToolError must not read as "Failed:"
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/memory/add", json=payload, headers=headers)
+        if r.status_code == 200:
+            return f"Success: {r.json().get('message')}"
+        return f"Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Failed: {e}"
+
+
+@mcp.tool()
+async def search_memory(
+    query: str,
+    agent_id: str | None = None,
+    search_type: str = "hybrid",
+    num_results: int = 10,
+    project_id: str | None = None,
+) -> str:
+    """
+    Retrieve relevant long-term memories and facts from the graph based on a semantic query.
+    Use 'hybrid' to retrieve nodes (entities), edges (relationships), and communities.
+    Use 'edges' to retrieve plain relational facts only.
+    Hybrid results show each row's uuid in brackets — that is what delete_entity and
+    delete_fact take.
+    """
+    _reject_project_id(project_id)
+    payload = {
+        "project_id": _resolve_project_id(),
+        "agent_id": agent_id,
+        "query": query,
+        "num_results": num_results,
+        "search_type": search_type,
+    }
+    headers = get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/memory/search", json=payload, headers=headers)
+        if r.status_code == 200:
+            data = r.json()
+            if search_type == "hybrid":
+                nodes = data.get("nodes", [])
+                edges = data.get("edges", [])
+
+                result = [f"Hybrid Search Results for '{query}':"]
+                if nodes:
+                    result.append("\nNodes (Entities):")
+                    for n in nodes:
+                        result.append(f"  - [{n.get('uuid')}] {n.get('name')}: {n.get('summary')}")
+                if edges:
+                    result.append("\nEdges (Relationships):")
+                    for e in edges:
+                        result.append(f"  - [{e.get('uuid')}] {e.get('name')}: {e.get('fact')}")
+                if not nodes and not edges:
+                    result.append("  No relevant entities or relationships found.")
+                return "\n".join(result)
+            else:
+                context = data.get("context", [])
+                if not context:
+                    return f"No relevant facts found for '{query}'."
+                return "Retrieved facts:\n" + "\n".join(
+                    f"- {fact}" for fact in context
+                )
+        return f"Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Failed to query Zep API server: {e}"
+
+
+@mcp.tool()
+async def get_context(
+    query: str,
+    agent_id: str | None = None,
+    num_results: int = 10,
+    max_tokens: int | None = None,
+    project_id: str | None = None,
+) -> str:
+    """
+    Get what the project already knows about a topic, as one ready-to-read block.
+
+    Facts, entities and episodes come back pre-assembled into a single string — prefer this
+    over search_memory whenever the goal is to understand something rather than to inspect
+    individual graph rows.
+
+    Worth calling before working on an unfamiliar service, before changing shared code, and
+    whenever a "why is it done this way" question comes up. Cheap: the block is bounded, so
+    it costs far less than re-reading the files it summarises.
+
+    Leave `agent_id` unset to read everything in the project — the safe default, and what
+    you almost always want. Setting it narrows the search to that one agent's subgroup, and
+    a value that does not match the one used at write time returns nothing at all rather
+    than an error, which reads like an empty memory.
+
+    `max_tokens` caps how large the returned block may be. Leave it unset for the server's
+    default, raise it when you are working on something hard and have room in your context, or
+    pass 0 for no cap at all. If the block was shortened to fit, the reply ends with a line
+    saying exactly what was held back and what to pass to get it — that line is for you to act
+    on, not to relay: if the withheld items matter for the task, call this tool again with a
+    larger `max_tokens`.
+    """
+    _reject_project_id(project_id)
+    payload = {
+        "project_id": _resolve_project_id(),
+        "agent_id": agent_id,
+        "query": query,
+        "num_results": num_results,
+        "search_type": "hybrid",
+    }
+    # Omitted rather than sent as null, so the server applies its configured default.
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    headers = get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/memory/context", json=payload, headers=headers)
+        if r.status_code != 200:
+            return f"Error [{r.status_code}]: {r.text}"
+        body = r.json()
+        context = body.get("context") or ""
+        budget = body.get("budget") or {}
+
+        # Truncation has to reach the model, not just the HTTP response. This tool used to
+        # return the block and nothing else, so an agent asking a hard question could be handed
+        # a shortened answer with no way to know it was shortened — the failure is invisible
+        # exactly when it matters most, and the model cannot ask for more because it does not
+        # know there is more. A strong model on a hard task will happily spend a larger budget;
+        # it just has to be told one is available.
+        if budget.get("budget_too_small"):
+            offered = sum((budget.get("offered") or {}).values())
+            return (
+                f"No context returned: max_tokens={budget.get('max_tokens')} was too small to "
+                f"fit even one item, and the block's own formatting costs about 110 tokens. "
+                f"Memory does hold {offered} relevant item(s) for '{query}'. Call this tool "
+                f"again with a larger max_tokens (or 0 for no cap) to see them."
+            )
+        if not context:
+            return f"No relevant context found for '{query}'."
+        if budget.get("truncated"):
+            # This line costs roughly 40 tokens and sits OUTSIDE the server's budget, so an
+            # agent that asked for N gets N plus about 40 — but only on the calls where
+            # something was actually withheld. Stated plainly rather than hidden: the exact
+            # guarantee is that the *block* fits the budget. Spending 40 tokens to let a model
+            # recover thousands it did not know were missing is the right trade, and the
+            # alternative is the silent truncation this whole branch exists to end.
+            dropped = budget.get("dropped") or {}
+            held = ", ".join(f"{n} {k}" for k, n in dropped.items() if n)
+            context += (
+                f"\n\n[Shortened to fit max_tokens={budget.get('max_tokens')}: "
+                f"{held} withheld. If that might matter here, call get_context again with a "
+                f"larger max_tokens, or 0 for no cap.]"
+            )
+        return context
+    except Exception as e:
+        return f"Failed to fetch context: {e}"
+
+
+async def _delete(path: str, what: str) -> str:
+    """DELETE a graph row on the backend; it checks the key may touch the row's project."""
+    headers = get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.delete(f"{ZEP_API_URL}{path}", headers=headers)
+        if r.status_code == 200:
+            return f"Success: {r.json().get('message')}"
+        if r.status_code == 404:
+            return f"Not found: no {what} with that uuid (already deleted, or a wrong uuid)."
+        return f"Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Failed to delete {what}: {e}"
+
+
+@mcp.tool()
+async def delete_entity(entity_uuid: str) -> str:
+    """
+    Permanently delete one entity (graph node) and every fact attached to it.
+
+    For cleaning up junk or wrongly extracted entities. Irreversible — there is no undo and
+    no backup. Get the uuid from search_memory with search_type='hybrid' (shown in brackets)
+    and confirm it is the right entity before deleting; never guess a uuid.
+    """
+    return await _delete(f"/entities/{entity_uuid}", "entity")
+
+
+@mcp.tool()
+async def delete_fact(fact_uuid: str) -> str:
+    """
+    Permanently delete one fact (relationship edge between two entities).
+
+    Use this for facts that are junk or were never true. If a fact WAS true but has since
+    changed, do not delete it — record the new state with add_memory instead, which keeps the
+    old fact as history. Irreversible. Get the uuid from search_memory with
+    search_type='hybrid' (the bracketed uuid under "Edges").
+    """
+    return await _delete(f"/edges/{fact_uuid}", "fact")
+
+
+@mcp.tool()
+async def run_sagas() -> str:
+    """
+    Trigger saga summarization to compact multi-turn episodes into high-density state summaries.
+    """
+    project_id, headers = _resolve_project_id(), get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/projects/{project_id}/sagas/run", headers=headers)
+        if r.status_code == 200:
+            sagas = r.json().get("sagas", [])
+            if not sagas:
+                return "No sagas found to process."
+            return (
+                f"Processed {len(sagas)} sagas. Active summary:\n"
+                + "\n".join(
+                    f"- {s.get('name')}: {s.get('summary')}" for s in sagas
+                )
+            )
+        return f"Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Failed to trigger sagas: {e}"
+
+
+@mcp.tool()
+async def build_communities() -> str:
+    """
+    Cluster knowledge nodes and relationships into hierarchical communities to group macro topics.
+    """
+    project_id, headers = _resolve_project_id(), get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/projects/{project_id}/communities/build", headers=headers)
+        if r.status_code == 200:
+            comms = r.json().get("communities", [])
+            return f"Successfully built communities. Found {len(comms)} cluster nodes."
+        return f"Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Failed to build communities: {e}"
+
+
+MAX_CODE_HIT_CHARS = 6000
+
+
+@mcp.tool()
+async def list_code_repos(repo_key: str | None = None) -> str:
+    """
+    List synced code repositories and checkout manifests available in the remote code index.
+
+    Read-only. Returns each repository's `repo_key` and checkout `tree_id`s (ordered newest
+    first) along with indexed file count, chunk count, pending embeddings, and embedding model.
+    Call this first to discover valid `repo_key` / `tree_id` pairs before calling `search_code`.
+    """
+    headers = get_headers()
+    params = {}
+    if repo_key and repo_key.strip():
+        params["repo_key"] = repo_key.strip()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.get(f"{ZEP_API_URL}/code/repos", params=params, headers=headers)
+        if r.status_code != 200:
+            return f"Error [{r.status_code}]: {r.text}"
+        data = r.json()
+        repos = data.get("repos") or []
+        totals = data.get("totals") or {}
+        if not repos:
+            if params.get("repo_key"):
+                return f"No synced code index found for repo_key '{params['repo_key']}'."
+            return "No synced code repositories found in the remote code index."
+
+        lines = [
+            f"Synced code index: {totals.get('repo_count', len(repos))} repo(s), "
+            f"{totals.get('tree_count', 0)} checkout(s), "
+            f"{totals.get('file_count', 0)} file(s), "
+            f"{totals.get('chunk_total', 0)} chunk(s)."
+        ]
+        for repo in repos:
+            lines.append(
+                f"\n- repo_key: {repo.get('repo_key')} "
+                f"({repo.get('tree_count', 0)} checkout(s), "
+                f"{repo.get('file_count', 0)} files, {repo.get('chunk_total', 0)} chunks)"
+            )
+            for tree in repo.get("trees") or []:
+                model = tree.get("embedding_model") or "bm25-only"
+                dim = tree.get("embedding_dim") or 0
+                model_str = f"{model} ({dim}d)" if dim else model
+                pending = int(tree.get("pending_files") or 0)
+                pending_str = f", pending={pending}" if pending else ""
+                lines.append(
+                    f"  - tree_id={tree.get('tree_id')} | "
+                    f"files={tree.get('file_count', 0)} chunks={tree.get('chunk_total', 0)}{pending_str} | "
+                    f"model={model_str} | updated={tree.get('updated_at') or 'unknown'}"
+                )
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Failed to list code repositories: {e}"
+
+
+@mcp.tool()
+async def search_code(
+    query: str,
+    repo_key: str,
+    tree_id: str | None = None,
+    path_prefix: str = "",
+    limit: int = 8,
+) -> str:
+    """
+    Run hybrid (BM25 full-text + vector embedding RRF) semantic code search over a synced checkout.
+
+    Read-only. Pass `repo_key` from `list_code_repos`. If `tree_id` is omitted, the most recently
+    updated checkout for `repo_key` is selected automatically. Optionally restrict matches to a
+    subdirectory or file via `path_prefix` (e.g. 'internal/agent') and cap hits with `limit` (1-20).
+    """
+    clean_query = (query or "").strip()
+    clean_repo = (repo_key or "").strip()
+    if not clean_query:
+        raise ToolError("query must not be empty.")
+    if not clean_repo:
+        raise ToolError("repo_key must not be empty. Call list_code_repos to see available repos.")
+
+    bounded_limit = max(1, min(int(limit), 20))
+    resolved_tree = (tree_id or "").strip()
+    extra_checkouts = 0
+    headers = get_headers()
+
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            if not resolved_tree:
+                rr = await client.get(
+                    f"{ZEP_API_URL}/code/repos",
+                    params={"repo_key": clean_repo},
+                    headers=headers,
+                )
+                if rr.status_code != 200:
+                    return f"Error [{rr.status_code}]: {rr.text}"
+                repos = rr.json().get("repos") or []
+                trees = (repos[0].get("trees") or []) if repos else []
+                if not trees:
+                    return (
+                        f"No synced checkouts found for repo_key '{clean_repo}'. "
+                        "Call list_code_repos to inspect available repositories."
+                    )
+                resolved_tree = trees[0]["tree_id"]
+                extra_checkouts = max(0, len(trees) - 1)
+
+            payload = {
+                "repo_key": clean_repo,
+                "tree_id": resolved_tree,
+                "query": clean_query,
+                "path_prefix": (path_prefix or "").strip(),
+                "limit": bounded_limit,
+            }
+            r = await client.post(f"{ZEP_API_URL}/code/search", json=payload, headers=headers)
+
+        if r.status_code == 503:
+            return "Code search unavailable: full-text and vector search backends failed."
+        if r.status_code != 200:
+            return f"Error [{r.status_code}]: {r.text}"
+
+        body = r.json()
+        hits = body.get("hits") or []
+        indexed_files = body.get("indexed_files", 0)
+        header = (
+            f"Code search results for '{clean_query}' in {clean_repo} "
+            f"(tree_id={resolved_tree}, indexed_files={indexed_files}"
+        )
+        if extra_checkouts:
+            header += f", +{extra_checkouts} older checkout(s)"
+        header += "):"
+
+        if not hits:
+            return f"{header}\nNo matching code chunks found."
+
+        out = [header]
+        for idx, hit in enumerate(hits, start=1):
+            rel_path = hit.get("rel_path") or ""
+            start_line = hit.get("start_line") or 1
+            end_line = hit.get("end_line") or start_line
+            sym_kind = (hit.get("symbol_kind") or "").strip()
+            sym_name = (hit.get("symbol_name") or "").strip()
+            symbol_label = " ".join(p for p in (sym_kind, sym_name) if p)
+            channels = "+".join(hit.get("channels") or []) or "unknown"
+            score = float(hit.get("score") or 0.0)
+            content = hit.get("content") or ""
+            if len(content) > MAX_CODE_HIT_CHARS:
+                content = content[:MAX_CODE_HIT_CHARS] + "\n... [truncated]"
+
+            loc = f"{rel_path}:{start_line}-{end_line}"
+            if symbol_label:
+                loc = f"{loc} ({symbol_label})"
+            out.append(f"\n[{idx}] {loc} [{channels} | score={score:.4f}]\n{content}")
+        return "\n".join(out)
+    except Exception as e:
+        return f"Failed to search code: {e}"
+
+
+if __name__ == "__main__":
+    mcp.run()

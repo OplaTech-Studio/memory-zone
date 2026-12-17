@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 1010" width="1300" height="1010">
+<title>Memory Zone pipelines</title><desc>Left: the temporal memory pipeline from queued episode to budgeted context. Right: the code index write path (diff, sync, embed) and query path (BM25 and vector channels fused with RRF).</desc>
+<defs><marker id="arr" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#a1a1aa"/></marker></defs>
+<rect width="1300" height="1010" fill="#09090b"/>
+<rect x="60" y="116" width="560" height="816" rx="14" fill="#0c0c0e" stroke="#27272a" stroke-width="1.2"/>
+<text x="90" y="150" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Temporal memory</text>
+<text x="590" y="150" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#71717a" font-weight="400" text-anchor="end" letter-spacing="0">partition: group_id</text>
+<line x1="60" y1="170" x2="620" y2="170" stroke="#27272a" stroke-width="1.2"/>
+<rect x="680" y="116" width="560" height="816" rx="14" fill="#0c0c0e" stroke="#27272a" stroke-width="1.2"/>
+<text x="710" y="150" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Code index</text>
+<text x="1210" y="150" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#71717a" font-weight="400" text-anchor="end" letter-spacing="0">partition: (repo_key, tree_id)</text>
+<line x1="680" y1="170" x2="1240" y2="170" stroke="#27272a" stroke-width="1.2"/>
+<path d="M340,330 L340,364" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M340,486 L340,520" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M340,642 L340,700" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M960,330 L960,364" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M825,646 L825,680" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M1095,646 L1095,680" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M825,782 L825,816" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<path d="M1095,782 L1095,816" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="60" y="58" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="24" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Memory and code pipelines</text>
+<text x="60" y="86" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Two independent pipelines over one Neo4j instance, kept apart by their partition keys.</text>
+<text x="100" y="198" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="start" letter-spacing="1.6">WRITE PATH</text>
+<rect x="100" y="210" width="480" height="121" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<rect x="120" y="228" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="133" y="242" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">1</text>
+<text x="158" y="243" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Queue</text>
+<text x="120" y="264" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">add_memory, KB upload or POST /memory/add</text>
+<text x="120" y="285" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">SQLite job queue, in order within a project</text>
+<text x="120" y="307" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">long episodes are split first</text>
+<rect x="100" y="366" width="480" height="121" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<rect x="120" y="384" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="133" y="398" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">2</text>
+<text x="158" y="399" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Extract</text>
+<text x="120" y="420" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Graphiti asks the LLM for entities, relations</text>
+<text x="120" y="441" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">and facts that contradict earlier ones</text>
+<text x="120" y="463" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">contradicted facts get expired_at</text>
+<rect x="100" y="522" width="480" height="121" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<rect x="120" y="540" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="133" y="554" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">3</text>
+<text x="158" y="555" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Store</text>
+<text x="120" y="576" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Neo4j temporal graph with valid_at, expired_at</text>
+<text x="120" y="597" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Change log in SQLite for offline mirrors</text>
+<text x="120" y="619" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">GET /projects/{id}/facts/feed</text>
+<text x="100" y="690" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="start" letter-spacing="1.6">READ PATH</text>
+<rect x="100" y="702" width="480" height="121" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<rect x="120" y="720" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="133" y="734" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">4</text>
+<text x="158" y="735" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Retrieve</text>
+<text x="120" y="756" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">get_context and search_memory</text>
+<text x="120" y="777" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">facts, entities, episodes within max_tokens</text>
+<text x="120" y="799" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">withheld items are reported</text>
+<text x="720" y="198" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="start" letter-spacing="1.6">WRITE PATH</text>
+<rect x="720" y="210" width="480" height="121" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<rect x="740" y="228" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="753" y="242" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">1</text>
+<text x="778" y="243" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Diff</text>
+<text x="740" y="264" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Client sends its (rel_path, sha256) manifest</text>
+<text x="740" y="285" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Server answers missing_or_changed, extra_on_server</text>
+<text x="740" y="307" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">secret and traversal paths rejected</text>
+<rect x="720" y="366" width="480" height="121" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<rect x="740" y="384" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="753" y="398" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">2</text>
+<text x="778" y="399" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Sync and embed</text>
+<text x="740" y="420" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Upsert Tree-sitter chunks, delete removed paths</text>
+<text x="740" y="441" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Reuse vectors by (model, dim, content_sha256)</text>
+<text x="740" y="463" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">only new chunks reach the embedder</text>
+<text x="720" y="534" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#71717a" font-weight="600" text-anchor="start" letter-spacing="1.6">READ PATH</text>
+<rect x="720" y="546" width="480" height="100" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<rect x="740" y="564" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="753" y="578" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">3</text>
+<text x="778" y="579" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Query</text>
+<text x="740" y="600" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">POST /code/search or MCP search_code</text>
+<text x="740" y="622" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">limit 1 to 20, optional path_prefix</text>
+<rect x="720" y="682" width="210" height="100" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="740" y="715" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">BM25</text>
+<text x="740" y="736" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">code_chunk_fts</text>
+<text x="740" y="758" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">weight 1.0</text>
+<rect x="990" y="682" width="210" height="100" rx="10" fill="#111113" stroke="#3f3f46" stroke-width="1.2"/>
+<text x="1010" y="715" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">Vector</text>
+<text x="1010" y="736" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">code_chunk_vec</text>
+<text x="1010" y="758" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">weight 1.15</text>
+<rect x="720" y="818" width="480" height="100" rx="10" fill="#18181b" stroke="#71717a" stroke-width="1.2"/>
+<rect x="740" y="836" width="26" height="20" rx="5" fill="#27272a"/>
+<text x="753" y="850" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#fafafa" font-weight="600" text-anchor="middle" letter-spacing="0">4</text>
+<text x="778" y="851" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#fafafa" font-weight="600" text-anchor="start" letter-spacing="0">RRF fusion</text>
+<text x="740" y="872" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">score = sum of w / (60 + rank)</text>
+<text x="740" y="894" font-family="'JetBrains Mono', 'SF Mono', Menlo, monospace" font-size="11.5" fill="#71717a" font-weight="400" text-anchor="start" letter-spacing="0">503 only if every channel fails</text>
+<text x="60" y="974" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#a1a1aa" font-weight="400" text-anchor="start" letter-spacing="0">Flushing a project's memory never touches code chunks, and deleting a checkout never touches facts.</text>
+</svg>

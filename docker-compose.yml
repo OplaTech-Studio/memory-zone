@@ -1,0 +1,35 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${HOST_PORT:-8080}:8080"   # UI, REST API and MCP (/mcp)
+    env_file: .env
+    environment:
+      - NEO4J_URI=bolt://neo4j:7687
+    volumes:
+      - app_data:/app/data   # SQLite: projects, API keys, KB documents, job queue
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # The knowledge graph. 5.26+ is required (graphiti uses vector.similarity.*).
+  neo4j:
+    image: neo4j:5.26
+    environment:
+      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
+    ports:
+      - "127.0.0.1:7474:7474"   # graph browser, local only
+      - "127.0.0.1:7687:7687"   # bolt, for running the backend on the host
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474/ || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  app_data:
+  neo4j_data:

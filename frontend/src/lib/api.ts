@@ -1,0 +1,47 @@
+// Empty = same origin: the backend serves this UI, so API calls are relative. Set
+// NEXT_PUBLIC_API_BASE only when running the UI on its own dev server (npm run dev).
+//
+// A scheme-less value (e.g. "api.example.com") would make every fetch() a RELATIVE url that the
+// browser resolves against the page origin, so a scheme is forced onto anything non-empty.
+export function normalizeApiBase(raw: string | undefined): string {
+  const value = raw?.trim().replace(/\/+$/, "");
+  if (!value) return "";
+  return /^https?:\/\//.test(value) ? value : `https://${value}`;
+}
+
+export const API_BASE = normalizeApiBase(process.env.NEXT_PUBLIC_API_BASE);
+
+/** Where agents reach the MCP server: the same service, at /mcp (stateless Streamable HTTP). */
+export function mcpUrl(): string {
+  const origin = API_BASE || (typeof window === "undefined" ? "" : window.location.origin);
+  return `${origin}/mcp`;
+}
+
+/** Dispatched when a JWT-authenticated request comes back 401 — the session is over. */
+export const SESSION_EXPIRED_EVENT = "auth:session-expired";
+
+/**
+ * fetch() for endpoints authenticated by the *JWT*, which expires (1 day, server-side).
+ *
+ * A 401 here means the session is gone, and the app must stop pretending otherwise: without
+ * this the dashboard kept rendering because its data calls use a separate API key — those
+ * never expire — so the user sat on a live-looking dashboard where every management action
+ * silently failed and only logout worked.
+ *
+ * Use plain fetch() for API-key endpoints: a 401 there means one revoked key, not a dead
+ * session, and signing the user out over it would be wrong.
+ */
+export async function jwtFetch(
+  path: string,
+  token: string | null,
+  init: RequestInit & { headers?: Record<string, string> } = {},
+): Promise<Response> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { ...init.headers, Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) {
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  }
+  return res;
+}

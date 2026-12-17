@@ -1,0 +1,120 @@
+"""Pydantic request / response schemas."""
+
+from uuid import UUID
+
+from pydantic import BaseModel
+
+
+class AddMessageRequest(BaseModel):
+    project_id: str
+    # Optional, like every other agent_id here. Omitted, the episode lands on the bare
+    # project group, which resolve_group_ids always includes — so a write with no agent_id
+    # is still found by a read with no agent_id. Requiring it forced every caller to invent
+    # a value, and an invented one that differs from the reader's returns nothing silently.
+    agent_id: str | None = None
+    message: str
+    saga: str | None = None
+    session_id: str | None = None  # conversation thread; maps onto a saga
+    role: str | None = None  # "user" | "assistant" | "system"
+    timestamp: str | None = None  # ISO 8601; defaults to now if omitted
+    # Optional caller-chosen job id (a UUID). Sending the same id again — a client retrying
+    # after a timeout, or replaying its outbox — returns the existing job instead of queueing
+    # the message a second time and paying for its extraction twice.
+    job_id: UUID | None = None
+
+
+class RetrieveContextRequest(BaseModel):
+    project_id: str
+    agent_id: str | None = None  # scope to one agent; omit to search the whole project
+    query: str
+    num_results: int = 10
+    search_type: str = "edges"  # "edges" or "hybrid"
+    start_date: str | None = None
+    end_date: str | None = None
+    # Ceiling on the assembled /memory/context block, in estimated tokens. None uses
+    # CONTEXT_MAX_TOKENS; 0 removes the cap. num_results bounds how many items come back,
+    # which is not the same thing: <EPISODES> prints ingested messages verbatim, so ten items
+    # can be ten lines or ten thousand words. Ignored by /memory/search, which returns rows
+    # rather than one string.
+    max_tokens: int | None = None
+
+
+class CreateKeyRequest(BaseModel):
+    name: str
+
+
+class InjectEntityRequest(BaseModel):
+    project_id: str
+    agent_id: str | None = None  # scope to one agent; omit for project-level
+    name: str
+    summary: str
+    labels: list[str] = ["Entity"]
+
+
+class InjectEdgeRequest(BaseModel):
+    project_id: str
+    agent_id: str | None = None  # scope to one agent; omit for project-level
+    source_node_uuid: str
+    target_node_uuid: str
+    name: str
+    fact: str
+
+
+class ProjectCreate(BaseModel):
+    id: str  # group_id string
+    name: str | None = None  # defaults to the id
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    created_at: str
+
+
+class ProjectUpdate(BaseModel):
+    name: str
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+    role: str
+    username: str
+
+
+class APIKeyResponse(BaseModel):
+    id: str
+    prefix: str
+    name: str
+    created_at: str
+    user_id: int | None = None
+
+
+
+class KbDiffEntry(BaseModel):
+    """One file the caller holds locally, by relative path and content hash."""
+
+    path: str
+    # Hex SHA-256 of the file's bytes, or None where the caller could not compute one — the
+    # browser's crypto.subtle is unavailable outside a secure context. None must read as
+    # "unknown", which resolves to "modified": a guess that re-uploads costs money, a guess
+    # that skips loses an update silently.
+    sha256: str | None = None
+
+
+class KbDiffRequest(BaseModel):
+    project_id: str
+    files: list[KbDiffEntry]
+
+
+class KbEditRequest(BaseModel):
+    """Replace a document's extracted text and rebuild its memory from the new text."""
+
+    project_id: str
+    text: str
+    title: str | None = None

@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+html {
+  font-size: 16px;
+  color-scheme: dark;
+}
+
+/* Monochrome Dark design tokens (Linear / Vercel aesthetic).
+   Flat zinc surfaces, crisp hairline borders, high-contrast monochrome primary actions,
+   and semantic status colors reserved strictly for data meaning. */
+@theme {
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+
+  --color-canvas: #09090b;      /* app background, code blocks */
+  --color-panel: #0e0e11;       /* cards, header, sidebar */
+  --color-panel-2: #141418;     /* inset rows, inputs, subtle surfaces */
+  --color-panel-3: #1c1c22;     /* active rows, chips, hover states */
+  --color-line: #23232a;        /* default hairline borders */
+  --color-line-strong: #32323c; /* emphasized borders, dividers, kbd */
+  --color-ink: #fafafa;         /* primary text */
+  --color-ink-2: #c4c4cc;       /* secondary body text */
+  --color-muted: #848492;       /* labels, metadata */
+  --color-faint: #52525e;       /* subtle separators, idle icons */
+
+  --color-accent: #fafafa;        /* monochrome primary action fill */
+  --color-accent-strong: #e4e4e7; /* primary hover fill */
+  --color-accent-soft: #d4d4d8;   /* highlighted text / icons */
+  --color-second: #a1a1aa;        /* secondary accent */
+  --color-second-strong: #d4d4d8;
+
+  --animate-fade-in: fade-in 0.14s ease-out;
+  --animate-slide-in: slide-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-slide-left: slide-left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes slide-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes slide-left {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+body {
+  color: var(--color-ink);
+  background: var(--color-canvas);
+  font-family: var(--font-sans), sans-serif;
+}
+
+/* Consistent accessible keyboard focus indicator across interactive controls. */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid rgb(250 250 250 / 0.55);
+  outline-offset: 2px;
+}
+
+input, textarea, select {
+  color: var(--color-ink);
+}
+input::placeholder, textarea::placeholder {
+  color: var(--color-faint);
+}
+input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: invert(0.75);
+}
+
+::selection {
+  background: rgb(250 250 250 / 0.18);
+  color: var(--color-ink);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+/* Subtle floating surface for HUD controls over the 2D/3D graph canvas. */
+.glass {
+  background: rgb(14 14 17 / 0.90);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--color-line-strong);
+}
+
+/* Flat dark canvas for content views — no aurora glow or dot grid. */
+.app-backdrop {
+  background: var(--color-canvas);
+}
+
+.btn-accent {
+  background-color: var(--color-accent);
+  color: var(--color-canvas);
+  font-weight: 500;
+  border-radius: 8px;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+.btn-accent:hover:not(:disabled) {
+  background-color: var(--color-accent-strong);
+}
+
+.btn-second {
+  background-color: var(--color-panel-2);
+  color: var(--color-ink);
+  border: 1px solid var(--color-line-strong);
+  font-weight: 500;
+  border-radius: 8px;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.btn-second:hover:not(:disabled) {
+  background-color: var(--color-panel-3);
+  border-color: var(--color-faint);
+}
+
+/* Hover tooltip shared by force-graph and 3d-force-graph. */
+.float-tooltip-kap {
+  background: rgb(14 14 17 / 0.96) !important;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 8px !important;
+  padding: 7px 10px !important;
+  font: 12px/1.45 var(--font-geist-sans), sans-serif !important;
+  color: var(--color-ink-2) !important;
+  max-width: 280px;
+  box-shadow: 0 8px 24px -6px rgb(0 0 0 / 0.65);
+}

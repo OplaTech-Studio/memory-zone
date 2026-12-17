@@ -1,0 +1,140 @@
+"""Smoke test of the code index against a real Neo4j 5.26+. Skipped unless MZ_NEO4J_TEST_URI is set.
+
+    MZ_NEO4J_TEST_URI=bolt://localhost:7687 MZ_NEO4J_TEST_PASSWORD=... python -m app.test_code_neo4j
+
+Use a DISPOSABLE database: the vector index code_chunk_vec is server-wide, and this test creates
+it with MZ_NEO4J_TEST_DIM dimensions (default 8), recreating it if it has another size.
+
+Runs the schema statements, sync (UNWIND write + embedding reuse), bm25 and vector search
+(db.index.vector.queryNodes), the self-heal probe and both deletes, and EXPLAINs the lookups
+whose index use cannot be checked without a server.
+"""
+
+import asyncio
+import hashlib
+import os
+import sys
+import tempfile
+import uuid
+
+URI = os.environ.get("MZ_NEO4J_TEST_URI", "")
+if not URI:
+    print("test_code_neo4j: skipped (set MZ_NEO4J_TEST_URI to run against a disposable Neo4j)")
+    sys.exit(0)
+
+os.environ.setdefault("NEO4J_PASSWORD", "x")
+os.environ.setdefault("ADMIN_PASSWORD", "x")
+os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
+os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'code.db')}"
+
+from types import SimpleNamespace  # noqa: E402
+
+from graphiti_core.driver.neo4j_driver import Neo4jDriver  # noqa: E402
+
+from app.config import settings  # noqa: E402
+from app.models.database import Base, engine  # noqa: E402
+from app.services import code_index  # noqa: E402
+
+DIM = int(os.environ.get("MZ_NEO4J_TEST_DIM", "8"))
+REPO = f"smoke-{uuid.uuid4().hex[:12]}"
+T1, T2 = uuid.uuid4().hex, uuid.uuid4().hex
+
+
+class Embedder:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def create_batch(self, texts):
+        self.calls += 1
+        out = []
+        for t in texts:
+            d = hashlib.sha256(t.lower().encode()).digest()
+            v = [b / 255 for b in d[:DIM]] + [0.0] * max(0, DIM - 32)
+            v[0] = 5.0 if "token" in t.lower() else 0.0
+            out.append(v)
+        return out
+
+
+def _file(rel, content, symbol):
+    return {"rel_path": rel, "sha256": hashlib.sha256(content.encode()).hexdigest(), "language": "go",
+            "chunks": [{"chunk_index": 0, "symbol_name": symbol, "symbol_kind": "func",
+                        "start_line": 1, "end_line": 3, "content": content}]}
+
+
+def _ops(plan) -> set[str]:
+    if not plan:
+        return set()
+    out = {plan.get("operatorType", "").split("@")[0]}
+    for child in plan.get("children", []):
+        out |= _ops(child)
+    return out
+
+
+async def _explain(driver, query, **params) -> set[str]:
+    res = await driver.execute_query("EXPLAIN " + query, **params)
+    return _ops(res.summary.plan)
+
+
+async def main() -> None:
+    Base.metadata.create_all(bind=engine)
+    settings.embedder_model = "smoke-embed"
+    driver = Neo4jDriver(URI, os.environ.get("MZ_NEO4J_TEST_USER", "neo4j"),
+                         os.environ.get("MZ_NEO4J_TEST_PASSWORD", ""))
+    emb = Embedder()
+    g = SimpleNamespace(driver=driver, embedder=emb)
+    try:
+        assert await code_index.init_code_indexes(driver), "schema statements failed"
+        print("OK  schema: constraint, range, full-text indexes")
+
+        f1 = _file("internal/auth/jwt.go", "func VerifyToken() bool { return true }", "VerifyToken")
+        f2 = _file("internal/authz/policy.go", "func Allow() bool { return true }", "Allow")
+        root = code_index.compute_root_hash({f["rel_path"]: f["sha256"] for f in (f1, f2)})
+        res = await code_index.sync_files(g, REPO, T1, root, [f1, f2], [])
+        assert res["in_sync"] and res["pending_embeddings"] == 0, res
+        calls = emb.calls
+        f1b = _file("internal/auth/jwt.go", "func VerifyToken() bool { return true }", "VerifyToken")
+        res = await code_index.sync_files(g, REPO, T2, code_index.compute_root_hash(
+            {f1b["rel_path"]: f1b["sha256"]}), [f1b], [])
+        assert res["in_sync"] and emb.calls == calls, "identical chunk was embedded again"
+        print("OK  sync: UNWIND write, vector index created, embedding reused across checkouts")
+
+        await driver.execute_query("CALL db.awaitIndexes(120)")
+        for _ in range(20):  # full-text refresh is near-real-time, not immediate
+            out = await code_index.search_code(g, REPO, T1, "VerifyToken", "internal/auth", 5)
+            if out["hits"] and "bm25" in out["hits"][0]["channels"]:
+                break
+            await asyncio.sleep(0.5)
+        hit = out["hits"][0]
+        assert hit["rel_path"] == "internal/auth/jwt.go", out
+        assert {"bm25", "vector"} <= set(hit["channels"]), out
+        assert all(h["rel_path"].startswith("internal/auth/") for h in out["hits"]), out
+        print("OK  search: bm25 + vector (queryNodes), prefix matches whole segments")
+
+        ops = await _explain(driver, code_index._DELETE_TREE_CYPHER, repo_key=REPO, tree_id=T1, batch=1)
+        print("    delete-tree plan:", sorted(ops))
+        assert any("IndexSeek" in o or "IndexScan" in o for o in ops), "checkout lookups scan the label"
+        ops = await _explain(driver, code_index._REUSE_CYPHER, shas=["x"], model="m", dim=DIM)
+        print("    reuse plan:", sorted(ops))
+        assert any("IndexSeek" in o for o in ops), "embedding reuse does not use code_chunk_sha"
+        ops = await _explain(driver, code_index._WRITE_CYPHER, repo_key=REPO, tree_id=T1,
+                             paths=["a"], rows=[])
+        print("    write plan:", sorted(ops))
+        assert any("IndexSeek" in o for o in ops), "per-file delete does not use code_chunk_tree"
+
+        out = await code_index.delete_tree(driver, REPO, T1)
+        assert out["deleted_chunks"] == 2 and out["deleted_files"] == 2, out
+        out = await code_index.delete_repo(driver, REPO)
+        assert out["deleted_chunks"] == 1, out
+        res = await driver.execute_query(
+            "MATCH (c:CodeChunk {repo_key: $r}) RETURN count(c) AS n", r=REPO)
+        assert res.records[0]["n"] == 0
+        print("OK  delete one checkout, then the repo")
+    finally:
+        await driver.execute_query(
+            "MATCH (c:CodeChunk {repo_key: $r}) DETACH DELETE c", r=REPO)
+        await driver.close()
+    print("test_code_neo4j: OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

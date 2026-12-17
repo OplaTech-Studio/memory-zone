@@ -1,0 +1,275 @@
+<div align="center">
+
+# Memory Zone
+
+**Self-hosted long-term memory and remote code search for AI coding agents.**
+
+A temporal knowledge graph and a hybrid code index behind one MCP endpoint.
+One application container, one Neo4j instance.
+
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-18181b?style=flat-square&labelColor=09090b&color=27272a)](backend/requirements.txt)
+[![Next.js 16](https://img.shields.io/badge/Next.js-16-18181b?style=flat-square&labelColor=09090b&color=27272a)](frontend/package.json)
+[![Neo4j 5.26+](https://img.shields.io/badge/Neo4j-5.26+-18181b?style=flat-square&labelColor=09090b&color=27272a)](docker-compose.yml)
+[![MCP Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-18181b?style=flat-square&labelColor=09090b&color=27272a)](backend/mcp_server.py)
+[![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-18181b?style=flat-square&labelColor=09090b&color=27272a)](docker-compose.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-18181b?style=flat-square&labelColor=09090b&color=27272a)](LICENSE)
+
+[Features](#features) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
+
+</div>
+
+![Memory Zone graph explorer with the Adyen entity selected](assets/screenshots/graph.png)
+
+Coding agents forget everything when a session ends: the decisions you made, the gotchas you hit, the shape of the codebase. Memory Zone gives them a memory that lasts. Agents write facts as they work and read back a compact, relevant context at the start of the next session, from any machine. Facts that change are kept with their history, so an agent can see what used to be true and when it stopped being true.
+
+## Features
+
+- **Temporal knowledge graph.** Entities, facts and episodes per project, built on [Graphiti](https://github.com/getzep/graphiti). A contradicted fact is expired with a timestamp, never silently overwritten.
+- **Remote code search.** Sync a repository's Tree-sitter chunks once, then search them from anywhere with keyword and semantic ranking combined. Each git worktree or machine keeps its own copy.
+- **Works with your agent.** One MCP endpoint for Claude Code, Cursor, Codex CLI, Antigravity or any `mcp-remote` client.
+- **Knowledge base.** Upload `.md`, `.txt`, `.pdf`, `.docx`, `.pptx` or `.xlsx` files and they become part of the project's memory.
+- **Dashboard.** Explore the graph in 2D or 3D, browse the fact timeline, search indexed code and copy ready-made client configuration.
+- **Bring your own model.** Any OpenAI-compatible endpoint: OpenAI, DeepSeek, OpenRouter, vLLM, Ollama and others.
+- **Small footprint.** One app container and Neo4j. No Postgres, Kafka, Redis or separate workers.
+
+## A Tour of the Dashboard
+
+Every screenshot below comes from a demo project, `github.com/acme/storefront`: two months of an agent working on a Go checkout service, four team documents and the service's code.
+
+### Graph
+
+Every entity the agents have learned about and how they connect, in 2D or 3D. Search for an entity to focus it: the side panel shows its summary and every relation, each with a link to the conversation it came from.
+
+![Graph explorer in 3D showing the whole project](assets/screenshots/graph-3d.png)
+
+### Facts
+
+The fact ledger lists every extracted relationship as subject, relation and object. Filter it, open a fact's source lineage, mark a fact as no longer true, or delete one that was never true. The metrics above it say how each number was obtained: `counted` rows, `measured` tokens from the model API, or `estimated` sizes.
+
+![Fact ledger with extracted relationships](assets/screenshots/facts.png)
+
+Source lineage traces a fact back to the exact episode it was extracted from and who sent it.
+
+![Fact lineage showing the episode a fact came from](assets/screenshots/fact-lineage.png)
+
+### Search
+
+Press `⌘K` to search the project's memory. **Facts** returns matching relationships, **Hybrid** adds entities, and **Context** shows the exact block an agent receives from `get_context`, with each fact's `valid_at` and `invalid_at` dates.
+
+![Memory search returning facts](assets/screenshots/search.png)
+
+![Context mode showing the compiled block an agent receives](assets/screenshots/search-context.png)
+
+### Episodes
+
+The raw messages and document chunks memory was built from, newest first. Deleting an episode also removes the facts that came only from it.
+
+![Source episodes list](assets/screenshots/episodes.png)
+
+### Knowledge Base
+
+Upload files or a whole folder. Each document shows its size, chunk count and whether it has reached memory.
+
+![Knowledge base with four uploaded documents](assets/screenshots/knowledge-base.png)
+
+Open a document to see its summary and every fact memory took from it, so a misread document is caught before an agent repeats it.
+
+![A document's summary and the facts extracted from it](assets/screenshots/knowledge-base-document.png)
+
+### Sagas
+
+Rolling summaries of each conversation thread or document, rebuilt on demand. An agent can read a whole session's outcome in a few sentences.
+
+![Saga summaries](assets/screenshots/sagas.png)
+
+### Communities
+
+Related entities clustered into topics, each with a generated summary: incidents, payments, team ownership and so on.
+
+![Communities of related entities](assets/screenshots/communities.png)
+
+### Code Index
+
+Checkouts synced by `kode`, with file and chunk counts and the embedding model used. Search by meaning or by exact symbol; results show the matching function with syntax highlighting and which ranking channels found it.
+
+![Code search results for a natural-language query](assets/screenshots/code-index.png)
+
+### API Keys & Connect
+
+Create a key per machine or client, then copy a ready-made configuration for kode, Claude, Cursor, Codex or Antigravity.
+
+![API keys and client configuration](assets/screenshots/api-keys.png)
+
+### Projects
+
+One project per codebase or topic. Create, rename, flush a project's memory or delete it.
+
+![Project list](assets/screenshots/projects.png)
+
+## Quickstart
+
+You need Docker with Compose v2, and an OpenAI-compatible endpoint that serves a chat model with JSON-schema structured output and an embedding model.
+
+**1. Configure.**
+
+```sh
+git clone https://github.com/OplaTech-Studio/memory-zone.git && cd memory-zone
+cp .env.example .env
+```
+
+Fill in `.env`:
+
+```env
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=your-strong-password
+# At least 32 characters: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+JWT_SECRET_KEY=
+NEO4J_PASSWORD=your-neo4j-password
+
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_API_KEY=sk-...
+LLM_MODEL=gpt-4.1-mini
+EMBEDDER_MODEL=text-embedding-3-small
+EMBEDDING_DIM=1536
+```
+
+> [!IMPORTANT]
+> `EMBEDDING_DIM` must equal your embedding model's vector size (the default is `1024`). A mismatch raises no error; search quality just quietly drops.
+
+**2. Start.**
+
+```sh
+docker compose up -d --build
+```
+
+**3. Sign in.** Open http://localhost:8080 and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD`. Under **API Keys & Connect**, create a key and copy the snippet for your client.
+
+## Running with Docker Compose
+
+The stack has two services: `app` (UI, REST API and MCP on port `8080`) and `neo4j`. Data lives in two named volumes, `app_data` (SQLite) and `neo4j_data` (the graph), so it survives restarts and rebuilds.
+
+| Task | Command |
+|---|---|
+| Start or apply `.env` changes | `docker compose up -d` |
+| Check status and health | `docker compose ps` |
+| Follow the app log | `docker compose logs -f app` |
+| Update to the latest code | `git pull && docker compose up -d --build` |
+| Restart the app only | `docker compose restart app` |
+| Stop, keeping all data | `docker compose down` |
+| Delete everything, data included | `docker compose down -v` |
+
+**Change the port.** Set `HOST_PORT=9000` in `.env` and run `docker compose up -d`. The app is then at http://localhost:9000.
+
+**Health checks.** `GET /healthz` answers as soon as the process is up. `GET /health` also checks the Neo4j connection and reports which models are configured.
+
+**Neo4j Browser.** Neo4j's ports are published on `127.0.0.1` only. Open http://localhost:7474 and sign in as `neo4j` with `NEO4J_PASSWORD`.
+
+**Connect an agent before opening the UI.** Set `DEFAULT_ADMIN_KEY=zp_live_...` in `.env` and the key is created on first start. This helps with scripted or headless setups.
+
+**Back up and restore.** Stop the stack so both databases are consistent, then archive the two volumes. Compose prefixes volume names with the project directory; `docker volume ls` shows the exact names.
+
+```sh
+docker compose stop
+docker run --rm -v memory-zone_app_data:/app_data -v memory-zone_neo4j_data:/neo4j_data \
+  -v "$PWD":/backup alpine tar czf /backup/memory-zone-backup.tgz /app_data /neo4j_data
+docker compose start
+```
+
+To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped.
+
+## Connect an Agent
+
+Every MCP request carries an API key and the project it works on:
+
+| Header | Value |
+|---|---|
+| `Authorization` | `Bearer <api_key>` |
+| `X-Zep-Project-Id` | The project for memory tools. Code search tools can query any synced repository. |
+
+**Cursor, Antigravity, Codex CLI** (Streamable HTTP):
+
+```json
+{
+  "mcpServers": {
+    "memory-zone": {
+      "url": "http://localhost:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer zp_live_YOUR_API_KEY",
+        "X-Zep-Project-Id": "my-project"
+      }
+    }
+  }
+}
+```
+
+**Claude Desktop, Claude Code** (through `mcp-remote`):
+
+```json
+{
+  "mcpServers": {
+    "memory-zone": {
+      "command": "npx",
+      "args": [
+        "-y", "mcp-remote", "http://localhost:8080/mcp",
+        "--header", "Authorization: Bearer zp_live_YOUR_API_KEY",
+        "--header", "X-Zep-Project-Id: my-project"
+      ]
+    }
+  }
+}
+```
+
+The dashboard's **API Keys & Connect** page generates these snippets with your key and project filled in.
+
+## MCP Tools
+
+| Tool | What the agent can do |
+|---|---|
+| `get_context` | Get the relevant facts, entities and episodes for a task, sized to a token budget |
+| `search_memory` | Search the project's memory |
+| `add_memory` | Save a fact, decision or conversation turn |
+| `delete_entity` | Remove a wrongly extracted entity |
+| `delete_fact` | Remove a wrong fact. A fact that changed should be added again instead, to keep its history. |
+| `run_sagas` | Compact long conversations into short summaries |
+| `build_communities` | Group related entities into topics |
+| `list_code_repos` | List synced repositories and checkouts |
+| `search_code` | Search a synced checkout by keyword and meaning |
+
+## How It Works
+
+Everything runs in one Python process: the REST API, the MCP endpoint, background ingestion and the dashboard. Memory and code live side by side in Neo4j under separate keys, so clearing one never touches the other.
+
+![Memory Zone architecture: clients, app container, Neo4j and the model endpoint](assets/architecture.png)
+
+Memory is written through a queue and extracted into the graph by the LLM; code is synced as chunks and searched with keyword and vector ranking fused together.
+
+![Temporal memory pipeline and code index pipeline with hybrid search](assets/hybrid-pipelines.png)
+
+## Configuration
+
+Settings are environment variables in `.env`. [`.env.example`](.env.example) lists them with comments.
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `ADMIN_PASSWORD` | yes | | Password of the dashboard account |
+| `JWT_SECRET_KEY` | yes | | Session signing key, at least 32 characters |
+| `NEO4J_PASSWORD` | yes | | Neo4j password |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY` | yes | | Endpoint for the chat model and the embedder |
+| `LLM_MODEL`, `EMBEDDER_MODEL` | yes | | Model names as the endpoint serves them |
+| `EMBEDDING_DIM` | | `1024` | Vector size of `EMBEDDER_MODEL` |
+| `ADMIN_USERNAME` | | `admin` | Dashboard user name |
+| `LLM_BASE_URL`, `LLM_API_KEY` | | | Separate endpoint for the chat model |
+| `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY` | | | Separate endpoint for the embedder |
+| `INGEST_CONCURRENCY` | | `2` | Projects ingested in parallel; keep within your LLM rate limit |
+| `DEFAULT_ADMIN_KEY` | | | API key created on first start |
+| `HOST_PORT` | | `8080` | Port published on the host |
+
+If ingestion fails, check `docker compose logs app`: at startup the app checks that the configured models exist and logs what it found.
+
+## Contributing
+
+Development setup, tests, project layout and design rules are in [AGENTS.md](AGENTS.md).
+
+## License
+
+[MIT](LICENSE)

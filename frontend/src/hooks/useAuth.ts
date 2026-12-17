@@ -1,0 +1,76 @@
+"use client";
+
+import { useState, useCallback, useEffect } from "react";
+import { API_BASE, SESSION_EXPIRED_EVENT } from "@/lib/api";
+
+export function useAuth() {
+  const [token, setToken] = useState<string | null>(null);
+  const [username, setUsername] = useState<string | null>(null);
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  const handleLogin = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    try {
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setToken(data.access_token);
+        setUsername(data.username);
+        localStorage.setItem("token", data.access_token);
+        localStorage.setItem("username", data.username);
+        setLoginPassword("");
+      } else {
+        const errData = await res.json();
+        setLoginError(errData.detail || "Invalid credentials");
+      }
+    } catch {
+      setLoginError("Connection failed");
+    }
+  }, [loginUsername, loginPassword]);
+
+  const handleLogout = useCallback(() => {
+    setToken(null);
+    setUsername(null);
+    localStorage.removeItem("token");
+    localStorage.removeItem("username");
+  }, []);
+
+  // Restore an existing session only — every visitor must sign in explicitly.
+  useEffect(() => {
+    const storedToken = localStorage.getItem("token");
+    if (storedToken) {
+      setToken(storedToken);
+      setUsername(localStorage.getItem("username"));
+    }
+  }, []);
+
+  // The server rejected our JWT: back to the login screen rather than a dashboard that
+  // looks alive but cannot act.
+  useEffect(() => {
+    const onExpired = () => {
+      handleLogout();
+      setLoginError("Your session expired. Please sign in again.");
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [handleLogout]);
+
+  return {
+    token,
+    username,
+    loginUsername,
+    setLoginUsername,
+    loginPassword,
+    setLoginPassword,
+    loginError,
+    handleLogin,
+    handleLogout,
+  };
+}

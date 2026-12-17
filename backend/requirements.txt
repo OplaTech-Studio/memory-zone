@@ -1,0 +1,29 @@
+fastapi==0.137.1
+uvicorn==0.49.0
+sqlalchemy==2.0.51
+graphiti-core==0.29.2
+python-dotenv==1.2.2
+openai==2.42.0
+neo4j==6.2.0
+pydantic==2.13.4
+pydantic-settings>=2.6.0
+httpx==0.28.1
+pyjwt==2.10.1
+passlib[bcrypt]==1.7.4
+bcrypt==4.2.0
+mcp==1.28.1
+fastmcp==3.4.4
+
+
+# Knowledge-base document parsing. All pure Python — no system libraries, so the image
+# needs nothing extra. Imported lazily in app/services/kb.py, so the rest of the service
+# still starts if one is missing; only that format's uploads fail, and they say so.
+pypdf==6.16.2
+python-docx==1.2.0
+# openpyxl pulls in only et-xmlfile. There is deliberately no python-pptx: it would add
+# Pillow, lxml and XlsxWriter to read a zip of XML, and Pillow is an image decoder this
+# service never calls but would ship in production. _parse_pptx uses zipfile + ElementTree.
+openpyxl==3.1.5
+# Already pulled in by fastapi, pinned explicitly because /kb/documents is multipart.
+python-multipart==0.0.32
+
