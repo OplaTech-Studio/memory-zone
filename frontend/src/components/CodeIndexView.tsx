@@ -948,6 +948,7 @@ export default function CodeIndexView({
                   </div>
                 ) : detailTab === "graph" ? (
                   <CodeGraphPanel
+                    key={`${selectedTree.repo_key}/${selectedTree.tree_id}`}
                     token={token}
                     repoKey={selectedTree.repo_key}
                     treeId={selectedTree.tree_id}

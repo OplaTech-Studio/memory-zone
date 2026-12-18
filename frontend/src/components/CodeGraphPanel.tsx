@@ -26,6 +26,7 @@ import {
 
 import { jwtFetch } from "@/lib/api";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
+import { isAbortError, latestRequest } from "@/lib/latestRequest";
 
 const ForceGraph2D = lazy(() => import("react-force-graph-2d"));
 
@@ -223,6 +224,21 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
   const fgRef = useRef<ForceGraphRef | undefined>(undefined);
   const [canvasSize, setCanvasSize] = useState({ width: 640, height: 560 });
   const [expanded, setExpanded] = useState(false);
+  // One in-flight request per kind: a newer click aborts the older one (lib/latestRequest.ts).
+  const graphReq = useRef(latestRequest());
+  const inspectReq = useRef(latestRequest());
+  // Fit once per loaded graph, when its layout has settled. A fixed timer fired before the
+  // nodes had spread out, and fitting on every engine stop would undo the user's zoom after a drag.
+  const fitPending = useRef(false);
+
+  useEffect(() => {
+    const graph = graphReq.current;
+    const inspect = inspectReq.current;
+    return () => {
+      graph.cancel();
+      inspect.cancel();
+    };
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -252,6 +268,7 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
   const loadGraph = useCallback(
     async (nextMode: GraphMode, nextPrefix: string) => {
       if (!token) return;
+      const signal = graphReq.current.start();
       setLoadingGraph(true);
       setGraphError(null);
       try {
@@ -260,19 +277,21 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
         const res = await jwtFetch(
           `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/graph?${params}`,
           token,
+          { signal },
         );
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));
-          setGraphError(body.detail || `Failed to load code graph (${res.status}).`);
+          if (!signal.aborted) setGraphError(body.detail || `Failed to load code graph (${res.status}).`);
           return;
         }
         const data: CheckoutGraphResponse = await res.json();
+        if (signal.aborted) return;
+        fitPending.current = true;
         setGraphResp(data);
-        window.setTimeout(() => fgRef.current?.zoomToFit(350, 36), 250);
-      } catch {
-        setGraphError("Could not load checkout code graph.");
+      } catch (err) {
+        if (!isAbortError(err) && !signal.aborted) setGraphError("Could not load checkout code graph.");
       } finally {
-        setLoadingGraph(false);
+        if (!signal.aborted) setLoadingGraph(false);
       }
     },
     [token, repoKey, treeId],
@@ -293,11 +312,13 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
     async (symbolOrPath: string) => {
       const clean = symbolOrPath.trim();
       if (!token || !clean) return;
+      const signal = inspectReq.current.start();
       setInspectInput(clean);
       setInspectLoading(true);
       setInspectError(null);
       try {
         const res = await jwtFetch("/code/inspect", token, {
+          signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -310,14 +331,15 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
         });
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));
-          setInspectError(body.detail || `Inspect failed (${res.status}).`);
+          if (!signal.aborted) setInspectError(body.detail || `Inspect failed (${res.status}).`);
           return;
         }
-        setInspectData(await res.json());
-      } catch {
-        setInspectError("Could not inspect symbol.");
+        const data: InspectResponse = await res.json();
+        if (!signal.aborted) setInspectData(data);
+      } catch (err) {
+        if (!isAbortError(err) && !signal.aborted) setInspectError("Could not inspect symbol.");
       } finally {
-        setInspectLoading(false);
+        if (!signal.aborted) setInspectLoading(false);
       }
     },
     [token, repoKey, treeId],
@@ -511,6 +533,7 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
         {/* 2D Force Graph Canvas */}
         <div
           ref={containerRef}
+          aria-busy={loadingGraph}
           className={`relative bg-canvas border border-line rounded-xl overflow-hidden ${
             expanded ? "h-full min-h-[420px]" : "min-h-[560px] h-[calc(100vh-310px)] max-h-[760px]"
           }`}
@@ -560,6 +583,11 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
                 linkDirectionalArrowLength={4.5}
                 linkDirectionalArrowRelPos={1}
                 linkLabel={(l) => `<div class="float-tooltip-kap">${esc((l as SimLink).label)}</div>`}
+                onEngineStop={() => {
+                  if (!fitPending.current) return;
+                  fitPending.current = false;
+                  fgRef.current?.zoomToFit(400, 36);
+                }}
                 onNodeClick={(n) => {
                   const sn = n as SimNode;
                   void runInspect(sn.symbol_name || sn.rel_path);
@@ -569,7 +597,8 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
                   if (globalScale < 1.05) return;
                   const sn = n as SimNode;
                   if (sn.x === undefined || sn.y === undefined) return;
-                  const fontSize = Math.max(9, 11 / globalScale);
+                  // 11 px on screen at every zoom level; a floor in graph units grew without bound.
+                  const fontSize = 11 / globalScale;
                   ctx.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
                   ctx.textAlign = "center";
                   ctx.textBaseline = "top";
@@ -578,6 +607,17 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
                 }}
               />
             </Suspense>
+          )}
+
+          {/* A refetch keeps the current graph on screen, so say that a new one is coming. */}
+          {loadingGraph && graphResp && (
+            <div
+              role="status"
+              className="absolute left-1/2 top-3 -translate-x-1/2 px-3 py-1.5 rounded-full bg-panel/95 border border-line text-[11px] text-ink-2 flex items-center gap-1.5 pointer-events-none"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              Loading {mode === "files" ? "file dependencies" : "symbol call graph"}…
+            </div>
           )}
 
           {/* Subtle bottom-left legend */}
@@ -608,6 +648,9 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
               <button
                 type="button"
                 onClick={() => {
+                  // Without the cancel, a response still in flight would reopen the inspector.
+                  inspectReq.current.cancel();
+                  setInspectLoading(false);
                   setInspectData(null);
                   setInspectError(null);
                 }}
