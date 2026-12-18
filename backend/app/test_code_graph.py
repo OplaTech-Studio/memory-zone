@@ -182,16 +182,23 @@ class GraphAwareFakeNeo4j:
                 and n.get("interface_methods")
             ])
 
-        if "c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method'" in q:
+        if "UNWIND $prefixes AS prefix" in q or "UNWIND $names AS name" in q:
             rk, tid = p["repo_key"], p["tree_id"]
+            if "prefixes" in p:
+                hit = lambda n: any(n["rel_path"].startswith(x) for x in p["prefixes"])  # noqa: E731
+            else:
+                hit = lambda n: n.get("symbol_name") in p["names"]  # noqa: E731
             return _R([
                 {
                     "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
                     "symbol_name": n.get("symbol_name") or "", "symbol_kind": n.get("symbol_kind") or "",
-                    "receiver": n.get("receiver") or "",
+                    "receiver": n.get("receiver") or "", "start_line": n.get("start_line"),
                 }
                 for n in self.nodes
                 if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("language") == "go"
+                and (n.get("symbol_kind") in ("struct", "type")
+                     or (n.get("symbol_kind") == "method" and n.get("receiver")))
+                and hit(n)
             ])
 
         if "db.index.fulltext.queryNodes" in q:
@@ -678,9 +685,98 @@ def check_incremental_graph_and_isolation() -> None:
     print("OK  incremental :CALLS/:IMPORTS_FILE/:IMPLEMENTS relink, checkout isolation, memory cross-link, unified budget, routes")
 
 
+# Files of one repository, pushed in batches that split Go types' methods across batches (LRU
+# completes Cache through its package directory) and change an interface only after its
+# implementations are stored (Store, found through its method names).
+MULTI_BATCH = [
+    [
+        ("internal/lru/lru.go",
+         "package lru\n\ntype LRU struct{}\n\nfunc (l *LRU) Get(k string) string { return k }\n"),
+        ("internal/sqlite/store.go",
+         "package sqlite\n\ntype SQLStore struct{}\n\n"
+         "func (s *SQLStore) Save(k string) error { return Helper(k) }\n"),
+        ("cmd/app/main.go",
+         "package main\n\nimport (\n\t\"github.com/acme/demo/internal/sqlite\"\n"
+         "\t\"github.com/acme/demo/internal/store\"\n)\n\n"
+         "func main() {\n\tstore.Open()\n\tsqlite.Helper(\"x\")\n}\n"),
+    ],
+    [
+        ("internal/store/store.go",
+         "package store\n\ntype Store interface {\n\tSave(k string) error\n\tLoad(k string) string\n}\n\n"
+         "func Open() Store { return nil }\n"),
+        ("internal/store/cache.go",
+         "package store\n\ntype Cache interface {\n\tGet(k string) string\n\tPut(k string)\n}\n"),
+        ("web/src/order.ts",
+         "import { Submitter } from './submitter';\n\n"
+         "export class OrderService implements Submitter {\n  submit(): void { send(); }\n}\n"),
+    ],
+    [
+        ("internal/sqlite/store_load.go",
+         "package sqlite\n\nfunc (s *SQLStore) Load(k string) string { return k }\n\n"
+         "func Helper(k string) error { return nil }\n"),
+        ("internal/mem/mem.go",
+         "package mem\n\nimport \"github.com/acme/demo/internal/store\"\n\n"
+         "type MemStore struct{}\n\n"
+         "func (m *MemStore) Save(k string) error { store.Open(); return nil }\n"
+         "func (m *MemStore) Load(k string) string { return k }\n"),
+        ("web/src/submitter.ts",
+         "export interface Submitter {\n  submit(): void;\n}\n\nexport function send(): void {}\n"),
+        ("internal/lru/lru_put.go", "package lru\n\nfunc (l *LRU) Put(k string) {}\n"),
+        ("main.go", "package main\n\nfunc run() { Open() }\n\nfunc Open() {}\n"),
+    ],
+    [
+        ("internal/store/store.go",
+         "package store\n\n// Store persists values.\ntype Store interface {\n\tSave(k string) error\n"
+         "\tLoad(k string) string\n}\n\nfunc Open() Store { return nil }\n"),
+    ],
+]
+
+
+def graph_edges(edges) -> set[tuple[str, str, str, str]]:
+    """(src, type, symbol, dst) with the repo_key/tree_id prefix stripped from chunk ids."""
+    strip = lambda cid: cid.split("/", 2)[2]  # noqa: E731
+    return {(strip(a), kind, sym, strip(b)) for a, kind, b, sym in edges}
+
+
+async def sync_multi_batch(g, repo_key: str, tree_one: str, tree_many: str) -> None:
+    """Index MULTI_BATCH batch by batch into ``tree_many`` and its final state in one call into
+    ``tree_one``."""
+    final: dict[str, str] = {}
+    for batch in MULTI_BATCH:
+        files = [{"rel_path": rel, "content": src} for rel, src in batch]
+        await code_index.index_raw_files(g, repo_key, tree_many, files)
+        final.update(batch)
+    await code_index.index_raw_files(
+        g, repo_key, tree_one, [{"rel_path": r, "content": c} for r, c in final.items()])
+
+
+def check_multi_batch_edges_match_single_batch() -> None:
+    driver = GraphAwareFakeNeo4j()
+    g = SimpleNamespace(driver=driver, embedder=None)
+    t_one, t_many = "c" * 32, "d" * 32
+    asyncio.run(sync_multi_batch(g, REPO, t_one, t_many))
+    by_tree: dict[str, set] = {t_one: set(), t_many: set()}
+    tree_of = {n["chunk_id"]: n["tree_id"] for n in driver.nodes}
+    for e in driver.edges:
+        by_tree[tree_of[e[0]]].add(e)
+    one, many = graph_edges(by_tree[t_one]), graph_edges(by_tree[t_many])
+    assert one == many, f"only single batch: {one - many}\nonly multi batch: {many - one}"
+    impl = {(a.split("#")[0], b.split("#")[0]) for a, k, _, b in one if k == "IMPLEMENTS"}
+    assert impl == {
+        ("internal/lru/lru.go", "internal/store/cache.go"),
+        ("internal/sqlite/store.go", "internal/store/store.go"),
+        ("internal/mem/mem.go", "internal/store/store.go"),
+        ("web/src/order.ts", "web/src/submitter.ts"),
+    }, impl
+    kinds = {k for _, k, _, _ in one}
+    assert kinds == {"CALLS", "IMPLEMENTS", "IMPORTS_FILE"}, kinds
+    print(f"OK  multi-batch sync yields the same {len(one)} :CALLS/:IMPLEMENTS/:IMPORTS_FILE edges as one batch")
+
+
 def main() -> None:
     check_ast_languages()
     check_incremental_graph_and_isolation()
+    check_multi_batch_edges_match_single_batch()
     print("test_code_graph: OK")
 
 

@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     embedder_base_url: str = ""
     embedder_api_key: str = ""
     embedder_model: str = ""
+    # Embedding requests one POST /code/sync keeps in flight (64 chunks each). A 50-file batch
+    # is ~1,000 chunks: run one at a time, a 2-3 s embedder round trip adds up to most of a minute.
+    code_embed_concurrency: int = 8
     # Optional cross-encoder reranker (/v1/rerank — NanoGPT nvidia/Nemotron-3.5-Rerank-8B-BF16,
     # Cohere, Jina, vLLM, or local TEI). Empty model disables external HTTP calls and uses the
     # zero-token AST structural reranker only.

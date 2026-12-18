@@ -320,6 +320,7 @@ Settings are environment variables in `.env`. [`.env.example`](.env.example) lis
 | `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY` | | | Separate endpoint for the embedder |
 | `RERANKER_MODEL` | | | Optional `/v1/rerank` cross-encoder (e.g. `nvidia/Nemotron-3.5-Rerank-8B-BF16`, `Qwen/Qwen3-Reranker-0.6B`); reuses `OPENAI_BASE_URL` + `OPENAI_API_KEY` unless `RERANKER_BASE_URL` / `RERANKER_API_KEY` are set |
 | `INGEST_CONCURRENCY` | | `2` | Projects ingested in parallel; keep within your LLM rate limit |
+| `CODE_EMBED_CONCURRENCY` | | `8` | Embedding requests (64 chunks each) one code-index sync keeps in flight; keep within your embedder rate limit |
 | `DEFAULT_ADMIN_KEY` | | | API key created on first start |
 | `HOST_PORT` | | `8080` | Port published on the host |
 

@@ -761,6 +761,23 @@ def check_project_delete_removes_code() -> None:
     print("OK  deleting a project removes the code index of its repo_key")
 
 
+def check_embedding_batches_run_concurrently() -> None:
+    _reset()
+    emb = FakeEmbedder()
+    emb.delay = 0.2
+    g = _graphiti(embedder=emb)
+    n_batches = 2 * settings.code_embed_concurrency + 1
+    f = _file("big.go", "func Big() {}", n_chunks=code_index.EMBED_BATCH_SIZE * n_batches)
+    started = time.perf_counter()
+    res = _sync(g, [f])
+    elapsed = time.perf_counter() - started
+    assert res["in_sync"] and len(emb.calls) == n_batches, (res, len(emb.calls))
+    # 3 waves of CODE_EMBED_CONCURRENCY batches: neither one after another nor all at once.
+    assert emb.delay * 3 <= elapsed < emb.delay * (n_batches - 1), elapsed
+    print(f"OK  {n_batches} embedding batches of one sync run "
+          f"{settings.code_embed_concurrency} at a time ({elapsed:.2f}s)")
+
+
 def check_list_repos_and_files() -> None:
     _reset()
     driver, emb = FakeNeo4j(), FakeEmbedder()
@@ -844,6 +861,7 @@ def main() -> None:
     check_migration()
     check_routes()
     check_project_delete_removes_code()
+    check_embedding_batches_run_concurrently()
     check_list_repos_and_files()
     check_scoped_vector_starvation_rescue()
     print("test_code: OK")

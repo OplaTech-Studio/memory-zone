@@ -26,6 +26,7 @@ import hashlib
 import logging
 import posixpath
 import re
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -95,6 +96,11 @@ WHERE c.is_file_anchor = true AND c.rel_path IS NOT NULL
 RETURN c.rel_path AS rel_path, c.imports AS imports
 """
 
+# USING INDEX SEEK pins the per-symbol lookups to code_chunk_sym seeks. Without it the planner
+# may cache a plan (made while the label was small) that scans the whole code_chunk_sym index,
+# every repository's chunks, once per (caller, symbol): 24M rows for one 50-file batch of a
+# 9k-chunk repository, growing with every repository in the graph. Every per-row lookup in a
+# write below carries the same hint.
 _RELINK_EXPLICIT_IMPLEMENTS_CYPHER = """
 MATCH (impl:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
 WHERE impl.rel_path IS NOT NULL
@@ -103,6 +109,7 @@ WHERE impl.rel_path IS NOT NULL
        OR ANY(sym IN impl.implements WHERE sym IN $touched_symbols))
 UNWIND impl.implements AS iface_sym
 MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, symbol_name: iface_sym})
+USING INDEX SEEK iface:CodeChunk(repo_key, tree_id, symbol_name)
 WHERE iface.chunk_id <> impl.chunk_id
   AND iface.symbol_kind IN ['interface', 'class', 'type']
   AND (impl.rel_path IN $changed_paths OR iface.rel_path IN $changed_paths)
@@ -118,27 +125,46 @@ RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
        c.symbol_name AS symbol_name, c.interface_methods AS methods
 """
 
-_GO_TYPES_AND_METHODS_CYPHER = """
-MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
-WHERE c.rel_path IS NOT NULL AND c.language = 'go'
+_GO_TYPE_FILTER = """c.language = 'go'
   AND (c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method' AND c.receiver <> ''))
 RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
        c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
-       c.receiver AS receiver
+       c.receiver AS receiver, c.start_line AS start_line
 """
+
+# Go types and methods of the given package directories (rel_path prefix seek; the caller keeps
+# only exact directory matches).
+_GO_TYPES_IN_DIRS_CYPHER = """
+UNWIND $prefixes AS prefix
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+USING INDEX SEEK c:CodeChunk(repo_key, tree_id, rel_path)
+WHERE c.rel_path STARTS WITH prefix
+  AND """ + _GO_TYPE_FILTER
+
+# Go types and methods with one of the given names, anywhere in the checkout.
+_GO_TYPES_BY_NAME_CYPHER = """
+UNWIND $names AS name
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, symbol_name: name})
+USING INDEX SEEK c:CodeChunk(repo_key, tree_id, symbol_name)
+WHERE c.rel_path IS NOT NULL
+  AND """ + _GO_TYPE_FILTER
 
 _RELINK_GO_IMPLEMENTS_CYPHER = """
 UNWIND $edges AS edge
 MATCH (impl:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.impl_id})
+USING INDEX SEEK impl:CodeChunk(chunk_id)
 MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.iface_id})
+USING INDEX SEEK iface:CodeChunk(chunk_id)
 MERGE (impl)-[:IMPLEMENTS {interface: edge.iface_name}]->(iface)
 """
 
 _RELINK_IMPORTS_CYPHER = """
 UNWIND $edges AS edge
 MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: edge.src})
+USING INDEX SEEK src:CodeChunk(repo_key, tree_id, rel_path)
 WHERE src.is_file_anchor = true
 MATCH (dst:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: edge.dst})
+USING INDEX SEEK dst:CodeChunk(repo_key, tree_id, rel_path)
 WHERE dst.is_file_anchor = true
 MERGE (src)-[:IMPORTS_FILE]->(dst)
 """
@@ -154,6 +180,7 @@ WITH caller, sym
 WHERE caller.rel_path IN $changed_paths OR sym IN $touched_symbols
 CALL (caller, sym) {{
   MATCH (callee:CodeChunk {{repo_key: $repo_key, tree_id: $tree_id, symbol_name: sym}})
+  USING INDEX SEEK callee:CodeChunk(repo_key, tree_id, symbol_name)
   WHERE callee.chunk_id <> caller.chunk_id
     AND (caller.rel_path IN $changed_paths OR callee.rel_path IN $changed_paths)
   WITH callee
@@ -168,6 +195,7 @@ _REUSE_CYPHER = """
 UNWIND $shas AS sha
 CALL (sha) {
   MATCH (c:CodeChunk {content_sha256: sha})
+  USING INDEX SEEK c:CodeChunk(content_sha256)
   WHERE c.embedding_model = $model AND ($dim = 0 OR c.embedding_dim = $dim)
     AND c.embedding IS NOT NULL
   RETURN c.embedding AS embedding
@@ -181,6 +209,7 @@ _WRITE_CYPHER = """
 CALL () {
   UNWIND $paths AS p
   MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: p})
+  USING INDEX SEEK c:CodeChunk(repo_key, tree_id, rel_path)
   DETACH DELETE c
 }
 UNWIND $rows AS row
@@ -596,29 +625,42 @@ async def _vectors_for(
             if rec["embedding"]:
                 found[rec["sha"]] = list(rec["embedding"])
     missing = [sha for sha in texts if sha not in found]
-    for part in _batched(missing, EMBED_BATCH_SIZE):
-        try:
-            vecs = await asyncio.wait_for(
-                graphiti.embedder.create_batch([texts[sha] for sha in part]),
-                timeout=EMBED_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            logger.warning("Code chunk embedding failed; the rest of this sync stays pending",
-                           exc_info=True)
-            break
-        if len(vecs) != len(part):
-            logger.warning("Embedder returned %d vectors for %d inputs", len(vecs), len(part))
-            break
-        for sha, vec in zip(part, vecs):
-            if vec:
-                found[sha] = [float(x) for x in vec]
-        if dim := len(found.get(part[0]) or []):
+    # Up to CODE_EMBED_CONCURRENCY batches in flight. A failed batch stops the ones not started
+    # yet; what is missing stays pending.
+    sem = asyncio.Semaphore(max(1, settings.code_embed_concurrency))
+    failed = False
+
+    async def embed(part: list[str]) -> None:
+        nonlocal failed
+        async with sem:
+            if failed:
+                return
             try:
-                await _ensure_vector_index(driver, dim)
+                vecs = await asyncio.wait_for(
+                    graphiti.embedder.create_batch([texts[sha] for sha in part]),
+                    timeout=EMBED_TIMEOUT_SECONDS,
+                )
             except Exception:
-                # Chunks are still stored with their vectors; only the vector channel of search
-                # fails (503 when it is the only one) until the index exists.
-                logger.warning("Could not create %s (dim %d)", VECTOR_INDEX, dim, exc_info=True)
+                failed = True
+                logger.warning("Code chunk embedding failed; the rest of this sync stays pending",
+                               exc_info=True)
+                return
+            if len(vecs) != len(part):
+                failed = True
+                logger.warning("Embedder returned %d vectors for %d inputs", len(vecs), len(part))
+                return
+            for sha, vec in zip(part, vecs):
+                if vec:
+                    found[sha] = [float(x) for x in vec]
+
+    await asyncio.gather(*(embed(part) for part in _batched(missing, EMBED_BATCH_SIZE)))
+    if dim := next((len(found[sha]) for sha in missing if sha in found), 0):
+        try:
+            await _ensure_vector_index(driver, dim)
+        except Exception:
+            # Chunks are still stored with their vectors; only the vector channel of search
+            # fails (503 when it is the only one) until the index exists.
+            logger.warning("Could not create %s (dim %d)", VECTOR_INDEX, dim, exc_info=True)
     return found
 
 
@@ -674,7 +716,9 @@ async def sync_files(
         elif p not in files:
             deletes.append(p)
 
+    t_start = time.perf_counter()
     async with _pair_lock(repo_key, tree_id):
+        t_locked = time.perf_counter()
         await init_code_indexes(driver)
         spec = _spec(graphiti)
         existing = await asyncio.to_thread(_load_rows, repo_key, tree_id, list(files))
@@ -707,8 +751,10 @@ async def sync_files(
                 c["content_sha256"] = _sha256(c["content"])  # never trust the client's hash
                 texts.setdefault(c["content_sha256"], c["content"][:MAX_EMBED_INPUT_CHARS])
             enriched_todo.append(f_enriched)
+        t_parsed = time.perf_counter()
         vectors = await _vectors_for(graphiti, spec[0], texts)
         spec = _spec(graphiti)  # embedding may have revealed the dimension
+        t_embedded = time.perf_counter()
 
         now = utcnow()
         manifest_rows: list[dict[str, Any]] = []
@@ -775,14 +821,27 @@ async def sync_files(
                 _WRITE_CYPHER, repo_key=repo_key, tree_id=tree_id, paths=batch_paths,
                 rows=batch_rows,
             )
+        t_written = time.perf_counter()
 
         if manifest_rows or deletes:
             state = await asyncio.to_thread(
                 _commit_manifest, repo_key, tree_id, manifest_rows, deletes, spec)
+            t_manifest = time.perf_counter()
             if changed_paths:
                 await _relink_graph_edges(
                     driver, repo_key, tree_id, changed_paths, sorted(touched_symbols),
                 )
+            t_end = time.perf_counter()
+            logger.info(
+                "code sync %s/%s: files=%d deletes=%d chunks=%d texts=%d lock_wait_ms=%d "
+                "parse_ms=%d embed_ms=%d write_ms=%d manifest_ms=%d relink_ms=%d total_ms=%d",
+                repo_key, tree_id, len(manifest_rows), len(deletes),
+                sum(len(f["chunks"]) for f in enriched_todo), len(texts),
+                (t_locked - t_start) * 1000, (t_parsed - t_locked) * 1000,
+                (t_embedded - t_parsed) * 1000, (t_written - t_embedded) * 1000,
+                (t_manifest - t_written) * 1000, (t_end - t_manifest) * 1000,
+                (t_end - t_start) * 1000,
+            )
         else:
             state = await asyncio.to_thread(_read_state, repo_key, tree_id, spec)
             state = await _heal_if_graph_lost(driver, repo_key, tree_id, state)
@@ -1106,6 +1165,21 @@ def list_files(
 MAX_RAW_FILE_BYTES = 512 * 1024
 
 
+def _trivial_iface(methods: Any) -> bool:
+    """A one-method interface such as error or Stringer: almost every type satisfies it."""
+    req = set(methods or [])
+    return len(req) == 1 and next(iter(req)) in _TRIVIAL_GO_1METHOD_IFACES
+
+
+async def _go_type_rows(
+    driver: Any, query: str, repo_key: str, tree_id: str, **params: Any
+) -> list[dict[str, Any]]:
+    if not next(iter(params.values())):
+        return []
+    res = await driver.execute_query(query, repo_key=repo_key, tree_id=tree_id, **params)
+    return [dict(r) for r in res.records]
+
+
 async def _relink_graph_edges(
     driver: Any,
     repo_key: str,
@@ -1145,13 +1219,32 @@ async def _relink_graph_edges(
             )
             ifaces = [dict(r) for r in ifaces_res.records if r.get("methods")]
             if ifaces:
-                tm_res = await driver.execute_query(
-                    _GO_TYPES_AND_METHODS_CYPHER, repo_key=repo_key, tree_id=tree_id,
+                # An edge needs a changed side: a type in a changed package (its full method
+                # set: every Go file of those directories), or a changed interface (only types
+                # with a method of that name can match). Never the whole checkout.
+                changed_dirs = {posixpath.dirname(p) for p in changed_paths if p.endswith(".go")}
+                recs = await _go_type_rows(
+                    driver, _GO_TYPES_IN_DIRS_CYPHER, repo_key, tree_id,
+                    prefixes=sorted(f"{d}/" if d else "" for d in changed_dirs),
                 )
+                recs = [r for r in recs if posixpath.dirname(r["rel_path"]) in changed_dirs]
+                wanted = sorted({
+                    m for i in ifaces if i["rel_path"] in changed_set
+                    for m in i["methods"] if not _trivial_iface(i["methods"])
+                })
+                if wanted:
+                    methods = await _go_type_rows(
+                        driver, _GO_TYPES_BY_NAME_CYPHER, repo_key, tree_id, names=wanted)
+                    receivers = sorted({r["receiver"] for r in methods
+                                        if r["symbol_kind"] == "method" and r.get("receiver")})
+                    recs += methods + await _go_type_rows(
+                        driver, _GO_TYPES_BY_NAME_CYPHER, repo_key, tree_id, names=receivers)
+                # Deterministic first-wins for duplicate type names (build-tagged files).
+                recs = sorted({r["chunk_id"]: r for r in recs}.values(),
+                              key=lambda r: (r["rel_path"], r.get("start_line") or 0, r["chunk_id"]))
                 type_chunks: dict[tuple[str, str], dict[str, str]] = {}
                 methods_by_type: dict[tuple[str, str], set[str]] = {}
-                changed_dirs = {posixpath.dirname(p) for p in changed_paths if p.endswith(".go")}
-                for rec in tm_res.records:
+                for rec in recs:
                     pkg_dir = posixpath.dirname(rec["rel_path"])
                     if rec["symbol_kind"] in ("struct", "type") and rec.get("symbol_name"):
                         type_chunks.setdefault((pkg_dir, rec["symbol_name"]), {
@@ -1166,7 +1259,7 @@ async def _relink_graph_edges(
                     req_methods = set(iface["methods"] or [])
                     if not req_methods:
                         continue
-                    if len(req_methods) == 1 and next(iter(req_methods)) in _TRIVIAL_GO_1METHOD_IFACES:
+                    if _trivial_iface(req_methods):
                         continue
                     iface_changed = iface["rel_path"] in changed_set
                     for (pkg_dir, tname), t_info in type_chunks.items():

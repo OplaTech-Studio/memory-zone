@@ -159,6 +159,22 @@ async def main() -> None:
         await code_index.delete_tree(driver, REPO, t3)
         print("OK  scoped vector cosine + :IMPLEMENTS verified on Neo4j 5.26")
 
+        # Multi-batch sync must materialise the same edges as one batch on real Neo4j too.
+        from app.test_code_graph import graph_edges, sync_multi_batch
+        t_one, t_many = uuid.uuid4().hex, uuid.uuid4().hex
+        await sync_multi_batch(g, REPO, t_one, t_many)
+        found = {}
+        for t in (t_one, t_many):
+            res = await driver.execute_query(
+                "MATCH (a:CodeChunk {repo_key: $r, tree_id: $t})-[e]->(b:CodeChunk) "
+                "RETURN a.chunk_id AS a, type(e) AS k, coalesce(e.symbol, e.interface, '') AS s, "
+                "b.chunk_id AS b", r=REPO, t=t)
+            found[t] = graph_edges((r["a"], r["k"], r["b"], r["s"]) for r in res.records)
+        assert found[t_one] == found[t_many] and found[t_one], found
+        for t in (t_one, t_many):
+            await code_index.delete_tree(driver, REPO, t)
+        print(f"OK  multi-batch sync: same {len(found[t_one])} edges as one batch on Neo4j")
+
         ops = await _explain(driver, code_index._DELETE_TREE_CYPHER, repo_key=REPO, tree_id=T1, batch=1)
         print("    delete-tree plan:", sorted(ops))
         assert any("IndexSeek" in o or "IndexScan" in o for o in ops), "checkout lookups scan the label"
@@ -169,6 +185,17 @@ async def main() -> None:
                              paths=["a"], rows=[])
         print("    write plan:", sorted(ops))
         assert any("IndexSeek" in o for o in ops), "per-file delete does not use code_chunk_tree"
+
+        # Per-row relink lookups must seek: an index scan there runs once per (caller, symbol)
+        # over every repository's chunks.
+        for name in ("_RELINK_CALLS_CYPHER", "_RELINK_EXPLICIT_IMPLEMENTS_CYPHER",
+                     "_RELINK_GO_IMPLEMENTS_CYPHER", "_RELINK_IMPORTS_CYPHER",
+                     "_GO_TYPES_IN_DIRS_CYPHER", "_GO_TYPES_BY_NAME_CYPHER"):
+            ops = await _explain(driver, getattr(code_index, name), repo_key=REPO, tree_id=T1,
+                                 changed_paths=["a"], touched_symbols=["x"], edges=[],
+                                 prefixes=["a/"], names=["x"])
+            assert not ops & {"NodeIndexScan", "NodeByLabelScan", "AllNodesScan"}, (name, ops)
+        print("OK  relink lookups plan index seeks only")
 
         out = await code_index.delete_tree(driver, REPO, T1)
         assert out["deleted_chunks"] == 2 and out["deleted_files"] == 2, out
