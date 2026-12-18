@@ -167,6 +167,7 @@ export default function CodeIndexView({
   const [error, setError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<{ repoKey: string; treeId: string } | null>(null);
+  const projectRef = useRef(activeProjectId);
   const [detailTab, setDetailTab] = useState<"search" | "graph" | "files">("search");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -218,13 +219,18 @@ export default function CodeIndexView({
   const loadRepos = useCallback(async () => {
     if (!token) return;
     try {
-      const res = await jwtFetch("/code/repos", token);
+      // Scope to the selected project: a code checkout belongs to the project whose id is its repo_key.
+      const scope = activeProjectId ? `?repo_key=${encodeURIComponent(activeProjectId)}` : "";
+      const res = await jwtFetch(`/code/repos${scope}`, token);
+      // A slower answer for a project the user already switched away from is dropped.
+      if (projectRef.current !== activeProjectId) return;
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         setError(body.detail || `Failed to load code index (${res.status}).`);
         return;
       }
       const next: CodeReposResponse = await res.json();
+      if (projectRef.current !== activeProjectId) return;
       setData(next);
       setError(null);
 
@@ -237,8 +243,7 @@ export default function CodeIndexView({
         ) {
           return prev;
         }
-        const preferredRepo =
-          next.repos.find((r) => r.repo_key === activeProjectId) ?? next.repos[0];
+        const preferredRepo = next.repos[0];
         const firstTree = preferredRepo?.trees[0];
         return preferredRepo && firstTree
           ? { repoKey: preferredRepo.repo_key, treeId: firstTree.tree_id }
@@ -247,20 +252,29 @@ export default function CodeIndexView({
     } catch {
       setError("Could not reach the server to load synced code checkouts.");
     } finally {
-      setLoading(false);
+      if (projectRef.current === activeProjectId) setLoading(false);
     }
   }, [token, activeProjectId]);
 
+  // Switching projects must not leave the previous project's checkout, search hits or files on screen.
+  const [shownProject, setShownProject] = useState(activeProjectId);
+  if (shownProject !== activeProjectId) {
+    setShownProject(activeProjectId);
+    setData(null);
+    setLoading(true);
+    setSelected(null);
+    setHits(null);
+    setFilesData(null);
+  }
   useEffect(() => {
-    let active = true;
+    projectRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  useEffect(() => {
     if (!token) return;
     (async () => {
-      if (!active) return;
       await loadRepos();
     })();
-    return () => {
-      active = false;
-    };
   }, [token, loadRepos]);
 
   const fetchFiles = useCallback(
@@ -589,7 +603,10 @@ export default function CodeIndexView({
         <div className="bg-panel border border-line rounded-xl px-6 py-14 text-center space-y-3">
           <FileCode2 className="w-6 h-6 text-faint mx-auto" aria-hidden="true" />
           <div className="space-y-1 max-w-md mx-auto">
-            <h3 className="text-sm font-medium text-ink">No code checkouts synced yet</h3>
+            <h3 className="text-sm font-medium text-ink">
+              No code synced for{" "}
+              {activeProjectId ? `"${repoLabel(activeProjectId)}"` : "this server"} yet
+            </h3>
             <p className="text-xs text-muted leading-relaxed">
               Enable <code className="font-mono text-ink-2">remote.mode: sync</code> in{" "}
               <code className="font-mono text-ink-2">~/.kode/config.yaml</code> and run{" "}
