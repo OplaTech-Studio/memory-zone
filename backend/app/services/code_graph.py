@@ -541,6 +541,14 @@ async def find_symbols_by_names(
     return [dict(r) for r in res.records]
 
 
+# Identical graph requests in flight share one run of the queries. Building a graph costs
+# seconds of Neo4j time on a large checkout, a client that gives up does not stop its queries,
+# and overlapping copies of the same request each ran slower than one alone (a dashboard user
+# switching modes back and forth produced exactly that). Only concurrent requests share; nothing
+# is cached once the run finishes.
+_inflight_graphs: dict[tuple[str, str, str, str, int], asyncio.Future[dict[str, Any]]] = {}
+
+
 async def get_checkout_graph(
     driver: Any,
     repo_key: str,
@@ -554,6 +562,28 @@ async def get_checkout_graph(
     if prefix and (problem := code_index.path_problem(prefix)):
         raise ValueError(f"invalid path_prefix: {problem}")
     bounded = max(10, min(int(limit), MAX_GRAPH_NODES))
+    mode = "symbols" if mode == "symbols" else "files"
+    key = (repo_key, tree_id, mode, prefix, bounded)
+    run = _inflight_graphs.get(key)
+    if run is None:
+        run = asyncio.ensure_future(
+            _build_checkout_graph(driver, repo_key, tree_id, mode, prefix, bounded))
+        _inflight_graphs[key] = run
+
+        def _finished(done: asyncio.Future[dict[str, Any]]) -> None:
+            if _inflight_graphs.get(key) is done:
+                del _inflight_graphs[key]
+            if not done.cancelled():
+                done.exception()  # retrieved, so a run every caller abandoned logs nothing
+
+        run.add_done_callback(_finished)
+    # Shielded: one caller disconnecting must not cancel the run the others are waiting on.
+    return await asyncio.shield(run)
+
+
+async def _build_checkout_graph(
+    driver: Any, repo_key: str, tree_id: str, mode: str, prefix: str, bounded: int,
+) -> dict[str, Any]:
     await code_index.init_code_indexes(driver)
 
     if mode == "symbols":

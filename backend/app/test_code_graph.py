@@ -1,5 +1,6 @@
 """Self-check for deterministic Tree-sitter AST, Code Graph (:CALLS, :IMPORTS_FILE),
-query-time Memory <-> Code cross-linking, and unified /memory/context budget assembly.
+query-time Memory <-> Code cross-linking, unified /memory/context budget assembly, and one shared
+query run for concurrent identical /graph requests.
 
 Run with: python -m app.test_code_graph
 """
@@ -773,10 +774,73 @@ def check_multi_batch_edges_match_single_batch() -> None:
     print(f"OK  multi-batch sync yields the same {len(one)} :CALLS/:IMPLEMENTS/:IMPORTS_FILE edges as one batch")
 
 
+class _SlowCountingDriver:
+    """Answers every graph query with no rows after a delay, counting the queries it ran."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.queries = 0
+        self.fail = fail
+
+    async def execute_query(self, query: str, **_p):
+        self.queries += 1
+        await asyncio.sleep(0.05)
+        if self.fail:
+            raise RuntimeError("neo4j down")
+        return _R([])
+
+
+def check_concurrent_graph_requests_share_one_run() -> None:
+    """Concurrent identical /graph requests run the queries once; different ones and later ones
+    run their own; a caller that gives up does not cancel the run others wait on; an error
+    reaches every waiter."""
+    code_index._indexes_ready = True  # schema setup is not what this counts
+
+    async def scenario() -> None:
+        d = _SlowCountingDriver()
+        same = [code_graph.get_checkout_graph(d, REPO, T1, "files", "internal/", 200) for _ in range(5)]
+        results = await asyncio.gather(*same)
+        per_run = d.queries
+        assert per_run == 1, f"files graph of an empty checkout is one query, ran {per_run}"
+        assert all(r == results[0] for r in results)
+
+        d.queries = 0
+        await asyncio.gather(
+            code_graph.get_checkout_graph(d, REPO, T1, "files", "", 200),
+            code_graph.get_checkout_graph(d, REPO, T1, "symbols", "", 200),
+            code_graph.get_checkout_graph(d, REPO, T2, "files", "", 200),
+        )
+        assert d.queries == 1 + 2 + 1, d.queries  # symbols: edges, then node fill-up
+
+        d.queries = 0
+        await code_graph.get_checkout_graph(d, REPO, T1, "files", "", 200)
+        assert d.queries == 1, "a finished run must not be served from a cache"
+
+        d.queries = 0
+        quitter = asyncio.ensure_future(code_graph.get_checkout_graph(d, REPO, T1, "files", "", 200))
+        stayer = asyncio.ensure_future(code_graph.get_checkout_graph(d, REPO, T1, "files", "", 200))
+        await asyncio.sleep(0.01)
+        quitter.cancel()
+        assert (await stayer)["counts"] == {"node_count": 0, "edge_count": 0}
+        assert d.queries == 1
+        assert not code_graph._inflight_graphs, "finished runs must leave the in-flight map"
+
+        bad = _SlowCountingDriver(fail=True)
+        outcomes = await asyncio.gather(
+            *[code_graph.get_checkout_graph(bad, REPO, T1, "symbols", "", 200) for _ in range(3)],
+            return_exceptions=True,
+        )
+        assert all(isinstance(o, RuntimeError) for o in outcomes), outcomes
+        assert bad.queries == 1
+
+    asyncio.run(scenario())
+    print("OK  concurrent identical /graph requests share one query run")
+
+
 def main() -> None:
     check_ast_languages()
     check_incremental_graph_and_isolation()
     check_multi_batch_edges_match_single_batch()
+    check_concurrent_graph_requests_share_one_run()
     print("test_code_graph: OK")
 
 
