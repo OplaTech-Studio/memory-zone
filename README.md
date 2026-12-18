@@ -115,7 +115,7 @@ Create a key per machine or client, then copy a ready-made configuration for kod
 
 ### Projects
 
-One project per codebase or topic. Create, rename, flush a project's memory or delete it.
+One project per codebase or topic. Create, rename, flush a project's memory or delete it. A repository synced only through the code index gets a project named after its repo key the first time it is synced; rename it here.
 
 ![Project list](assets/screenshots/projects.png)
 

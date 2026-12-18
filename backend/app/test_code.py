@@ -748,17 +748,35 @@ def check_project_delete_removes_code() -> None:
         return await real(query, **p)
 
     driver.execute_query = execute_query
-    _sync(g, [_file("a.go", "x")])
-    _sync(g, [_file("a.go", "x")], repo=OTHER_REPO)
     db = SessionLocal()
     db.add(DBProject(id=REPO, name="r"))
     db.commit()
+    _sync(g, [_file("a.go", "x")])
+    _sync(g, [_file("a.go", "x")], repo=OTHER_REPO)
     out = asyncio.run(delete_project(REPO, confirm=REPO, graphiti=g,
                                      admin_user=DBUser(username="t"), db=db))
     db.close()
     assert out["deleted"]["rows"]["code_chunks"] == 1, out
     assert not [n for n in driver.nodes if n["repo_key"] == REPO] and driver.chunks(repo_key=OTHER_REPO)
     print("OK  deleting a project removes the code index of its repo_key")
+
+
+def check_code_sync_creates_project() -> None:
+    from app.models.database import DBProject
+
+    _reset()
+    g = _graphiti()
+    with SessionLocal.begin() as s:
+        s.add(DBProject(id=REPO, name="Kode"))
+    _sync(g, [_file("a.go", "x")])
+    _sync(g, [_file("a.go", "x")], repo=OTHER_REPO)
+    _sync(g, [], deleted=["gone.go"], repo="code-only-deletes")
+    raw_repo = "raw-files-repo"
+    asyncio.run(code_index.index_raw_files(g, raw_repo, T1, [{"rel_path": "m.py", "content": "x = 1\n"}]))
+    with SessionLocal() as s:
+        names = {p.id: p.name for p in s.query(DBProject)}
+    assert names == {REPO: "Kode", OTHER_REPO: OTHER_REPO, raw_repo: raw_repo}, names
+    print("OK  /code/sync and /code/index-files create a project row for a code-only repo; names kept")
 
 
 def check_embedding_batches_run_concurrently() -> None:
@@ -861,6 +879,7 @@ def main() -> None:
     check_migration()
     check_routes()
     check_project_delete_removes_code()
+    check_code_sync_creates_project()
     check_embedding_batches_run_concurrently()
     check_list_repos_and_files()
     check_scoped_vector_starvation_rescue()

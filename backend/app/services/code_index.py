@@ -34,7 +34,9 @@ from sqlalchemy import and_, delete, func, not_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.config import settings
-from app.models.database import DBCodeFile, DBCodeTree, DBSchemaMark, SessionLocal, utcnow
+from app.models.database import (
+    DBCodeFile, DBCodeTree, DBProject, DBSchemaMark, SessionLocal, utcnow,
+)
 from app.services import code_ast, reranker
 
 logger = logging.getLogger(__name__)
@@ -533,6 +535,11 @@ def _commit_manifest(
     # ponytail: SQLite dialect insert; the service ships with SQLite only.
     with SessionLocal.begin() as s:
         if upserts:
+            # A code-only repository gets a project row (named after its key, the only name the
+            # sync carries) so the dashboard can select it; an existing project is left alone.
+            s.execute(sqlite_insert(DBProject).values(
+                id=repo_key, name=repo_key, created_at=utcnow(),
+            ).on_conflict_do_nothing(index_elements=["id"]))
             stmt = sqlite_insert(DBCodeFile)
             s.execute(
                 stmt.on_conflict_do_update(
