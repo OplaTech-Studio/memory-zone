@@ -225,8 +225,28 @@ class DBKbDocument(Base):
     # "unchanged" would skip a real update and report success — the one outcome this whole
     # mechanism exists to prevent.
     source_sha256 = Column(String, nullable=True)
+    # Number of chunks carried over unchanged from the previous version during an incremental
+    # update, so list_documents subtracts only newly queued chunks when computing `pending`.
+    reused_chunks = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow)
+
+
+class DBKbDocumentChunk(Base):
+    """Per-chunk SHA-256 manifest of a Knowledge Base document for incremental re-uploads.
+
+    Only chunks whose ``job_id`` reached ``status == 'done'`` in ``ingestion_jobs`` are eligible
+    for reuse on a later edit or re-upload, guaranteeing their ``:Episodic`` node and extracted
+    facts already live in Neo4j before skipping LLM extraction.
+    """
+
+    __tablename__ = "kb_document_chunks"
+
+    project_id = Column(String, primary_key=True, index=True)
+    doc_id = Column(String, primary_key=True)
+    chunk_index = Column(Integer, primary_key=True)
+    chunk_sha256 = Column(String, nullable=False, index=True)
+    job_id = Column(String, nullable=False)
 
 
 class DBProjectGroup(Base):
@@ -352,6 +372,7 @@ def init_db() -> None:
     _drop_old_code_tables()
     Base.metadata.create_all(bind=engine)
     _add_queue_columns()
+    _add_kb_document_columns()
 
 
 def _backup_sqlite(reason: str) -> None:
@@ -406,6 +427,23 @@ def _add_queue_columns() -> None:
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_project_id ON queue (project_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_job_id ON queue (job_id)"))
     logger.info("Added queue columns %s", missing)
+
+
+def _add_kb_document_columns() -> None:
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    if "kb_documents" not in set(insp.get_table_names()):
+        return
+    have = {c["name"] for c in insp.get_columns("kb_documents")}
+    if "reused_chunks" in have:
+        return
+    _backup_sqlite("adding kb_documents.reused_chunks")
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE kb_documents ADD COLUMN reused_chunks INTEGER NOT NULL DEFAULT 0")
+        )
+    logger.info("Added kb_documents.reused_chunks column")
 
 
 def _drop_old_code_tables() -> None:

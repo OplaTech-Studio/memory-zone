@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import hashlib
 import logging
@@ -20,13 +21,20 @@ from app.auth import verify_caller
 from app.config import settings
 from app.dependencies import get_db, get_graphiti
 from app.groups import enforce_scope, memory_group_id, resolve_group_ids, scope_error
-from app.models.database import DBIngestionJob, DBKbDocument, DBUser, SessionLocal
+from app.models.database import (
+    DBIngestionJob,
+    DBKbDocument,
+    DBKbDocumentChunk,
+    DBUser,
+    SessionLocal,
+)
 from app.models.schemas import (
     AddMessageRequest,
     KbDiffRequest,
     KbEditRequest,
     RetrieveContextRequest,
 )
+from app.services import code_graph, code_index, reranker
 from app.services.kb import DOC_SAGA_PREFIX, chunk, parse_document, saga_for, slugify
 from app.services.queue import INGEST, KB_DELETE, is_queued, publish
 
@@ -137,8 +145,17 @@ async def _fact_authors(graphiti, edges: list, project_id: str) -> dict[str, lis
     return out
 
 
-def _render_context(facts: list, entities: list, episodes: list) -> str:
-    """The block itself. Section names and order match what callers' prompts already expect."""
+def _render_context(
+    facts: list, entities: list, episodes: list, code: list | None = None
+) -> str:
+    """The block itself. Section names and order match what callers' prompts already expect.
+
+    ``<CODE_CONTEXT>`` is appended only when ``code`` is non-empty so projects without a synced
+    code index receive the exact byte-for-byte block they always did.
+    """
+    code_section = ""
+    if code:
+        code_section = f"\n    <CODE_CONTEXT>\n            {to_prompt_json(code)}\n    </CODE_CONTEXT>"
     return f"""
     FACTS and ENTITIES represent relevant context to the current conversation.
 
@@ -154,7 +171,7 @@ def _render_context(facts: list, entities: list, episodes: list) -> str:
     </ENTITIES>
     <EPISODES>
             {to_prompt_json(episodes)}
-    </EPISODES>
+    </EPISODES>{code_section}
 """
 
 
@@ -174,7 +191,10 @@ def _estimate_tokens(text: str) -> int:
 
 
 def _assemble_context(
-    results, authors: dict[str, list[str]], max_tokens: int | None
+    results,
+    authors: dict[str, list[str]],
+    max_tokens: int | None,
+    code_items: list[dict] | None = None,
 ) -> tuple[str, dict]:
     """Build the block an agent injects, bounded to ``max_tokens``. Returns (block, report).
 
@@ -228,21 +248,32 @@ def _assemble_context(
         {"source_description": ep.source_description, "content": ep.content}
         for ep in results.episodes
     ]
+    code = list(code_items or [])
+    has_code = bool(code)
     offered = {"facts": len(facts), "entities": len(entities), "episodes": len(episodes)}
+    if has_code:
+        offered["code"] = len(code)
 
     if not max_tokens or max_tokens <= 0:
-        block = _render_context(facts, entities, episodes)
+        block = _render_context(facts, entities, episodes, code)
         return block, {
             "max_tokens": None, "truncated": False, "dropped": {},
-            "kept": offered, "offered": offered,
+            "kept": dict(offered), "offered": offered,
         }
 
-    # Drop order: bulkiest and most redundant section first, tail of each list first.
-    sections = {"facts": facts, "entities": entities, "episodes": episodes}
-    for name in ("episodes", "entities", "facts"):
-        while _estimate_tokens(_render_context(facts, entities, episodes)) > max_tokens and sections[name]:
+    # Drop order: bulkiest raw episodes first, then code chunks, then entities, facts last.
+    sections: dict[str, list] = {"facts": facts, "entities": entities, "episodes": episodes}
+    drop_order: tuple[str, ...] = ("episodes", "entities", "facts")
+    if has_code:
+        sections["code"] = code
+        drop_order = ("episodes", "code", "entities", "facts")
+
+    for name in drop_order:
+        while _estimate_tokens(_render_context(facts, entities, episodes, code)) > max_tokens and sections[name]:
             sections[name].pop()
     kept = {"facts": len(facts), "entities": len(entities), "episodes": len(episodes)}
+    if has_code:
+        kept["code"] = len(code)
     dropped = {k: offered[k] - kept[k] for k in offered if offered[k] != kept[k]}
 
     if not any(kept.values()):
@@ -270,7 +301,7 @@ def _assemble_context(
             "kept": kept, "offered": offered, "budget_too_small": too_small,
         }
 
-    block = _render_context(facts, entities, episodes)
+    block = _render_context(facts, entities, episodes, code)
     return block, {
         "max_tokens": max_tokens,
         "truncated": bool(dropped),
@@ -451,7 +482,9 @@ async def search_memory(
             scope = lambda items, kind: enforce_scope(  # noqa: E731
                 items, req.project_id, f"/memory/search {kind}"
             )
-            scoped_edges = scope(results.edges, "edges")
+            scoped_edges = await reranker.rerank_memory_edges(
+                req.query, scope(results.edges, "edges")
+            )
             authors = await _fact_authors(graphiti, scoped_edges, req.project_id)
             return {
                 "status": "success",
@@ -479,7 +512,9 @@ async def search_memory(
                 search_filter=search_filter,
             )
 
-            results = enforce_scope(results, req.project_id, "/memory/search edges")
+            results = await reranker.rerank_memory_edges(
+                req.query, enforce_scope(results, req.project_id, "/memory/search edges")
+            )
             context_items = [edge.fact for edge in results]
             return {
                 "status": "success",
@@ -492,6 +527,103 @@ async def search_memory(
         raise HTTPException(status_code=500, detail="internal error")
 
 
+async def _gather_code_context(
+    graphiti: Graphiti,
+    project_id: str,
+    query: str,
+    entity_names: list[str],
+    tree_id: str | None,
+    code_limit: int,
+) -> list[dict]:
+    """Retrieve hybrid RRF code hits + entity-anchored symbols + 1-hop call-graph signatures.
+
+    Degrades silently to ``[]`` if the project has no synced checkout or code search fails,
+    so ``/memory/context`` never breaks when code indexing is unused or unavailable.
+    """
+    try:
+        resolved_tree = (tree_id or "").strip()
+        if not resolved_tree:
+            listing = await asyncio.to_thread(code_index.list_trees, project_id)
+            repos = listing.get("repos") or []
+            trees = (repos[0].get("trees") or []) if repos else []
+            if not trees:
+                return []
+            resolved_tree = trees[0]["tree_id"]
+
+        search_res = await code_index.search_code(
+            graphiti=graphiti,
+            repo_key=project_id,
+            tree_id=resolved_tree,
+            query=query,
+            limit=code_limit,
+            include_chunk_id=True,
+        )
+        search_hits = list(search_res.get("hits") or [])
+
+        # Cross-link top Graphiti entity names to exact symbol definitions FIRST so they
+        # survive max_tokens trimming ahead of generic keyword/vector code hits.
+        ordered_hits: list[dict] = []
+        seen_ids: set[str] = set()
+        idents = code_graph.extract_code_identifiers(entity_names, max_items=4)
+        if idents:
+            anchored = await code_graph.find_symbols_by_names(
+                graphiti.driver, project_id, resolved_tree, idents, limit=2,
+            )
+            for a in anchored:
+                cid = a.get("chunk_id")
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    ordered_hits.append({
+                        "chunk_id": cid,
+                        "rel_path": a["rel_path"],
+                        "symbol_name": a.get("symbol_name") or "",
+                        "symbol_kind": a.get("symbol_kind") or "",
+                        "start_line": int(a.get("start_line") or 1),
+                        "end_line": int(a.get("end_line") or 1),
+                        "content": a.get("content") or "",
+                    })
+
+        for h in search_hits:
+            if len(ordered_hits) >= code_limit:
+                break
+            cid = h.get("chunk_id")
+            if cid and cid in seen_ids:
+                continue
+            if cid:
+                seen_ids.add(cid)
+            ordered_hits.append(h)
+
+        if not ordered_hits:
+            return []
+
+        chunk_ids = [h["chunk_id"] for h in ordered_hits if h.get("chunk_id")]
+        neighbors = await code_graph.batch_chunk_neighbors(
+            graphiti.driver, project_id, resolved_tree, chunk_ids, max_per_side=3,
+        )
+        items: list[dict] = []
+        for h in ordered_hits:
+            nb = neighbors.get(h.get("chunk_id") or "", {})
+            item: dict = {
+                "rel_path": h["rel_path"],
+                "lines": f"{h['start_line']}-{h['end_line']}",
+            }
+            sym_label = " ".join(p for p in (h.get("symbol_kind"), h.get("symbol_name")) if p)
+            if sym_label:
+                item["symbol"] = sym_label
+            if nb.get("signature"):
+                item["signature"] = nb["signature"]
+            if nb.get("callers"):
+                item["callers"] = nb["callers"]
+            if nb.get("callees"):
+                item["callees"] = nb["callees"]
+            item["content"] = h["content"]
+            items.append(item)
+        return items
+    except Exception:
+        logger.warning("Code context enrichment skipped for %s", project_id, exc_info=True)
+        return []
+
+
 @router.post("/memory/context")
 async def get_context(
     req: RetrieveContextRequest,
@@ -501,7 +633,8 @@ async def get_context(
     """Return a single LLM-ready context block assembled from the top matches.
 
     This is the endpoint an agent injects directly into its prompt — one string with
-    <FACTS>/<ENTITIES>/<EPISODES>/<COMMUNITIES> sections, instead of raw search rows.
+    <FACTS>/<ENTITIES>/<EPISODES> sections (plus <CODE_CONTEXT> when a synced code index
+    matches and ``include_code=True``), instead of raw search rows.
     """
     _check_scope(req.project_id, req.agent_id)
     try:
@@ -533,10 +666,25 @@ async def get_context(
                 field,
                 enforce_scope(getattr(results, field), req.project_id, f"/memory/context {field}"),
             )
+        results.edges = await reranker.rerank_memory_edges(req.query, results.edges)
         authors = await _fact_authors(graphiti, results.edges, req.project_id)
+        # Code chunks represent a checkout snapshot rather than dated events, so date-scoped
+        # historical queries stick strictly to dated <FACTS>/<EPISODES>.
+        code_items = (
+            await _gather_code_context(
+                graphiti=graphiti,
+                project_id=req.project_id,
+                query=req.query,
+                entity_names=[n.name for n in results.nodes],
+                tree_id=req.tree_id,
+                code_limit=req.code_limit,
+            )
+            if (req.include_code and not date_scoped)
+            else []
+        )
         # None means "use the configured default"; 0 means "no cap, give me everything".
         budget = settings.context_max_tokens if req.max_tokens is None else req.max_tokens
-        context, budget_report = _assemble_context(results, authors, budget)
+        context, budget_report = _assemble_context(results, authors, budget, code_items=code_items)
         assembled = sum(budget_report["kept"].values())
         token_estimate = _estimate_tokens(context)
         await anyio.to_thread.run_sync(_record_retrieval, req.project_id, token_estimate)
@@ -571,8 +719,15 @@ async def get_context(
 
 # ── Knowledge base: documents the team uploads so memory knows the project ────────────
 
-async def _kb_publish(project_id: str, saga: str, username: str, kind: str,
-                      message: str | None = None, cutoff: datetime | None = None) -> str:
+async def _kb_publish(
+    project_id: str,
+    saga: str,
+    username: str,
+    kind: str,
+    message: str | None = None,
+    cutoff: datetime | None = None,
+    keep_hashes: dict[str, int] | None = None,
+) -> str:
     """Queue one knowledge-base job. Returns the job id.
 
     The queue is consumed in order, so a document's removal runs before the chunks replacing
@@ -580,25 +735,112 @@ async def _kb_publish(project_id: str, saga: str, username: str, kind: str,
     removal must still only remove the previous version. See _delete_doc.
     """
     job_id = str(uuid4())
-    await publish(
-        {
-            "job_id": job_id,
-            "kind": kind,
-            "project_id": project_id,
-            # Documents are always project-level, never agent-scoped: they describe the
-            # project, and resolve_group_ids always includes the bare project group, so every
-            # agent reading this project sees them. Scoping a document to one agent would hide
-            # it from the others silently.
-            "agent_id": None,
-            "message": message,
-            "saga": saga,
-            "role": None,
-            # Only a kb_delete uses this, as the "delete nothing newer than" cutoff.
-            "reference_time": cutoff,
-            "username": username,
-        }
-    )
+    payload = {
+        "job_id": job_id,
+        "kind": kind,
+        "project_id": project_id,
+        # Documents are always project-level, never agent-scoped: they describe the
+        # project, and resolve_group_ids always includes the bare project group, so every
+        # agent reading this project sees them. Scoping a document to one agent would hide
+        # it from the others silently.
+        "agent_id": None,
+        "message": message,
+        "saga": saga,
+        "role": None,
+        # Only a kb_delete uses this, as the "delete nothing newer than" cutoff.
+        "reference_time": cutoff,
+        "username": username,
+    }
+    if keep_hashes:
+        payload["keep_hashes"] = keep_hashes
+    await publish(payload)
     return job_id
+
+
+def _chunk_sha256(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _plan_kb_chunk_diff(
+    db: Session,
+    project_id: str,
+    doc_id: str,
+    new_chunks: list[str],
+    old_chunk_total: int,
+    allow_reuse: bool,
+) -> tuple[list[tuple[int, str, str, str | None]], int, int, dict[str, int]]:
+    """Compare ``new_chunks`` against previously completed chunks of ``(project_id, doc_id)``.
+
+    Only chunks whose ``job_id`` reached ``status == 'done'`` in ``ingestion_jobs`` are reused,
+    guaranteeing their ``:Episodic`` node and extracted facts already exist in Neo4j.
+    """
+    reusable_pool: dict[str, list[str]] = {}
+    prev_rows: list[DBKbDocumentChunk] = []
+    if allow_reuse:
+        prev_rows = (
+            db.query(DBKbDocumentChunk)
+            .filter(
+                DBKbDocumentChunk.project_id == project_id,
+                DBKbDocumentChunk.doc_id == doc_id,
+            )
+            .order_by(DBKbDocumentChunk.chunk_index.asc())
+            .all()
+        )
+        if prev_rows:
+            prev_job_ids = [r.job_id for r in prev_rows if r.job_id]
+            done_ids = {
+                jid
+                for (jid,) in db.query(DBIngestionJob.id)
+                .filter(
+                    DBIngestionJob.id.in_(prev_job_ids),
+                    DBIngestionJob.status == "done",
+                )
+                .all()
+            }
+            for r in prev_rows:
+                if r.job_id in done_ids:
+                    reusable_pool.setdefault(r.chunk_sha256, []).append(r.job_id)
+
+    plan: list[tuple[int, str, str, str | None]] = []
+    keep_hashes: dict[str, int] = {}
+    reused_count = 0
+    for idx, body in enumerate(new_chunks):
+        sha = _chunk_sha256(body)
+        pool = reusable_pool.get(sha)
+        if pool:
+            reused_jid = pool.pop(0)
+            reused_count += 1
+            keep_hashes[sha] = keep_hashes.get(sha, 0) + 1
+            plan.append((idx, body, sha, reused_jid))
+        else:
+            plan.append((idx, body, sha, None))
+
+    baseline = len(prev_rows) if prev_rows else old_chunk_total
+    removed_count = max(0, baseline - reused_count)
+    return plan, reused_count, removed_count, keep_hashes
+
+
+def _save_kb_chunk_manifest(
+    db: Session,
+    project_id: str,
+    doc_id: str,
+    entries: list[tuple[int, str, str]],
+) -> None:
+    db.query(DBKbDocumentChunk).filter(
+        DBKbDocumentChunk.project_id == project_id,
+        DBKbDocumentChunk.doc_id == doc_id,
+    ).delete(synchronize_session=False)
+    for idx, sha, job_id in entries:
+        db.add(
+            DBKbDocumentChunk(
+                project_id=project_id,
+                doc_id=doc_id,
+                chunk_index=idx,
+                chunk_sha256=sha,
+                job_id=job_id,
+            )
+        )
+    db.commit()
 
 
 def _chunk_or_refuse(text: str, title: str) -> list[str]:
@@ -626,22 +868,18 @@ def _chunk_or_refuse(text: str, title: str) -> list[str]:
     return chunks
 
 
-async def _republish(project_id: str, saga: str, username: str, chunks: list[str], cutoff):
-    """Remove a document's previous memory, then queue the new chunks. Returns the job ids.
-
-    The order here is the whole correctness argument for replacing a document, and it is
-    shared by re-upload and by edit so there is one copy to keep right.
-
-    The removal goes first and carries ``cutoff``: partition order (both are keyed by
-    project_id) usually delivers it before the chunks, but a failed message is re-produced and
-    loses its place, so ordering is the optimisation and the cutoff is the guarantee — the
-    consumer matches ``e.created_at < $cutoff`` and therefore removes the previous version and
-    nothing else, whichever order the two actually run in. See _delete_doc in app/worker.py.
-
-    The chunks are published one at a time rather than gathered, because gathering lets them
-    ack out of order behind the removal.
-    """
-    await _kb_publish(project_id, saga, username, kind=KB_DELETE, cutoff=cutoff)
+async def _republish(
+    project_id: str,
+    saga: str,
+    username: str,
+    chunks: list[str],
+    cutoff,
+    keep_hashes: dict[str, int] | None = None,
+):
+    """Remove a document's obsolete episodes, then queue the new chunks. Returns the job ids."""
+    await _kb_publish(
+        project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes
+    )
     return [
         await _kb_publish(project_id, saga, username, kind=INGEST, message=body)
         for body in chunks
@@ -769,12 +1007,22 @@ async def upload_document(
     # past. Partition order puts the removal ahead of the new chunks; the cutoff is what keeps
     # it correct anyway if a retry reorders them. See _delete_doc in app/worker.py.
     base = datetime.now(timezone.utc).replace(tzinfo=None)
+    old_chunk_total = existing.chunks if existing else 0
+    plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
+        db=db,
+        project_id=project_id,
+        doc_id=doc_id,
+        new_chunks=chunks,
+        old_chunk_total=old_chunk_total,
+        allow_reuse=bool(existing) and not force,
+    )
     if existing:
         existing.title = title
         existing.filename = filename
         existing.text = text
         existing.chars = len(text)
         existing.chunks = len(chunks)
+        existing.reused_chunks = reused_count
         existing.uploaded_by = api_user.username
         existing.source_sha256 = digest
         # Naive UTC, matching the column default. The two were mixed, and comparing an
@@ -790,6 +1038,7 @@ async def upload_document(
                 text=text,
                 chars=len(text),
                 chunks=len(chunks),
+                reused_chunks=0,
                 uploaded_by=api_user.username,
                 source_sha256=digest,
             )
@@ -800,20 +1049,39 @@ async def upload_document(
     # listing cannot show and DELETE cannot remove.
     db.commit()
 
+    chunks_to_queue = [body for _, body, _, rjid in plan if rjid is None]
     if existing:
-        job_ids = await _republish(project_id, saga, api_user.username, chunks, base)
+        job_ids = await _republish(
+            project_id,
+            saga,
+            api_user.username,
+            chunks_to_queue,
+            base,
+            keep_hashes=keep_hashes or None,
+        )
     else:
         # Nothing to remove on a first upload, so no cutoff and no sweep.
         job_ids = [
             await _kb_publish(project_id, saga, api_user.username, kind=INGEST, message=body)
-            for body in chunks
+            for body in chunks_to_queue
         ]
+
+    new_jid_iter = iter(job_ids)
+    manifest_entries = [
+        (idx, sha, rjid if rjid is not None else next(new_jid_iter))
+        for idx, _, sha, rjid in plan
+    ]
+    _save_kb_chunk_manifest(db, project_id, doc_id, manifest_entries)
+
     return {
         "status": "success",
         "doc_id": doc_id,
         "title": title,
         "chars": len(text),
         "chunks": len(chunks),
+        "reused_chunks": reused_count,
+        "ingested_chunks": len(job_ids),
+        "removed_chunks": removed_count if existing else 0,
         "replaced": bool(existing),
         "job_ids": job_ids,
     }
@@ -867,6 +1135,8 @@ def list_documents(
         states = [r for r in by_saga.get(saga_for(doc.doc_id), []) if r.created_at >= since]
         done = sum(1 for r in states if r.status == "done")
         failed = sum(1 for r in states if r.status == "failed")
+        reused = max(0, int(getattr(doc, "reused_chunks", 0) or 0))
+        target_chunks = max(0, doc.chunks - reused)
         out.append(
             {
                 "doc_id": doc.doc_id,
@@ -874,10 +1144,11 @@ def list_documents(
                 "filename": doc.filename,
                 "chars": doc.chars,
                 "chunks": doc.chunks,
+                "reused_chunks": reused,
                 "uploaded_by": doc.uploaded_by,
                 "created_at": doc.created_at.isoformat() if doc.created_at else None,
                 "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
-                "pending": max(0, doc.chunks - done - failed),
+                "pending": max(0, target_chunks - done - failed),
                 "failed": failed,
             }
         )
@@ -1108,10 +1379,19 @@ async def edit_document(
     chunks = _chunk_or_refuse(text, title)
 
     base = datetime.now(timezone.utc).replace(tzinfo=None)
+    plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
+        db=db,
+        project_id=req.project_id,
+        doc_id=doc_id,
+        new_chunks=chunks,
+        old_chunk_total=row.chunks,
+        allow_reuse=True,
+    )
     row.title = title
     row.text = text
     row.chars = len(text)
     row.chunks = len(chunks)
+    row.reused_chunks = reused_count
     row.uploaded_by = api_user.username
     row.source_sha256 = None
     row.updated_at = base
@@ -1120,13 +1400,31 @@ async def edit_document(
     # can see in the listing and repair by saving again.
     db.commit()
 
-    job_ids = await _republish(req.project_id, saga_for(doc_id), api_user.username, chunks, base)
+    chunks_to_queue = [body for _, body, _, rjid in plan if rjid is None]
+    job_ids = await _republish(
+        req.project_id,
+        saga_for(doc_id),
+        api_user.username,
+        chunks_to_queue,
+        base,
+        keep_hashes=keep_hashes or None,
+    )
+    new_jid_iter = iter(job_ids)
+    manifest_entries = [
+        (idx, sha, rjid if rjid is not None else next(new_jid_iter))
+        for idx, _, sha, rjid in plan
+    ]
+    _save_kb_chunk_manifest(db, req.project_id, doc_id, manifest_entries)
+
     return {
         "status": "success",
         "doc_id": doc_id,
         "title": title,
         "chars": len(text),
         "chunks": len(chunks),
+        "reused_chunks": reused_count,
+        "ingested_chunks": len(job_ids),
+        "removed_chunks": removed_count,
         "job_ids": job_ids,
     }
 
@@ -1171,10 +1469,17 @@ async def reingest_document(
     chunks = _chunk_or_refuse(row.text, row.title)
     base = datetime.now(timezone.utc).replace(tzinfo=None)
     row.chunks = len(chunks)
+    row.reused_chunks = 0
     row.updated_at = base
     db.commit()
 
     job_ids = await _republish(project_id, saga_for(doc_id), api_user.username, chunks, base)
+    _save_kb_chunk_manifest(
+        db,
+        project_id,
+        doc_id,
+        [(idx, _chunk_sha256(body), jid) for idx, (body, jid) in enumerate(zip(chunks, job_ids))],
+    )
     logger.info("Reingesting %s: %d chunk(s) queued by %s", doc_id, len(chunks), api_user.username)
     return {
         "status": "success",
@@ -1207,6 +1512,10 @@ async def delete_document(
         raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
     # No cutoff: a delete removes the document outright, so there is no newer version to spare.
     job_id = await _kb_publish(project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE)
+    db.query(DBKbDocumentChunk).filter(
+        DBKbDocumentChunk.project_id == project_id,
+        DBKbDocumentChunk.doc_id == doc_id,
+    ).delete(synchronize_session=False)
     db.delete(doc)
     db.commit()
     return {"status": "success", "doc_id": doc_id, "job_id": job_id}

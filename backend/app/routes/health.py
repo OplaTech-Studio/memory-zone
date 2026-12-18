@@ -40,4 +40,5 @@ async def readiness(request: Request):
         "graphiti_initialized": True,
         "llm_model": settings.llm_model,
         "embedder_model": settings.embedder_model,
+        "reranker_model": settings.reranker_model or None,
     }

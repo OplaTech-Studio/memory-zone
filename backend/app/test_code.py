@@ -56,10 +56,18 @@ class _R:
 class FakeNeo4j:
     def __init__(self, delay: float = 0.0) -> None:
         self.nodes: list[dict] = []
+        # (src_chunk_id, rel_type, dst_chunk_id, symbol_or_empty)
+        self.edges: set[tuple[str, str, str, str]] = set()
         self.queries: list[str] = []
         self.delay = delay
         self.vector_dims = 0
         self.fail: set[str] = set()  # "schema", "fulltext", "vector"
+
+    def _drop_edges_for(self, dead_ids: set[str]) -> None:
+        if dead_ids:
+            self.edges = {
+                e for e in self.edges if e[0] not in dead_ids and e[2] not in dead_ids
+            }
 
     def _filter(self, q: str, p: dict, binding: dict | None = None):
         conds: list[tuple[str, object]] = []
@@ -116,9 +124,14 @@ class FakeNeo4j:
                 out.append({"sha": sha, "embedding": hit["embedding"] if hit else None})
             return _R(out)
         if q.startswith("CALL () {"):
+            dead_ids: set[str] = set()
             for path in p["paths"]:
                 ok = self._filter(q, p, {"p": path})
+                for n in self.nodes:
+                    if ok(n):
+                        dead_ids.add(n["chunk_id"])
                 self.nodes = [n for n in self.nodes if not ok(n)]
+            self._drop_edges_for(dead_ids)
             await asyncio.sleep(self.delay)  # a window between delete and create
             for row in p["rows"]:
                 if any(n["chunk_id"] == row["chunk_id"] for n in self.nodes):
@@ -128,8 +141,93 @@ class FakeNeo4j:
         if "DETACH DELETE c RETURN count(*) AS n" in q:
             ok = self._filter(q, p)
             doomed = [n for n in self.nodes if ok(n)][: p["batch"]]
+            self._drop_edges_for({n["chunk_id"] for n in doomed if "chunk_id" in n})
             self.nodes = [n for n in self.nodes if not any(n is d for d in doomed)]
             return _R([{"n": len(doomed)}])
+        if "WHERE c.is_file_anchor = true" in q and "RETURN c.rel_path AS rel_path, c.imports AS imports" in q:
+            ok = self._filter(q, p)
+            return _R([
+                {"rel_path": n["rel_path"], "imports": n.get("imports") or []}
+                for n in self.nodes
+                if ok(n) and n.get("is_file_anchor") is True
+            ])
+        if "MERGE (src)-[:IMPORTS_FILE]->(dst)" in q:
+            rk, tid = p["repo_key"], p["tree_id"]
+            anchors = {
+                n["rel_path"]: n["chunk_id"]
+                for n in self.nodes
+                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("is_file_anchor") is True
+            }
+            for e in p["edges"]:
+                s_id, d_id = anchors.get(e["src"]), anchors.get(e["dst"])
+                if s_id and d_id:
+                    self.edges.add((s_id, "IMPORTS_FILE", d_id, ""))
+            return _R([])
+        if "MERGE (caller)-[:CALLS {symbol: sym}]->(callee)" in q:
+            rk, tid = p["repo_key"], p["tree_id"]
+            changed = set(p["changed_paths"])
+            touched = set(p["touched_symbols"])
+            tree_nodes = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
+            for caller in tree_nodes:
+                calls = caller.get("calls") or []
+                if not calls:
+                    continue
+                in_changed = caller["rel_path"] in changed
+                if not in_changed and not any(s in touched for s in calls):
+                    continue
+                for sym in calls:
+                    if not in_changed and sym not in touched:
+                        continue
+                    cands = [
+                        n for n in tree_nodes
+                        if n.get("symbol_name") == sym
+                        and n["chunk_id"] != caller["chunk_id"]
+                        and (in_changed or n["rel_path"] in changed)
+                    ]
+                    cands.sort(key=lambda n: (
+                        0 if n["rel_path"] == caller["rel_path"] else 1,
+                        n["rel_path"],
+                        n.get("start_line") or 1,
+                    ))
+                    for callee in cands[: code_index.MAX_CALLEES_PER_SYMBOL]:
+                        self.edges.add((caller["chunk_id"], "CALLS", callee["chunk_id"], sym))
+            return _R([])
+        if "MERGE (impl)-[:IMPLEMENTS" in q:
+            rk, tid = p["repo_key"], p["tree_id"]
+            if "edges" in p:
+                for edge in p["edges"]:
+                    self.edges.add((edge["impl_id"], "IMPLEMENTS", edge["iface_id"], edge["iface_name"]))
+            else:
+                tree_nodes = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
+                for impl in tree_nodes:
+                    for iface_sym in impl.get("implements") or []:
+                        for iface in tree_nodes:
+                            if iface.get("symbol_name") == iface_sym and iface["chunk_id"] != impl["chunk_id"]:
+                                self.edges.add((impl["chunk_id"], "IMPLEMENTS", iface["chunk_id"], iface_sym))
+            return _R([])
+        if "c.interface_methods AS methods" in q:
+            rk, tid = p["repo_key"], p["tree_id"]
+            return _R([
+                {
+                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
+                    "symbol_name": n["symbol_name"], "methods": n.get("interface_methods") or [],
+                }
+                for n in self.nodes
+                if n.get("repo_key") == rk and n.get("tree_id") == tid
+                and n.get("language") == "go" and n.get("symbol_kind") == "interface"
+                and n.get("interface_methods")
+            ])
+        if "c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method'" in q:
+            rk, tid = p["repo_key"], p["tree_id"]
+            return _R([
+                {
+                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
+                    "symbol_name": n.get("symbol_name") or "", "symbol_kind": n.get("symbol_kind") or "",
+                    "receiver": n.get("receiver") or "",
+                }
+                for n in self.nodes
+                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("language") == "go"
+            ])
         if "RETURN c.chunk_index AS chunk_index LIMIT 1" in q:
             ok = self._filter(q, p)
             return _R([{"chunk_index": n["chunk_index"]} for n in self.nodes if ok(n)][:1])
@@ -157,6 +255,17 @@ class FakeNeo4j:
             ok = self._filter(q, p)
             return _R([{**n, "score": _cos(n["embedding"], p["qvec"])}
                        for n in indexed[: p["k"]] if ok(n)][: p["limit"]])
+        if "vector.similarity.cosine" in q:
+            if "vector" in self.fail:
+                raise RuntimeError("vector down")
+            ok = self._filter(q, p)
+            scoped = [
+                {**n, "score": _cos(n["embedding"], p["qvec"])}
+                for n in self.nodes
+                if ok(n) and len(n.get("embedding") or []) == len(p["qvec"])
+            ]
+            scoped.sort(key=lambda r: -r["score"])
+            return _R(scoped[: p["limit"]])
         raise AssertionError(f"unexpected query: {q}")
 
     def chunks(self, repo_key=REPO, tree_id=T1):
@@ -684,7 +793,44 @@ def check_list_repos_and_files() -> None:
     print("OK  list_trees and list_files return exact SQLite manifest summaries and filters")
 
 
+def check_scoped_vector_starvation_rescue() -> None:
+    """When 1,050 chunks from another repo crowd out global HNSW top-1000, search_code falls back
+    to _SCOPED_VECTOR_CYPHER and recovers 100% of the small repo's vector hits."""
+    _reset()
+    driver, emb = FakeNeo4j(), FakeEmbedder(dim=2)
+    g = _graphiti(driver, emb)
+    target = _file("internal/auth/token.go", "func ValidateSessionCookie() bool", "ValidateSessionCookie")
+    assert _sync(g, [target])["in_sync"] is True
+
+    # Crowd out k=1000 with 1,050 identical-direction vectors belonging to OTHER_REPO.
+    q_vec = asyncio.run(emb.create_batch(["completely_unmatched_bm25_phrase"]))[0]
+    for i in range(1050):
+        driver.nodes.append({
+            "chunk_id": f"{OTHER_REPO}/{T1}/noise/f{i}.go#0",
+            "repo_key": OTHER_REPO,
+            "tree_id": T1,
+            "rel_path": f"noise/f{i}.go",
+            "chunk_index": 0,
+            "symbol_name": f"Noise{i}",
+            "symbol_kind": "func",
+            "start_line": 1,
+            "end_line": 3,
+            "content": "noise",
+            "content_sha256": f"n-{i}",
+            "embedding_model": settings.embedder_model,
+            "embedding_dim": 2,
+            "embedding": list(q_vec),
+        })
+
+    out = asyncio.run(code_index.search_code(g, REPO, T1, "completely_unmatched_bm25_phrase", limit=3))
+    assert len(out["hits"]) == 1 and out["hits"][0]["rel_path"] == "internal/auth/token.go", out
+    assert out["hits"][0]["channels"] == ["vector"], out
+    print("OK  scoped cosine vector fallback rescues small repo from 1,050-chunk global HNSW dilution")
+
+
 def main() -> None:
+    os.environ["RERANKER_MODEL"] = ""
+    settings.reranker_model = ""
     check_secret_names()
     check_path_rules()
     check_root_hash_vector()
@@ -699,6 +845,7 @@ def main() -> None:
     check_routes()
     check_project_delete_removes_code()
     check_list_repos_and_files()
+    check_scoped_vector_starvation_rescue()
     print("test_code: OK")
 
 

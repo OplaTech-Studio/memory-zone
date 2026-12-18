@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AddMessageRequest(BaseModel):
@@ -37,6 +37,12 @@ class RetrieveContextRequest(BaseModel):
     # can be ten lines or ten thousand words. Ignored by /memory/search, which returns rows
     # rather than one string.
     max_tokens: int | None = None
+    # When True and the project has a synced code checkout (repo_key == project_id),
+    # /memory/context appends <CODE_CONTEXT> with hybrid code matches and 1-hop call-graph
+    # signatures under the same max_tokens ceiling.
+    include_code: bool = True
+    tree_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    code_limit: int = Field(default=4, ge=1, le=10)
 
 
 class CreateKeyRequest(BaseModel):

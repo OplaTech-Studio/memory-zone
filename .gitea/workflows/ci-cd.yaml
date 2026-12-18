@@ -1,0 +1,85 @@
+name: Memory Zone CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - 'k8s/**'
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: memory-zone-production
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build & Push Image to Harbor
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.vars.outputs.short_sha }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Extract Short SHA
+        id: vars
+        run: |
+          echo "short_sha=$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
+
+      - name: Login to Container Registry
+        env:
+          REGISTRY_HOST: ${{ vars.REGISTRY_HOST }}
+        run: |
+          if [ -z "$REGISTRY_HOST" ]; then
+            echo "Missing repository variable REGISTRY_HOST" >&2
+            exit 1
+          fi
+          for i in 1 2 3 4 5; do
+            echo "${{ secrets.HARBOR_PASSWORD }}" | docker login "$REGISTRY_HOST" -u "${{ secrets.HARBOR_USER }}" --password-stdin && break || sleep 3
+          done
+
+      - name: Build & Push Memory Zone Image
+        env:
+          REGISTRY_HOST: ${{ vars.REGISTRY_HOST }}
+          IMAGE_NAME: ${{ vars.IMAGE_NAME || 'memory/app' }}
+        run: |
+          SHORT_SHA="${{ steps.vars.outputs.short_sha }}"
+          IMAGE_REF="${REGISTRY_HOST}/${IMAGE_NAME}"
+          echo "Building Memory Zone image (${SHORT_SHA})..."
+          docker build \
+            -t "${IMAGE_REF}:${SHORT_SHA}" \
+            -t "${IMAGE_REF}:latest" \
+            .
+          echo "Pushing Memory Zone image..."
+          push_with_retry() {
+            local img="$1"
+            for i in 1 2 3 4 5; do
+              echo "Pushing $img (attempt $i/5)..."
+              if docker push "$img"; then
+                echo "Successfully pushed $img"
+                return 0
+              fi
+              echo "Push failed, retrying in 5s..."
+              sleep 5
+            done
+            echo "Failed to push $img after 5 attempts."
+            return 1
+          }
+          push_with_retry "${IMAGE_REF}:${SHORT_SHA}"
+          push_with_retry "${IMAGE_REF}:latest"
+
+  deploy:
+    name: Trigger Rolling Deployment
+    needs: [build-and-push]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to Kubernetes
+        run: |
+          echo "Image successfully pushed to Harbor. Triggering deployment rollout..."
+          if which kubectl >/dev/null 2>&1; then
+            kubectl rollout restart deployment/memory-zone -n memory-zone || true
+          fi

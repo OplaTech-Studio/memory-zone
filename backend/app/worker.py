@@ -14,6 +14,7 @@ before the work, so a job that kills the process is abandoned after ``MAX_ATTEMP
 
 import asyncio
 import datetime
+import hashlib
 import logging
 import threading
 import time
@@ -61,7 +62,10 @@ def _claim(payload: dict) -> tuple[bool, int]:
                     status="running",
                     attempts=1,
                     group_id=payload["project_id"],
-                    saga=payload.get("saga"),
+                    # A kb_delete sweep is maintenance on the saga, not one of the document's N
+                    # chunk jobs; recording the doc saga here would count as a finished chunk in
+                    # GET /kb/documents while the actual chunk ingest is still running.
+                    saga=None if payload.get("kind") == KB_DELETE else payload.get("saga"),
                 )
             )
             db.commit()
@@ -184,16 +188,42 @@ async def _delete_doc(graphiti, payload: dict) -> None:
     cutoff = payload.get("reference_time")
     if cutoff is not None and cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=datetime.timezone.utc)
+    keep_hashes: dict[str, int] = {
+        str(k): int(v)
+        for k, v in (payload.get("keep_hashes") or {}).items()
+        if k and int(v) > 0
+    }
 
-    found = await graphiti.driver.execute_query(
-        "MATCH (s:Saga {name: $saga, group_id: $g})-[:HAS_EPISODE]->(e:Episodic) "
-        + ("WHERE e.created_at < $cutoff " if cutoff is not None else "")
-        + "RETURN e.uuid AS uuid",
-        saga=saga,
-        g=group_id,
-        cutoff=cutoff,
-    )
-    uuids = [r["uuid"] for r in found.records]
+    if keep_hashes:
+        found = await graphiti.driver.execute_query(
+            "MATCH (s:Saga {name: $saga, group_id: $g})-[:HAS_EPISODE]->(e:Episodic) "
+            + ("WHERE e.created_at < $cutoff " if cutoff is not None else "")
+            + "RETURN e.uuid AS uuid, e.content AS content ORDER BY e.created_at DESC",
+            saga=saga,
+            g=group_id,
+            cutoff=cutoff,
+        )
+        uuids = []
+        spared = 0
+        for r in found.records:
+            body_sha = hashlib.sha256((r.get("content") or "").encode("utf-8")).hexdigest()
+            if keep_hashes.get(body_sha, 0) > 0:
+                keep_hashes[body_sha] -= 1
+                spared += 1
+            else:
+                uuids.append(r["uuid"])
+    else:
+        found = await graphiti.driver.execute_query(
+            "MATCH (s:Saga {name: $saga, group_id: $g})-[:HAS_EPISODE]->(e:Episodic) "
+            + ("WHERE e.created_at < $cutoff " if cutoff is not None else "")
+            + "RETURN e.uuid AS uuid",
+            saga=saga,
+            g=group_id,
+            cutoff=cutoff,
+        )
+        uuids = [r["uuid"] for r in found.records]
+        spared = 0
+
     touched: list[str] = []
     try:
         for uuid in uuids:
@@ -210,7 +240,7 @@ async def _delete_doc(graphiti, payload: dict) -> None:
     )
     await asyncio.to_thread(_finish, job_id, "done")
     logger.info(
-        "Removed %d document episode(s)", len(uuids),
+        "Removed %d document episode(s) (spared %d unchanged)", len(uuids), spared,
         extra={"job_id": job_id, "saga": saga, "group_id": group_id},
     )
 

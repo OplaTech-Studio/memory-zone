@@ -898,6 +898,130 @@ def test_edit_rebuilds_from_the_corrected_text():
     print("ok: edit rebuilds from corrected text and clears the source hash")
 
 
+def test_incremental_chunk_diff_spares_unchanged_chunks_and_episodes():
+    """Editing 1 section of a multi-chunk document reuses completed chunks (0 LLM calls) and
+    tells _delete_doc to remove only the stale section's episode from Neo4j."""
+    from app import worker
+    from app.routes.memory import edit_document
+
+    db, user = _fresh_db()
+    sec = lambda n, txt: f"# Section {n}\n\n{txt} " + ("detail " * 40)  # noqa: E731
+    v1_body = "\n\n".join([
+        sec(1, "Alpha policy"),
+        sec(2, "Beta old policy"),
+        sec(3, "Gamma policy"),
+        sec(4, "Delta policy"),
+    ]).encode()
+
+    first = asyncio.run(upload_document(
+        project_id=PID, file=_Upload("arch.md", v1_body),
+        doc_id=None, title="Arch", force=False, api_user=user, db=db,
+    ))
+    assert first["chunks"] == 4 and first["reused_chunks"] == 0, first
+    v1_messages = [m["message"] for m in published if m["kind"] == "ingest"]
+    assert len(v1_messages) == 4
+
+    # Mark all 4 initial chunk jobs as completed by the worker.
+    for jid in first["job_ids"]:
+        db.add(DBIngestionJob(id=jid, status="done", attempts=1, group_id=PID, saga=saga_for("arch")))
+    db.commit()
+    published.clear()
+
+    # Re-upload v2: Sections 1, 3, 4 are byte-identical; Section 2 changed; Section 5 added.
+    v2_body = "\n\n".join([
+        sec(1, "Alpha policy"),
+        sec(2, "Beta UPDATED policy"),
+        sec(3, "Gamma policy"),
+        sec(4, "Delta policy"),
+        sec(5, "Epsilon new policy"),
+    ]).encode()
+    second = asyncio.run(upload_document(
+        project_id=PID, file=_Upload("arch.md", v2_body),
+        doc_id=None, title="Arch", force=False, api_user=user, db=db,
+    ))
+    assert second["chunks"] == 5
+    assert second["reused_chunks"] == 3, second
+    assert second["ingested_chunks"] == 2, second
+    assert second["removed_chunks"] == 1, second
+    assert len(second["job_ids"]) == 2
+    assert [m["kind"] for m in published] == ["kb_delete", "ingest", "ingest"], [m["kind"] for m in published]
+    del_payload = published[0]
+    assert sum(del_payload["keep_hashes"].values()) == 3, del_payload
+
+    # Listing tracks only the 2 newly queued chunks as pending, not the 3 reused ones.
+    doc_row = list_documents(project_id=PID, api_user=user, db=db)["documents"][0]
+    assert doc_row["chunks"] == 5 and doc_row["reused_chunks"] == 3 and doc_row["pending"] == 2, doc_row
+
+    # Verify worker._delete_doc removes ONLY Section 2's episode and spares Sections 1, 3, 4.
+    removed_uuids: list[str] = []
+
+    class _SweepDriver:
+        async def execute_query(self, query, **params):
+            if "RETURN e.uuid AS uuid, e.content AS content" in query:
+                recs = [
+                    {"uuid": f"ep-{i}", "content": msg}
+                    for i, msg in enumerate(v1_messages)
+                ]
+                return type("R", (), {"records": recs})()
+            return type("R", (), {"records": []})()
+
+    class _SweepGraphiti:
+        driver = _SweepDriver()
+
+        async def remove_episode(self, uuid):
+            removed_uuids.append(uuid)
+
+    orig_cand = worker.episode_edge_candidates
+    orig_alog = worker.alog_edges
+    async def _no_cand(_g, _u): return []
+    async def _no_alog(_p, _t): return None
+    worker.episode_edge_candidates = _no_cand
+    worker.alog_edges = _no_alog
+    try:
+        asyncio.run(worker._delete_doc(_SweepGraphiti(), del_payload))
+    finally:
+        worker.episode_edge_candidates = orig_cand
+        worker.alog_edges = orig_alog
+
+    assert removed_uuids == ["ep-1"], f"expected only Section 2 (ep-1) removed, got {removed_uuids}"
+
+    # Complete the 2 new chunk jobs -> pending drops to 0, and hand-editing Section 5 reuses 4/5!
+    for jid in second["job_ids"]:
+        db.add(DBIngestionJob(id=jid, status="done", attempts=1, group_id=PID, saga=saga_for("arch")))
+    db.commit()
+    doc_row2 = list_documents(project_id=PID, api_user=user, db=db)["documents"][0]
+    assert doc_row2["pending"] == 0 and doc_row2["failed"] == 0, doc_row2
+
+    published.clear()
+    edited_text = "\n\n".join([
+        sec(1, "Alpha policy"),
+        sec(2, "Beta UPDATED policy"),
+        sec(3, "Gamma policy"),
+        sec(4, "Delta policy"),
+        sec(5, "Epsilon HAND-EDITED policy"),
+    ])
+    third = asyncio.run(edit_document(
+        doc_id="arch",
+        req=KbEditRequest(project_id=PID, title="Arch", text=edited_text),
+        api_user=user, db=db,
+    ))
+    assert third["reused_chunks"] == 4 and third["ingested_chunks"] == 1, third
+    assert [m["kind"] for m in published] == ["kb_delete", "ingest"]
+
+    # force=True bypasses reuse completely and rebuilds every chunk.
+    for jid in third["job_ids"]:
+        db.add(DBIngestionJob(id=jid, status="done", attempts=1, group_id=PID, saga=saga_for("arch")))
+    db.commit()
+    published.clear()
+    forced = asyncio.run(upload_document(
+        project_id=PID, file=_Upload("arch.md", edited_text.encode()),
+        doc_id=None, title="Arch", force=True, api_user=user, db=db,
+    ))
+    assert forced["reused_chunks"] == 0 and forced["ingested_chunks"] == 5, forced
+    db.close()
+    print("ok: incremental chunk diff spares unchanged episodes and queues only modified chunks")
+
+
 if __name__ == "__main__":
     test_chunking_is_self_contained()
     test_parse_rejects_what_it_cannot_read()
@@ -917,4 +1041,5 @@ if __name__ == "__main__":
     test_colliding_paths_are_refused_not_silently_replaced()
     test_diff_reports_what_an_upload_would_do()
     test_edit_rebuilds_from_the_corrected_text()
+    test_incremental_chunk_diff_spares_unchanged_chunks_and_episodes()
     print("\nAll knowledge-base checks passed.")

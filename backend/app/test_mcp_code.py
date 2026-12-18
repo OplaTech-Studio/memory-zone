@@ -99,6 +99,64 @@ def _handler(request: httpx.Request) -> httpx.Response:
             },
         )
 
+    if request.url.path == "/code/inspect":
+        return httpx.Response(
+            200,
+            json={
+                "repo_key": "kode-demo",
+                "tree_id": body["tree_id"] if body else TREE_NEW,
+                "query": body["symbol"] if body else "RunLoop",
+                "definitions": [
+                    {
+                        "chunk_id": "c1",
+                        "rel_path": "internal/agent/loop.go",
+                        "language": "go",
+                        "symbol_name": "RunLoop",
+                        "symbol_kind": "func",
+                        "receiver": "",
+                        "signature": "func RunLoop(ctx context.Context) error",
+                        "start_line": 42,
+                        "end_line": 58,
+                        "content": "func RunLoop(ctx context.Context) error {\n\treturn step()\n}",
+                    }
+                ],
+                "callers": [
+                    {
+                        "rel_path": "cmd/kode/app.go",
+                        "symbol_name": "runApp",
+                        "symbol_kind": "func",
+                        "receiver": "",
+                        "signature": "func runApp(ctx context.Context) error",
+                        "start_line": 90,
+                        "end_line": 120,
+                        "called_symbol": "RunLoop",
+                    }
+                ],
+                "callees": [
+                    {
+                        "rel_path": "internal/agent/loop.go",
+                        "symbol_name": "step",
+                        "symbol_kind": "func",
+                        "receiver": "",
+                        "signature": "func step() error",
+                        "start_line": 60,
+                        "end_line": 70,
+                        "called_symbol": "step",
+                    }
+                ],
+                "imports": ["internal/config/loader.go"],
+                "imported_by": ["cmd/kode/app.go"],
+                "related_facts": [
+                    {
+                        "uuid": "f1",
+                        "name": "TOOL_ORDER",
+                        "fact": "RunLoop preserves original tool_call_id order",
+                        "active": True,
+                    }
+                ],
+            },
+        )
+
     return httpx.Response(404, json={"detail": "unexpected route"})
 
 
@@ -131,6 +189,14 @@ def demo() -> None:
         # 503 surfaces cleanly.
         res_503 = asyncio.run(mcp_server.search_code("fail503", "kode-demo", tree_id=TREE_NEW))
         assert "Code search unavailable" in res_503, res_503
+
+        # inspect_code_symbol auto-resolves latest tree_id and formats graph + facts.
+        res_insp = asyncio.run(mcp_server.inspect_code_symbol("RunLoop", "kode-demo"))
+        assert "func RunLoop(ctx context.Context) error" in res_insp, res_insp
+        assert "<- cmd/kode/app.go:90" in res_insp, res_insp
+        assert "-> internal/agent/loop.go:60" in res_insp, res_insp
+        assert "Imports files: internal/config/loader.go" in res_insp, res_insp
+        assert "[active] RunLoop preserves original tool_call_id order" in res_insp, res_insp
 
         # Empty query raises ToolError.
         try:

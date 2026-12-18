@@ -1,22 +1,39 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from "react";
 import {
   AlertCircle,
   Check,
   Copy,
   FileCode2,
   FolderGit2,
+  FolderUp,
   GitBranch,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Trash2,
 } from "lucide-react";
 
 import { jwtFetch } from "@/lib/api";
+import {
+  deriveFolderTreeId,
+  normalizePickedCodePath,
+  shouldIndexSourcePath,
+} from "@/lib/codeFolderFilter";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 import type { Project } from "@/types";
+import CodeGraphPanel from "./CodeGraphPanel";
 import ConfirmDialog from "./ConfirmDialog";
 
 interface CodeTreeSummary {
@@ -150,7 +167,20 @@ export default function CodeIndexView({
   const [error, setError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<{ repoKey: string; treeId: string } | null>(null);
-  const [detailTab, setDetailTab] = useState<"search" | "files">("search");
+  const [detailTab, setDetailTab] = useState<"search" | "graph" | "files">("search");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  // Browser local-folder indexing state
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [indexingProgress, setIndexingProgress] = useState<string | null>(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      el.setAttribute("webkitdirectory", "");
+      el.setAttribute("directory", "");
+    }
+  }, []);
 
   // Search state
   const [query, setQuery] = useState("");
@@ -286,7 +316,7 @@ export default function CodeIndexView({
     setFilesError(null);
   };
 
-  const handleSearch = async (e: React.FormEvent) => {
+  const handleSearch = async (e: FormEvent) => {
     e.preventDefault();
     if (!token || !selected || !query.trim()) return;
     setSearching(true);
@@ -314,6 +344,104 @@ export default function CodeIndexView({
       setSearchError("Could not reach code search endpoint.");
     } finally {
       setSearching(false);
+    }
+  };
+
+  const handleFolderPicked = async (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (!token || picked.length === 0) return;
+
+    const repoKey = activeProjectId || "default";
+    const firstRel = picked[0]?.webkitRelativePath || picked[0]?.name || "folder";
+    const folderName = firstRel.split("/")[0] || "folder";
+    const treeId = deriveFolderTreeId(repoKey, folderName);
+
+    const eligible: { file: File; relPath: string }[] = [];
+    let skipped = 0;
+    for (const file of picked) {
+      const relPath = normalizePickedCodePath(file.webkitRelativePath, file.name);
+      if (shouldIndexSourcePath(relPath, file.size).ok) {
+        eligible.push({ file, relPath });
+      } else {
+        skipped++;
+      }
+    }
+
+    if (eligible.length === 0) {
+      showNotice(`No indexable source files found in "${folderName}" (${skipped} skipped).`);
+      return;
+    }
+
+    setIndexingProgress(`Reading 0/${eligible.length} files…`);
+    try {
+      const BATCH_FILES = 60;
+      const MAX_BATCH_CHARS = 3_500_000;
+      let sent = 0;
+      let batchIndex = 0;
+      let batch: { rel_path: string; content: string }[] = [];
+      let batchChars = 0;
+      const allValidPaths = new Set(eligible.map((x) => x.relPath));
+
+      // On re-upload of the same folder, compute stale server files to delete on the final batch.
+      let existingPaths: string[] = [];
+      const existingRes = await jwtFetch(
+        `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/files?limit=2000`,
+        token,
+      );
+      if (existingRes.ok) {
+        const exBody: CodeFilesResponse = await existingRes.json();
+        existingPaths = exBody.files.map((f) => f.rel_path).filter((p) => !allValidPaths.has(p));
+      }
+
+      const flushBatch = async (isFinal: boolean) => {
+        if (batch.length === 0 && (!isFinal || existingPaths.length === 0)) return;
+        batchIndex++;
+        setIndexingProgress(`Indexing ${sent}/${eligible.length} files…`);
+        const res = await jwtFetch("/code/index-files", token, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repo_key: repoKey,
+            tree_id: treeId,
+            files: batch,
+            deleted_paths: isFinal ? existingPaths : [],
+            replace_all: batchIndex === 1 && isFinal,
+          }),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || `Indexing failed (${res.status}).`);
+        }
+        batch = [];
+        batchChars = 0;
+      };
+
+      for (const { file, relPath } of eligible) {
+        const content = await file.text();
+        if (
+          batch.length >= BATCH_FILES ||
+          (batch.length > 0 && batchChars + content.length > MAX_BATCH_CHARS)
+        ) {
+          await flushBatch(false);
+        }
+        batch.push({ rel_path: relPath, content });
+        batchChars += content.length;
+        sent++;
+      }
+      await flushBatch(true);
+
+      await loadRepos();
+      setSelected({ repoKey, treeId });
+      setDetailTab("graph");
+      showNotice(
+        `Indexed ${eligible.length} source file(s) from "${folderName}" into project "${repoLabel(repoKey)}"` +
+          (skipped > 0 ? ` (${skipped} ignored/binary skipped).` : "."),
+      );
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Failed to index local folder.");
+    } finally {
+      setIndexingProgress(null);
     }
   };
 
@@ -362,14 +490,36 @@ export default function CodeIndexView({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-ink">Code Index</h2>
+          <h2 className="text-sm font-semibold text-ink">Code Index &amp; AST Graph</h2>
           <p className="text-xs text-muted mt-0.5 max-w-2xl leading-relaxed">
-            AST code chunks synced per local checkout by <code className="font-mono text-ink-2">kode</code> CLI.
-            Secret files (<code className="font-mono">.env</code>, keys, credentials) are excluded.
-            Code indexes are isolated from the Memory graph so flushing memory never deletes code chunks.
+            Deterministic Tree-sitter AST chunks, <code className="font-mono text-ink-2">:CALLS</code> &amp;{" "}
+            <code className="font-mono text-ink-2">:IMPORTS_FILE</code> edges synced by{" "}
+            <code className="font-mono text-ink-2">kode</code> CLI or indexed directly from a local folder
+            (zero LLM tokens). Secret files (<code className="font-mono">.env</code>, keys, credentials) are excluded.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => void handleFolderPicked(e)}
+          />
+          <button
+            type="button"
+            disabled={indexingProgress !== null}
+            onClick={() => folderInputRef.current?.click()}
+            className="btn-accent flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            title={`Index a local source folder into project "${repoLabel(activeProjectId)}"`}
+          >
+            {indexingProgress ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <FolderUp className="w-3.5 h-3.5" />
+            )}
+            <span>{indexingProgress ?? "Index local folder"}</span>
+          </button>
           <button
             type="button"
             onClick={onOpenConnect}
@@ -447,20 +597,33 @@ export default function CodeIndexView({
               Each local checkout syncs incrementally under its own tree ID.
             </p>
           </div>
-          <div className="pt-1">
+          <div className="pt-1 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              disabled={indexingProgress !== null}
+              onClick={() => folderInputRef.current?.click()}
+              className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {indexingProgress ?? "Index local folder"}
+            </button>
             <button
               type="button"
               onClick={onOpenConnect}
-              className="btn-accent px-4 py-1.5 text-xs cursor-pointer"
+              className="btn-second px-4 py-1.5 text-xs cursor-pointer"
             >
               View kode setup
             </button>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-[290px_minmax(0,1fr)] gap-5 items-start">
+        <div
+          className={`grid grid-cols-1 ${
+            sidebarCollapsed ? "" : "lg:grid-cols-[260px_minmax(0,1fr)]"
+          } gap-5 items-start`}
+        >
           {/* Left pane: repositories grouped with their per-checkout trees */}
-          <aside className="bg-panel border border-line rounded-xl overflow-hidden">
+          {!sidebarCollapsed && (
+            <aside className="bg-panel border border-line rounded-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-line bg-panel-2/40 flex items-center justify-between">
               <span className="text-xs font-medium text-muted">Synced checkouts</span>
               <span className="text-[11px] text-muted tabular-nums">
@@ -572,6 +735,7 @@ export default function CodeIndexView({
               })}
             </div>
           </aside>
+          )}
 
           {/* Right pane: checkout details + Search / Files */}
           <div className="bg-panel border border-line rounded-xl overflow-hidden min-w-0">
@@ -615,10 +779,27 @@ export default function CodeIndexView({
                       </div>
                     </div>
 
-                    <div className="flex bg-panel-2 border border-line rounded-lg p-0.5 shrink-0 w-fit">
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setSidebarCollapsed((v) => !v)}
+                        title={sidebarCollapsed ? "Show checkouts sidebar" : "Hide checkouts sidebar"}
+                        aria-label={sidebarCollapsed ? "Show checkouts sidebar" : "Hide checkouts sidebar"}
+                        className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-panel-2 border border-line text-[11px] font-medium text-muted hover:text-ink transition-colors cursor-pointer"
+                      >
+                        {sidebarCollapsed ? (
+                          <PanelLeftOpen className="w-3.5 h-3.5" />
+                        ) : (
+                          <PanelLeftClose className="w-3.5 h-3.5" />
+                        )}
+                        <span>{sidebarCollapsed ? "Checkouts" : "Wide view"}</span>
+                      </button>
+
+                      <div className="flex bg-panel-2 border border-line rounded-lg p-0.5 shrink-0 w-fit">
                       {(
                         [
                           ["search", "Search code"],
+                          ["graph", "Code graph"],
                           ["files", `Indexed files (${selectedTree.file_count})`],
                         ] as const
                       ).map(([tabKey, label]) => (
@@ -635,6 +816,7 @@ export default function CodeIndexView({
                           {label}
                         </button>
                       ))}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -747,6 +929,12 @@ export default function CodeIndexView({
                       </div>
                     )}
                   </div>
+                ) : detailTab === "graph" ? (
+                  <CodeGraphPanel
+                    token={token}
+                    repoKey={selectedTree.repo_key}
+                    treeId={selectedTree.tree_id}
+                  />
                 ) : (
                   <div>
                     <div className="px-5 py-3 border-b border-line flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-panel-2/30">

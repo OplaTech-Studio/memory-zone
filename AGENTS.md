@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code; do
+for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph reranker hooks eval; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -64,9 +64,11 @@ backend/
     mcp_app.py           Stateless MCP wrapper and Bearer key guard
     config.py            All settings (pydantic-settings); no hardcoded secrets
     worker.py            Ingestion workers: threads, serial per project, parallel across
+    mz_auto_hook.py      Zero-dep Python 3 stdlib Git & Claude Code auto-hook runner
+    eval_benchmark.py    Offline & live Neo4j retrieval, reranking, and temporal eval harness
     models/              SQLAlchemy schema (SQLite, WAL) and Pydantic models
-    routes/              memory, projects, graph, code, api_keys, auth, health
-    services/            graphiti, memory, code_index, kb, queue, fact_log
+    routes/              memory, projects, graph, code, hooks, api_keys, auth, health
+    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, kb, queue, fact_log
 frontend/src/
   app/                   App Router shell and design tokens
   components/            Dashboard views
@@ -84,7 +86,7 @@ frontend/src/
 
 ### Memory
 
-- Memory is partitioned by `group_id`; code by `(repo_key, tree_id)`. Never write a query that crosses them: flushing a project's memory must leave its code chunks alone, and deleting a checkout must leave facts alone.
+- Memory is partitioned by `group_id`; code by `(repo_key, tree_id)`. Never write a mutation query that crosses them: flushing a project's memory must leave its code chunks alone, and deleting a checkout must leave facts alone. Cross-links between facts and code symbols/files are resolved dynamically at read time (`repo_key == project_id`).
 - Jobs of one project run one at a time, in order; different projects run in parallel up to `INGEST_CONCURRENCY`. `app.test_concurrency` pins this.
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change.
@@ -103,11 +105,15 @@ frontend/src/
 |---|---|
 | `GET /code/repos` | Synced repositories and checkout manifests (optional `?repo_key=`) |
 | `GET /code/{repo_key}/{tree_id}/files` | Indexed files of a checkout (`?q=&limit=&offset=`) |
+| `GET /code/{repo_key}/{tree_id}/graph` | File-import (`:IMPORTS_FILE`) or symbol (`:CALLS`, `:IMPLEMENTS`) subgraph of a checkout (`?mode=files\|symbols&path_prefix=`) |
+| `POST /code/index-files` | Server-side Tree-sitter AST chunking and code-graph indexing of raw source files (no `kode` CLI required) |
+| `POST /code/inspect` | Symbol or file definitions, 1-hop callers/callees/implements/imports, and query-time cross-linked memory facts |
 | `POST /code/diff` | Compare a `(rel_path, sha256)` manifest; returns `missing_or_changed`, `extra_on_server`, `rejected_paths` |
 | `POST /code/sync` | Upsert chunks and delete removed paths. Limits: 200 files per call, 2,000 chunks per file, 64 KiB per chunk, 8 MiB per body. |
-| `POST /code/search` | RRF over BM25 (`code_chunk_fts`, weight 1.0) and vector (`code_chunk_vec`, weight 1.15), `k = 60`, `limit` 1 to 20, segment-safe `path_prefix` |
+| `POST /code/search` | RRF over BM25 (`code_chunk_fts`, weight 1.0) and vector (`code_chunk_vec` + scoped cosine fallback, weight 1.15), AST structural boost, optional `/v1/rerank` (`RERANKER_MODEL`) |
 | `DELETE /code/{repo_key}/{tree_id}` | Delete one checkout's chunks and manifest |
 | `DELETE /code/{repo_key}` | Delete every checkout of a repository (also run by `DELETE /projects/{id}`) |
+| `GET /hooks/mz_auto_hook.py` | Download zero-dependency Git & Claude Code auto-hook script (contains no credentials) |
 
 `in_sync: true` requires both a matching `root_hash` and embeddings for the active `(EMBEDDER_MODEL, EMBEDDING_DIM)`. Changing the model marks files for re-sync; changing the dimension recreates `code_chunk_vec`.
 

@@ -24,6 +24,7 @@ import contextlib
 import fnmatch
 import hashlib
 import logging
+import posixpath
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -33,6 +34,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.config import settings
 from app.models.database import DBCodeFile, DBCodeTree, DBSchemaMark, SessionLocal, utcnow
+from app.services import code_ast, reranker
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,7 @@ SECRET_NAME_PATTERNS = (
 _SCHEMA = (
     "CREATE CONSTRAINT code_chunk_id IF NOT EXISTS FOR (c:CodeChunk) REQUIRE c.chunk_id IS UNIQUE",
     "CREATE INDEX code_chunk_tree IF NOT EXISTS FOR (c:CodeChunk) ON (c.repo_key, c.tree_id, c.rel_path)",
+    "CREATE INDEX code_chunk_sym IF NOT EXISTS FOR (c:CodeChunk) ON (c.repo_key, c.tree_id, c.symbol_name)",
     "CREATE INDEX code_chunk_sha IF NOT EXISTS FOR (c:CodeChunk) ON (c.content_sha256)",
     f"CREATE FULLTEXT INDEX {FULLTEXT_INDEX} IF NOT EXISTS "
     "FOR (c:CodeChunk) ON EACH [c.rel_path, c.symbol_name, c.content]",
@@ -81,6 +84,85 @@ _SCHEMA = (
     "DROP INDEX code_chunk_repo_path IF EXISTS",
     "DROP INDEX code_chunk_model_sha IF EXISTS",
 )
+
+MAX_CALLEES_PER_SYMBOL = 4
+SCOPED_VECTOR_MAX_CHUNKS = 20_000
+_TRIVIAL_GO_1METHOD_IFACES: frozenset[str] = frozenset({"Error", "String", "Close"})
+
+_FILE_ANCHORS_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE c.is_file_anchor = true AND c.rel_path IS NOT NULL
+RETURN c.rel_path AS rel_path, c.imports AS imports
+"""
+
+_RELINK_EXPLICIT_IMPLEMENTS_CYPHER = """
+MATCH (impl:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE impl.rel_path IS NOT NULL
+  AND impl.implements IS NOT NULL AND size(impl.implements) > 0
+  AND (impl.rel_path IN $changed_paths
+       OR ANY(sym IN impl.implements WHERE sym IN $touched_symbols))
+UNWIND impl.implements AS iface_sym
+MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, symbol_name: iface_sym})
+WHERE iface.chunk_id <> impl.chunk_id
+  AND iface.symbol_kind IN ['interface', 'class', 'type']
+  AND (impl.rel_path IN $changed_paths OR iface.rel_path IN $changed_paths)
+MERGE (impl)-[:IMPLEMENTS {interface: iface_sym}]->(iface)
+"""
+
+_GO_INTERFACES_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE c.rel_path IS NOT NULL AND c.language = 'go'
+  AND c.symbol_kind = 'interface'
+  AND c.interface_methods IS NOT NULL AND size(c.interface_methods) > 0
+RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
+       c.symbol_name AS symbol_name, c.interface_methods AS methods
+"""
+
+_GO_TYPES_AND_METHODS_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE c.rel_path IS NOT NULL AND c.language = 'go'
+  AND (c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method' AND c.receiver <> ''))
+RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
+       c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
+       c.receiver AS receiver
+"""
+
+_RELINK_GO_IMPLEMENTS_CYPHER = """
+UNWIND $edges AS edge
+MATCH (impl:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.impl_id})
+MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.iface_id})
+MERGE (impl)-[:IMPLEMENTS {interface: edge.iface_name}]->(iface)
+"""
+
+_RELINK_IMPORTS_CYPHER = """
+UNWIND $edges AS edge
+MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: edge.src})
+WHERE src.is_file_anchor = true
+MATCH (dst:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: edge.dst})
+WHERE dst.is_file_anchor = true
+MERGE (src)-[:IMPORTS_FILE]->(dst)
+"""
+
+_RELINK_CALLS_CYPHER = f"""
+MATCH (caller:CodeChunk {{repo_key: $repo_key, tree_id: $tree_id}})
+WHERE caller.rel_path IS NOT NULL
+  AND caller.calls IS NOT NULL AND size(caller.calls) > 0
+  AND (caller.rel_path IN $changed_paths
+       OR ANY(sym IN caller.calls WHERE sym IN $touched_symbols))
+UNWIND caller.calls AS sym
+WITH caller, sym
+WHERE caller.rel_path IN $changed_paths OR sym IN $touched_symbols
+CALL (caller, sym) {{
+  MATCH (callee:CodeChunk {{repo_key: $repo_key, tree_id: $tree_id, symbol_name: sym}})
+  WHERE callee.chunk_id <> caller.chunk_id
+    AND (caller.rel_path IN $changed_paths OR callee.rel_path IN $changed_paths)
+  WITH callee
+  ORDER BY CASE WHEN callee.rel_path = caller.rel_path THEN 0 ELSE 1 END,
+           callee.rel_path ASC, callee.start_line ASC
+  LIMIT {MAX_CALLEES_PER_SYMBOL}
+  MERGE (caller)-[:CALLS {{symbol: sym}}]->(callee)
+}}
+"""
 
 _REUSE_CYPHER = """
 UNWIND $shas AS sha
@@ -143,23 +225,43 @@ WHERE c.repo_key = $repo_key AND c.tree_id = $tree_id
   AND ($prefix = '' OR c.rel_path = $prefix OR c.rel_path STARTS WITH $prefix + '/')
 RETURN c.rel_path AS rel_path, c.chunk_index AS chunk_index,
        c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
+       c.signature AS signature,
        c.start_line AS start_line, c.end_line AS end_line,
        c.content AS content, score
 LIMIT $limit
 """
 
 # queryNodes cannot filter inside the index, so it oversamples and the WHERE keeps this
-# checkout's chunks. ponytail: on a server holding many repos the k nearest may all belong to
-# other checkouts; Neo4j 2025's filtered vector SEARCH is the upgrade.
+# checkout's chunks. When other repositories crowd out the global top-k, search_code falls back
+# to _SCOPED_VECTOR_CYPHER below, which seeks only (repo_key, tree_id) via code_chunk_tree and
+# computes exact cosine similarity with 100% recall for checkouts up to SCOPED_VECTOR_MAX_CHUNKS.
 _VECTOR_CYPHER = f"""
 CALL db.index.vector.queryNodes('{VECTOR_INDEX}', $k, $qvec) YIELD node AS c, score
 WHERE c.repo_key = $repo_key AND c.tree_id = $tree_id AND c.embedding_model = $model
   AND ($prefix = '' OR c.rel_path = $prefix OR c.rel_path STARTS WITH $prefix + '/')
 RETURN c.rel_path AS rel_path, c.chunk_index AS chunk_index,
        c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
+       c.signature AS signature,
        c.start_line AS start_line, c.end_line AS end_line,
        c.content AS content, score
 LIMIT $limit
+"""
+
+_SCOPED_VECTOR_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE c.rel_path IS NOT NULL
+  AND c.embedding IS NOT NULL
+  AND c.embedding_model = $model
+  AND size(c.embedding) = size($qvec)
+  AND ($prefix = '' OR c.rel_path = $prefix OR c.rel_path STARTS WITH $prefix + '/')
+WITH c, vector.similarity.cosine(c.embedding, $qvec) AS score
+ORDER BY score DESC, c.rel_path ASC, c.start_line ASC
+LIMIT $limit
+RETURN c.rel_path AS rel_path, c.chunk_index AS chunk_index,
+       c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
+       c.signature AS signature,
+       c.start_line AS start_line, c.end_line AS end_line,
+       c.content AS content, score
 """
 
 
@@ -586,10 +688,25 @@ async def sync_files(
             todo.append(f)
 
         texts: dict[str, str] = {}
+        enriched_todo: list[dict[str, Any]] = []
         for f in todo:
-            for c in f["chunks"]:
+            lang, file_imports, enriched_chunks = await asyncio.to_thread(
+                code_ast.enrich_synced_file,
+                f["rel_path"],
+                f.get("language") or "",
+                f["chunks"],
+            )
+            merged_imports = list(dict.fromkeys([*(f.get("imports") or []), *file_imports]))
+            f_enriched = {
+                **f,
+                "language": lang,
+                "imports": merged_imports,
+                "chunks": enriched_chunks,
+            }
+            for c in f_enriched["chunks"]:
                 c["content_sha256"] = _sha256(c["content"])  # never trust the client's hash
                 texts.setdefault(c["content_sha256"], c["content"][:MAX_EMBED_INPUT_CHARS])
+            enriched_todo.append(f_enriched)
         vectors = await _vectors_for(graphiti, spec[0], texts)
         spec = _spec(graphiti)  # embedding may have revealed the dimension
 
@@ -598,13 +715,20 @@ async def sync_files(
         batches: list[tuple[list[str], list[dict]]] = []
         paths: list[str] = []
         rows: list[dict[str, Any]] = []
-        for f in todo:
+        changed_paths: list[str] = []
+        touched_symbols: set[str] = set()
+        for f in enriched_todo:
             rel = f["rel_path"]
+            changed_paths.append(rel)
             dims = {len(vectors[c["content_sha256"]]) for c in f["chunks"]
                     if c["content_sha256"] in vectors}
             embedded = bool(spec[0]) and len(dims) == 1 and all(
                 c["content_sha256"] in vectors for c in f["chunks"])
+            anchor_idx = min((c["chunk_index"] for c in f["chunks"]), default=-1)
             for c in f["chunks"]:
+                if c.get("symbol_name"):
+                    touched_symbols.add(c["symbol_name"])
+                is_anchor = c["chunk_index"] == anchor_idx
                 vec = vectors.get(c["content_sha256"])
                 rows.append({
                     "chunk_id": f"{repo_key}/{tree_id}/{rel}#{c['chunk_index']}",
@@ -615,6 +739,13 @@ async def sync_files(
                     "chunk_index": c["chunk_index"],
                     "symbol_name": c["symbol_name"],
                     "symbol_kind": c["symbol_kind"],
+                    "receiver": c.get("receiver") or "",
+                    "signature": c.get("signature") or "",
+                    "calls": c.get("calls") or [],
+                    "implements": c.get("implements") or [],
+                    "interface_methods": c.get("interface_methods") or [],
+                    "is_file_anchor": is_anchor,
+                    "imports": (f.get("imports") or []) if is_anchor else [],
                     "start_line": c["start_line"],
                     "end_line": c["end_line"],
                     "content": c["content"],
@@ -648,6 +779,10 @@ async def sync_files(
         if manifest_rows or deletes:
             state = await asyncio.to_thread(
                 _commit_manifest, repo_key, tree_id, manifest_rows, deletes, spec)
+            if changed_paths:
+                await _relink_graph_edges(
+                    driver, repo_key, tree_id, changed_paths, sorted(touched_symbols),
+                )
         else:
             state = await asyncio.to_thread(_read_state, repo_key, tree_id, spec)
             state = await _heal_if_graph_lost(driver, repo_key, tree_id, state)
@@ -706,6 +841,7 @@ async def search_code(
     query: str,
     path_prefix: str = "",
     limit: int = 8,
+    include_chunk_id: bool = False,
 ) -> dict[str, Any]:
     """Hybrid RRF search over one checkout's chunks (full-text Lucene + vector index).
 
@@ -721,8 +857,11 @@ async def search_code(
         raise ValueError(f"invalid path_prefix: {problem}")
     driver = graphiti.driver
     await init_code_indexes(driver)
-    model = _spec(graphiti)[0]
-    candidates = max(32, limit * 4)
+    spec = _spec(graphiti)
+    model = spec[0]
+    state = await asyncio.to_thread(_read_state, repo_key, tree_id, spec)
+    rerank_cap = int(settings.reranker_top_k or 20) if (settings.reranker_model or "").strip() else 0
+    candidates = max(32, limit * 4, min(rerank_cap, 60))
 
     attempted = failed = 0
     channels: list[tuple[str, float, list[dict[str, Any]]]] = []
@@ -751,7 +890,22 @@ async def search_code(
                 _VECTOR_CYPHER, k=min(limit * 50, 1000), qvec=qvec, repo_key=repo_key,
                 tree_id=tree_id, model=model, prefix=prefix, limit=candidates,
             )
-            channels.append(("vector", VECTOR_RRF_WEIGHT, [dict(r) for r in res.records]))
+            vec_hits = [dict(r) for r in res.records]
+            # Rescue multi-repo HNSW post-filter starvation via exact checkout-scoped cosine.
+            expected_min = min(candidates, state["chunk_total"]) if not prefix else 1
+            if (
+                len(vec_hits) < expected_min
+                and 0 < state["chunk_total"] <= SCOPED_VECTOR_MAX_CHUNKS
+                and state["pending_files"] < max(1, state["file_count"])
+            ):
+                scoped_res = await driver.execute_query(
+                    _SCOPED_VECTOR_CYPHER, qvec=qvec, repo_key=repo_key,
+                    tree_id=tree_id, model=model, prefix=prefix, limit=candidates,
+                )
+                scoped_hits = [dict(r) for r in scoped_res.records]
+                if len(scoped_hits) > len(vec_hits):
+                    vec_hits = scoped_hits
+            channels.append(("vector", VECTOR_RRF_WEIGHT, vec_hits))
         except Exception:
             failed += 1
             logger.warning("Code vector search failed", exc_info=True)
@@ -768,22 +922,29 @@ async def search_code(
                     "rel_path": row["rel_path"],
                     "symbol_name": row.get("symbol_name") or "",
                     "symbol_kind": row.get("symbol_kind") or "",
+                    "signature": row.get("signature") or "",
                     "start_line": int(row.get("start_line") or 1),
                     "end_line": int(row.get("end_line") or 1),
                     "content": row.get("content") or "",
                     "score": 0.0,
                     "channels": [],
                 }
+                if include_chunk_id:
+                    entry["chunk_id"] = f"{repo_key}/{tree_id}/{key[0]}#{key[1]}"
             entry["score"] += weight / (RRF_K + rank + 1.0)
             if name not in entry["channels"]:
                 entry["channels"].append(name)
     ranked = sorted(fused.values(), key=lambda e: (-e["score"], e["rel_path"], e["start_line"]))
+    final_hits, rerank_meta = await reranker.rerank_code_hits(clean_query, ranked, limit)
+    for h in final_hits:
+        h.pop("signature", None)
 
-    state = await asyncio.to_thread(_read_state, repo_key, tree_id, _spec(graphiti))
     return {
-        "hits": ranked[:limit],
+        "hits": final_hits,
         "indexed_files": state["file_count"],
         "server_root_hash": state["root_hash"],
+        "reranked": rerank_meta["reranked"],
+        "reranker": rerank_meta["reranker"],
     }
 
 
@@ -940,3 +1101,220 @@ def list_files(
             for f in rows
         ],
     }
+
+
+MAX_RAW_FILE_BYTES = 512 * 1024
+
+
+async def _relink_graph_edges(
+    driver: Any,
+    repo_key: str,
+    tree_id: str,
+    changed_paths: list[str],
+    touched_symbols: list[str],
+) -> None:
+    """Materialise :CALLS and :IMPORTS_FILE edges for ``changed_paths`` (both outgoing and
+    incoming from untouched files whose target chunk was replaced by DETACH DELETE).
+
+    Runs inside ``_pair_lock(repo_key, tree_id)``. Edge creation failures log a warning rather
+    than failing ``/code/sync`` so chunk search and manifest convergence never break.
+    """
+    if not changed_paths:
+        return
+    changed_set = set(changed_paths)
+    try:
+        for path_batch in _batched(changed_paths, PATHS_PER_STATEMENT):
+            await driver.execute_query(
+                _RELINK_CALLS_CYPHER,
+                repo_key=repo_key,
+                tree_id=tree_id,
+                changed_paths=path_batch,
+                touched_symbols=touched_symbols,
+            )
+            await driver.execute_query(
+                _RELINK_EXPLICIT_IMPLEMENTS_CYPHER,
+                repo_key=repo_key,
+                tree_id=tree_id,
+                changed_paths=path_batch,
+                touched_symbols=touched_symbols,
+            )
+
+        if any(p.endswith(".go") for p in changed_paths):
+            ifaces_res = await driver.execute_query(
+                _GO_INTERFACES_CYPHER, repo_key=repo_key, tree_id=tree_id,
+            )
+            ifaces = [dict(r) for r in ifaces_res.records if r.get("methods")]
+            if ifaces:
+                tm_res = await driver.execute_query(
+                    _GO_TYPES_AND_METHODS_CYPHER, repo_key=repo_key, tree_id=tree_id,
+                )
+                type_chunks: dict[tuple[str, str], dict[str, str]] = {}
+                methods_by_type: dict[tuple[str, str], set[str]] = {}
+                changed_dirs = {posixpath.dirname(p) for p in changed_paths if p.endswith(".go")}
+                for rec in tm_res.records:
+                    pkg_dir = posixpath.dirname(rec["rel_path"])
+                    if rec["symbol_kind"] in ("struct", "type") and rec.get("symbol_name"):
+                        type_chunks.setdefault((pkg_dir, rec["symbol_name"]), {
+                            "chunk_id": rec["chunk_id"],
+                            "rel_path": rec["rel_path"],
+                        })
+                    elif rec["symbol_kind"] == "method" and rec.get("receiver") and rec.get("symbol_name"):
+                        methods_by_type.setdefault((pkg_dir, rec["receiver"]), set()).add(rec["symbol_name"])
+
+                impl_edges: list[dict[str, str]] = []
+                for iface in ifaces:
+                    req_methods = set(iface["methods"] or [])
+                    if not req_methods:
+                        continue
+                    if len(req_methods) == 1 and next(iter(req_methods)) in _TRIVIAL_GO_1METHOD_IFACES:
+                        continue
+                    iface_changed = iface["rel_path"] in changed_set
+                    for (pkg_dir, tname), t_info in type_chunks.items():
+                        if t_info["chunk_id"] == iface["chunk_id"]:
+                            continue
+                        if not (iface_changed or pkg_dir in changed_dirs or t_info["rel_path"] in changed_set):
+                            continue
+                        have = methods_by_type.get((pkg_dir, tname))
+                        if have and req_methods.issubset(have):
+                            impl_edges.append({
+                                "impl_id": t_info["chunk_id"],
+                                "iface_id": iface["chunk_id"],
+                                "iface_name": iface["symbol_name"],
+                            })
+                for edge_batch in _batched(impl_edges, NEO4J_ROWS_PER_TX):
+                    await driver.execute_query(
+                        _RELINK_GO_IMPLEMENTS_CYPHER,
+                        repo_key=repo_key,
+                        tree_id=tree_id,
+                        edges=edge_batch,
+                    )
+
+        res = await driver.execute_query(_FILE_ANCHORS_CYPHER, repo_key=repo_key, tree_id=tree_id)
+        anchors: dict[str, list[str]] = {
+            r["rel_path"]: list(r["imports"] or [])
+            for r in res.records
+            if r.get("rel_path")
+        }
+        if len(anchors) >= 2:
+            known_paths = set(anchors.keys())
+            go_pkg_idx = code_ast.build_go_package_index(known_paths)
+            import_edges: list[dict[str, str]] = []
+            for src_path, raw_imps in anchors.items():
+                if not raw_imps:
+                    continue
+                for dst_path in code_ast.resolve_internal_imports(
+                    src_path, raw_imps, known_paths, go_pkg_idx
+                ):
+                    if src_path in changed_set or dst_path in changed_set:
+                        import_edges.append({"src": src_path, "dst": dst_path})
+            for edge_batch in _batched(import_edges, NEO4J_ROWS_PER_TX):
+                await driver.execute_query(
+                    _RELINK_IMPORTS_CYPHER,
+                    repo_key=repo_key,
+                    tree_id=tree_id,
+                    edges=edge_batch,
+                )
+    except Exception:
+        logger.warning(
+            "Code graph edge relinking failed for %s/%s; chunks remain searchable",
+            repo_key, tree_id, exc_info=True,
+        )
+
+
+def _prepare_raw_files(
+    files: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, str]]]:
+    """Validate, AST-chunk, and hash raw source files on a worker thread."""
+    rejected: list[dict[str, str]] = []
+    upserts: list[dict[str, Any]] = []
+    sha_map: dict[str, str] = {}
+    seen_paths: set[str] = set()
+
+    for entry in files:
+        rel_path = entry.get("rel_path") or ""
+        if rel_path in seen_paths:
+            rejected.append({"rel_path": rel_path, "reason": "duplicate path in batch"})
+            continue
+        if problem := upload_problem(rel_path):
+            rejected.append({"rel_path": rel_path, "reason": problem})
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str):
+            rejected.append({"rel_path": rel_path, "reason": "missing text content"})
+            continue
+        raw_bytes = content.encode("utf-8", "surrogatepass")
+        if len(raw_bytes) > MAX_RAW_FILE_BYTES:
+            rejected.append({
+                "rel_path": rel_path,
+                "reason": f"file larger than {MAX_RAW_FILE_BYTES} bytes",
+            })
+            continue
+        if "\x00" in content[:8192]:
+            rejected.append({"rel_path": rel_path, "reason": "binary content"})
+            continue
+
+        seen_paths.add(rel_path)
+        file_sha = hashlib.sha256(raw_bytes).hexdigest()
+        parsed = code_ast.parse_file_ast(rel_path, content, entry.get("language") or "")
+        upserts.append({
+            "rel_path": rel_path,
+            "sha256": file_sha,
+            "language": parsed.language,
+            "imports": parsed.imports,
+            "chunks": [
+                {
+                    "chunk_index": c.chunk_index,
+                    "symbol_name": c.symbol_name,
+                    "symbol_kind": c.symbol_kind,
+                    "receiver": c.receiver,
+                    "signature": c.signature,
+                    "calls": c.calls,
+                    "implements": c.implements,
+                    "interface_methods": c.interface_methods,
+                    "start_line": c.start_line,
+                    "end_line": c.end_line,
+                    "content": c.content,
+                }
+                for c in parsed.chunks
+            ],
+        })
+        sha_map[rel_path] = file_sha
+
+    return upserts, sha_map, rejected
+
+
+async def index_raw_files(
+    graphiti: Any,
+    repo_key: str,
+    tree_id: str,
+    files: list[dict[str, Any]],
+    deleted_paths: list[str] | None = None,
+    replace_all: bool = False,
+) -> dict[str, Any]:
+    """Server-side AST chunking + indexing for callers without ``kode`` CLI (Web UI, scripts)."""
+    upserts, batch_shas, pre_rejected = await asyncio.to_thread(_prepare_raw_files, files)
+    existing = await asyncio.to_thread(_load_manifest, repo_key, tree_id)
+    existing_shas = {rel: row[0] for rel, row in existing.items()}
+
+    explicit_deletes = list(deleted_paths or [])
+    if replace_all:
+        for rel in existing_shas:
+            if rel not in batch_shas:
+                explicit_deletes.append(rel)
+        merged_shas = dict(batch_shas)
+    else:
+        merged_shas = {**existing_shas, **batch_shas}
+        for p in explicit_deletes:
+            merged_shas.pop(p, None)
+
+    result = await sync_files(
+        graphiti=graphiti,
+        repo_key=repo_key,
+        tree_id=tree_id,
+        client_root_hash=compute_root_hash(merged_shas),
+        upserts=upserts,
+        deleted_paths=explicit_deletes,
+    )
+    if pre_rejected:
+        result["rejected_paths"] = [*pre_rejected, *result["rejected_paths"]]
+    return result

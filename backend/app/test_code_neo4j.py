@@ -33,7 +33,7 @@ from graphiti_core.driver.neo4j_driver import Neo4jDriver  # noqa: E402
 
 from app.config import settings  # noqa: E402
 from app.models.database import Base, engine  # noqa: E402
-from app.services import code_index  # noqa: E402
+from app.services import code_graph, code_index  # noqa: E402
 
 DIM = int(os.environ.get("MZ_NEO4J_TEST_DIM", "8"))
 REPO = f"smoke-{uuid.uuid4().hex[:12]}"
@@ -87,7 +87,7 @@ async def main() -> None:
         print("OK  schema: constraint, range, full-text indexes")
 
         f1 = _file("internal/auth/jwt.go", "func VerifyToken() bool { return true }", "VerifyToken")
-        f2 = _file("internal/authz/policy.go", "func Allow() bool { return true }", "Allow")
+        f2 = _file("internal/authz/policy.go", "func Allow() bool { return VerifyToken() }", "Allow")
         root = code_index.compute_root_hash({f["rel_path"]: f["sha256"] for f in (f1, f2)})
         res = await code_index.sync_files(g, REPO, T1, root, [f1, f2], [])
         assert res["in_sync"] and res["pending_embeddings"] == 0, res
@@ -109,6 +109,55 @@ async def main() -> None:
         assert {"bm25", "vector"} <= set(hit["channels"]), out
         assert all(h["rel_path"].startswith("internal/auth/") for h in out["hits"]), out
         print("OK  search: bm25 + vector (queryNodes), prefix matches whole segments")
+
+        insp = await code_graph.inspect_symbol(g, REPO, T1, "VerifyToken", include_memory=False)
+        assert [c["symbol_name"] for c in insp["callers"]] == ["Allow"], insp
+        cg = await code_graph.get_checkout_graph(driver, REPO, T1, mode="symbols")
+        assert cg["counts"]["edge_count"] == 1, cg
+        print("OK  code_graph: :CALLS edge created and traversed")
+
+        # Verify _SCOPED_VECTOR_CYPHER uses NodeIndexSeek on code_chunk_tree (never NodeByLabelScan)
+        # and executes real Neo4j 5.26 vector.similarity.cosine().
+        ops = await _explain(
+            driver, code_index._SCOPED_VECTOR_CYPHER,
+            repo_key=REPO, tree_id=T1, model="smoke-embed", prefix="",
+            qvec=[0.1] * DIM, limit=5,
+        )
+        print("    scoped-vector plan:", sorted(ops))
+        assert any("IndexSeek" in o for o in ops) and "NodeByLabelScan" not in ops, ops
+        scoped_direct = await driver.execute_query(
+            code_index._SCOPED_VECTOR_CYPHER,
+            repo_key=REPO, tree_id=T1, model="smoke-embed", prefix="",
+            qvec=[1.0] + [0.0] * (DIM - 1), limit=5,
+        )
+        assert len(scoped_direct.records) == 2, scoped_direct.records
+
+        # Verify Go implicit :IMPLEMENTS edge creation and traversal on real Neo4j 5.26.
+        t3 = uuid.uuid4().hex
+        await code_index.index_raw_files(
+            graphiti=g,
+            repo_key=REPO,
+            tree_id=t3,
+            files=[
+                {
+                    "rel_path": "internal/store/iface.go",
+                    "content": "package store\ntype Store interface {\n Save(k string) error\n Load(k string) string\n}\n",
+                },
+                {
+                    "rel_path": "internal/sqlite/store.go",
+                    "content": (
+                        "package sqlite\ntype SQLStore struct{}\n"
+                        "func (s *SQLStore) Save(k string) error { return nil }\n"
+                        "func (s *SQLStore) Load(k string) string { return k }\n"
+                    ),
+                },
+            ],
+            replace_all=True,
+        )
+        insp_iface = await code_graph.inspect_symbol(g, REPO, t3, "Store", include_memory=False)
+        assert [x["symbol_name"] for x in insp_iface["implemented_by"]] == ["SQLStore"], insp_iface
+        await code_index.delete_tree(driver, REPO, t3)
+        print("OK  scoped vector cosine + :IMPLEMENTS verified on Neo4j 5.26")
 
         ops = await _explain(driver, code_index._DELETE_TREE_CYPHER, repo_key=REPO, tree_id=T1, batch=1)
         print("    delete-tree plan:", sorted(ops))

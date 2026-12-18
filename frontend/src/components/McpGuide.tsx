@@ -6,7 +6,7 @@ import { Terminal, Code, Copy, Check, ShieldAlert } from "lucide-react";
 import { API_BASE, mcpUrl as getMcpUrl } from "@/lib/api";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 
-type ClientKey = "kode" | "claude" | "cursor" | "codex" | "antigravity";
+type ClientKey = "kode" | "claude" | "cursor" | "codex" | "antigravity" | "hooks";
 
 interface McpGuideProps {
   dashboardApiKey: string;
@@ -103,6 +103,31 @@ args = [
   }
 }`,
     },
+    hooks: {
+      title: "Hooks (Git + Claude Code Auto-Sync)",
+      description:
+        "Zero-effort background sync: Git post-commit/post-checkout updates the AST code graph and logs commits; Claude Code SessionStart/Stop injects unified context and saves session summaries.",
+      fileLocation: "~/.config/memory-zone/env + .git/hooks + ~/.claude/settings.json",
+      code: `# 1. Store credentials (0600) + download zero-dep Python 3 hook script
+mkdir -p ~/.config/memory-zone ~/.local/bin && chmod 700 ~/.config/memory-zone
+cat > ~/.config/memory-zone/env <<'EOF'
+MZ_URL=${serverOrigin}
+MZ_API_KEY=${keyForConfig}
+MZ_PROJECT_ID=${projectId}
+EOF
+chmod 600 ~/.config/memory-zone/env
+curl -fsSL "${serverOrigin}/hooks/mz_auto_hook.py" -o ~/.local/bin/mz_auto_hook.py
+chmod +x ~/.local/bin/mz_auto_hook.py
+
+# 2. Install non-blocking Git post-commit & post-checkout hooks in your repo
+python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
+
+# 3. Optional: add SessionStart + Stop hooks to ~/.claude/settings.json
+# "hooks": {
+#   "SessionStart": [{"hooks": [{"type": "command", "command": "python3 ~/.local/bin/mz_auto_hook.py claude-session-start"}]}],
+#   "Stop": [{"hooks": [{"type": "command", "command": "python3 ~/.local/bin/mz_auto_hook.py claude-stop"}]}]
+# }`,
+    },
   };
 
   const active = configs[activeClient];
@@ -170,7 +195,15 @@ args = [
           <pre className="bg-canvas border border-line rounded-lg p-4 pr-11 text-xs font-mono overflow-x-auto max-h-[260px] leading-relaxed">
             <code>
               {active.code.split("\n").map((line, i) => {
-                const tokens = tokenizeCodeLine(line, activeClient === "kode" ? "yaml" : activeClient === "codex" ? "toml" : "json");
+                const lang =
+                  activeClient === "kode"
+                    ? "yaml"
+                    : activeClient === "codex"
+                      ? "toml"
+                      : activeClient === "hooks"
+                        ? "sh"
+                        : "json";
+                const tokens = tokenizeCodeLine(line, lang);
                 return (
                   <span key={i} className="block">
                     {tokens.length === 0

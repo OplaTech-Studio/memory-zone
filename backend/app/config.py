@@ -36,6 +36,14 @@ class Settings(BaseSettings):
     embedder_base_url: str = ""
     embedder_api_key: str = ""
     embedder_model: str = ""
+    # Optional cross-encoder reranker (/v1/rerank — NanoGPT nvidia/Nemotron-3.5-Rerank-8B-BF16,
+    # Cohere, Jina, vLLM, or local TEI). Empty model disables external HTTP calls and uses the
+    # zero-token AST structural reranker only.
+    reranker_base_url: str = ""
+    reranker_api_key: str = ""
+    reranker_model: str = ""
+    reranker_timeout_seconds: float = 8.0
+    reranker_top_k: int = 20
 
     def _endpoint(self, base_url: str, api_key: str) -> tuple[str | None, str]:
         """Resolve one component's (base_url, api_key), falling back to the shared values.
@@ -53,6 +61,15 @@ class Settings(BaseSettings):
     @property
     def embedder_endpoint(self) -> tuple[str | None, str]:
         return self._endpoint(self.embedder_base_url, self.embedder_api_key)
+
+    @property
+    def reranker_endpoint(self) -> tuple[str | None, str]:
+        base, key = self._endpoint(self.reranker_base_url, self.reranker_api_key)
+        if not base:
+            return None, key
+        clean = base.rstrip("/")
+        url = clean if clean.endswith("/rerank") else f"{clean}/rerank"
+        return url, key
 
     # ── The single account ────────────────────────────────────────────────
     # The env is the source of truth: the password hash is re-synced from it on every start.

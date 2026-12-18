@@ -231,14 +231,17 @@ async def get_context(
     agent_id: str | None = None,
     num_results: int = 10,
     max_tokens: int | None = None,
+    include_code: bool = True,
+    tree_id: str | None = None,
     project_id: str | None = None,
 ) -> str:
     """
     Get what the project already knows about a topic, as one ready-to-read block.
 
-    Facts, entities and episodes come back pre-assembled into a single string — prefer this
-    over search_memory whenever the goal is to understand something rather than to inspect
-    individual graph rows.
+    Facts, entities, episodes, and (when `include_code=True` and the project has a synced code
+    index) matching AST code chunks with 1-hop caller/callee signatures come back pre-assembled
+    into a single string — prefer this over search_memory whenever the goal is to understand
+    something rather than to inspect individual graph rows.
 
     Worth calling before working on an unfamiliar service, before changing shared code, and
     whenever a "why is it done this way" question comes up. Cheap: the block is bounded, so
@@ -257,16 +260,19 @@ async def get_context(
     larger `max_tokens`.
     """
     _reject_project_id(project_id)
-    payload = {
+    payload: dict = {
         "project_id": _resolve_project_id(),
         "agent_id": agent_id,
         "query": query,
         "num_results": num_results,
         "search_type": "hybrid",
+        "include_code": include_code,
     }
     # Omitted rather than sent as null, so the server applies its configured default.
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    if tree_id and tree_id.strip():
+        payload["tree_id"] = tree_id.strip()
     headers = get_headers()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -546,6 +552,131 @@ async def search_code(
         return "\n".join(out)
     except Exception as e:
         return f"Failed to search code: {e}"
+
+
+@mcp.tool()
+async def inspect_code_symbol(
+    symbol: str,
+    repo_key: str,
+    tree_id: str | None = None,
+    path_prefix: str = "",
+) -> str:
+    """
+    Inspect a code symbol (function, method, struct, class, type) or file path in the AST Code Graph.
+
+    Read-only, zero LLM tokens. Returns:
+      1. Exact definition location(s), signature, and code snippet
+      2. Incoming 1-hop Callers (who calls this function/method)
+      3. Outgoing 1-hop Callees (what functions/methods it calls)
+      4. File-level Imports & Importers (:IMPORTS_FILE)
+      5. Related Temporal Memory Facts (architectural decisions or past bugs mentioning it)
+
+    If `tree_id` is omitted, the newest checkout of `repo_key` is selected automatically.
+    """
+    clean_sym = (symbol or "").strip()
+    clean_repo = (repo_key or "").strip()
+    if not clean_sym:
+        raise ToolError("symbol must not be empty.")
+    if not clean_repo:
+        raise ToolError("repo_key must not be empty. Call list_code_repos to see available repos.")
+
+    resolved_tree = (tree_id or "").strip()
+    headers = get_headers()
+
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            if not resolved_tree:
+                rr = await client.get(
+                    f"{ZEP_API_URL}/code/repos",
+                    params={"repo_key": clean_repo},
+                    headers=headers,
+                )
+                if rr.status_code != 200:
+                    return f"Error [{rr.status_code}]: {rr.text}"
+                repos = rr.json().get("repos") or []
+                trees = (repos[0].get("trees") or []) if repos else []
+                if not trees:
+                    return (
+                        f"No synced checkouts found for repo_key '{clean_repo}'. "
+                        "Call list_code_repos to inspect available repositories."
+                    )
+                resolved_tree = trees[0]["tree_id"]
+
+            payload = {
+                "repo_key": clean_repo,
+                "tree_id": resolved_tree,
+                "symbol": clean_sym,
+                "path_prefix": (path_prefix or "").strip(),
+                "include_memory": True,
+                "limit": 4,
+            }
+            r = await client.post(f"{ZEP_API_URL}/code/inspect", json=payload, headers=headers)
+
+        if r.status_code != 200:
+            return f"Error [{r.status_code}]: {r.text}"
+
+        body = r.json()
+        defs = body.get("definitions") or []
+        callers = body.get("callers") or []
+        callees = body.get("callees") or []
+        implements = body.get("implements") or []
+        implemented_by = body.get("implemented_by") or []
+        imports = body.get("imports") or []
+        imported_by = body.get("imported_by") or []
+        facts = body.get("related_facts") or []
+
+        out = [f"Code Graph Inspection for '{clean_sym}' in {clean_repo} (tree_id={resolved_tree}):"]
+        if not defs:
+            out.append("No matching symbol or file definitions found.")
+        else:
+            out.append(f"\nDefinitions ({len(defs)}):")
+            for idx, d in enumerate(defs, start=1):
+                loc = f"{d.get('rel_path')}:{d.get('start_line')}-{d.get('end_line')}"
+                sig = d.get("signature") or d.get("symbol_name") or ""
+                header = f"[{idx}] {loc}" + (f" — {sig}" if sig else "")
+                snippet = d.get("content") or ""
+                if len(snippet) > MAX_CODE_HIT_CHARS:
+                    snippet = snippet[:MAX_CODE_HIT_CHARS] + "\n... [truncated]"
+                out.append(f"{header}\n{snippet}")
+
+        if implements:
+            out.append(f"\nImplements ({len(implements)}):")
+            for imp in implements:
+                sig = imp.get("signature") or imp.get("symbol_name") or ""
+                out.append(f"  => {imp.get('rel_path')}:{imp.get('start_line')} ({sig})")
+
+        if implemented_by:
+            out.append(f"\nImplemented by ({len(implemented_by)}):")
+            for imp in implemented_by:
+                sig = imp.get("signature") or imp.get("symbol_name") or ""
+                out.append(f"  <= {imp.get('rel_path')}:{imp.get('start_line')} ({sig})")
+
+        if callers:
+            out.append(f"\nCallers ({len(callers)}):")
+            for c in callers:
+                sig = c.get("signature") or c.get("symbol_name") or "<top-level>"
+                out.append(f"  <- {c.get('rel_path')}:{c.get('start_line')} ({sig})")
+
+        if callees:
+            out.append(f"\nCallees ({len(callees)}):")
+            for c in callees:
+                sig = c.get("signature") or c.get("symbol_name") or ""
+                out.append(f"  -> {c.get('rel_path')}:{c.get('start_line')} ({sig})")
+
+        if imports:
+            out.append("\nImports files: " + ", ".join(imports))
+        if imported_by:
+            out.append("Imported by files: " + ", ".join(imported_by))
+
+        if facts:
+            out.append(f"\nRelated Memory Facts ({len(facts)}):")
+            for f in facts:
+                status = "active" if f.get("active", True) else f"historical (expired={f.get('expired_at') or f.get('invalid_at')})"
+                out.append(f"  - [{status}] {f.get('fact')}")
+
+        return "\n".join(out)
+    except Exception as e:
+        return f"Failed to inspect code symbol: {e}"
 
 
 if __name__ == "__main__":

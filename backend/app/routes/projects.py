@@ -15,6 +15,7 @@ from app.groups import SEP, enforce_scope, forget_groups, resolve_group_ids, sco
 from app.models.database import (
     DBIngestionJob,
     DBKbDocument,
+    DBKbDocumentChunk,
     DBProject,
     DBProjectTokenUsage,
     DBRetrievalStats,
@@ -426,6 +427,9 @@ async def _flush_project_graph(
             .filter(DBKbDocument.project_id == project_id)
             .delete(synchronize_session=False),
         }
+        db.query(DBKbDocumentChunk).filter(
+            DBKbDocumentChunk.project_id == project_id
+        ).delete(synchronize_session=False)
         forget_groups(db, project_id)
         # Mirrors (kode) read this as "drop every fact you hold for the project".
         log_reset(db, project_id)

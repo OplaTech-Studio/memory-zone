@@ -16,7 +16,7 @@ from app.auth import verify_caller
 from app.dependencies import get_graphiti
 from app.groups import scope_error
 from app.models.database import DBUser
-from app.services import code_index
+from app.services import code_graph, code_index
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,9 @@ class CodeChunkPayload(BaseModel):
     chunk_index: int = Field(..., ge=0)
     symbol_name: str = Field("", max_length=512)
     symbol_kind: str = Field("", max_length=512)
+    receiver: str = Field("", max_length=512)
+    signature: str = Field("", max_length=512)
+    calls: list[str] = Field(default_factory=list, max_length=200)
     start_line: int = Field(1, ge=1)
     end_line: int = Field(1, ge=1)
     content: str
@@ -74,7 +77,14 @@ class CodeFilePayload(BaseModel):
     rel_path: str
     sha256: str = Field(..., min_length=1, max_length=128)
     language: str = Field("", max_length=128)
+    imports: list[str] = Field(default_factory=list, max_length=200)
     chunks: list[CodeChunkPayload] = Field(default_factory=list, max_length=2000)
+
+
+class CodeRawFilePayload(BaseModel):
+    rel_path: str
+    content: str
+    language: str = Field("", max_length=128)
 
 
 class _Checkout(BaseModel):
@@ -86,6 +96,12 @@ class CodeSyncRequest(_Checkout):
     client_root_hash: str = Field("", max_length=128)
     upserts: list[CodeFilePayload] = Field(default_factory=list, max_length=200)
     deleted_paths: list[str] = Field(default_factory=list)
+
+
+class CodeIndexFilesRequest(_Checkout):
+    files: list[CodeRawFilePayload] = Field(default_factory=list, max_length=200)
+    deleted_paths: list[str] = Field(default_factory=list)
+    replace_all: bool = False
 
 
 class CodeManifestEntry(BaseModel):
@@ -101,6 +117,13 @@ class CodeSearchRequest(_Checkout):
     query: str = Field(..., min_length=1, max_length=4096)
     path_prefix: str = Field("", max_length=1024)
     limit: int = Field(8, ge=1, le=code_index.MAX_SEARCH_LIMIT)
+
+
+class CodeInspectRequest(_Checkout):
+    symbol: str = Field(..., min_length=1, max_length=512)
+    path_prefix: str = Field("", max_length=1024)
+    include_memory: bool = True
+    limit: int = Field(6, ge=1, le=code_graph.MAX_INSPECT_LIMIT)
 
 
 def _validate_repo_key(repo_key: str) -> None:
@@ -134,6 +157,34 @@ async def list_code_files(
     return await asyncio.to_thread(code_index.list_files, repo_key, tree_id, q, limit, offset)
 
 
+@router.get("/{repo_key}/{tree_id}/graph")
+async def get_code_graph(
+    repo_key: str,
+    tree_id: str = Path(..., pattern=TREE_ID_PATTERN),
+    mode: str = Query("files", pattern=r"^(files|symbols)$"),
+    path_prefix: str = Query("", max_length=1024),
+    limit: int = Query(200, ge=10, le=code_graph.MAX_GRAPH_NODES),
+    graphiti: Graphiti = Depends(get_graphiti),
+    _: DBUser = Depends(verify_caller),
+):
+    """Return file-import or symbol-call subgraph for one checkout."""
+    _validate_repo_key(repo_key)
+    try:
+        return await code_graph.get_checkout_graph(
+            driver=graphiti.driver,
+            repo_key=repo_key,
+            tree_id=tree_id,
+            mode=mode,
+            path_prefix=path_prefix,
+            limit=limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Code graph query failed for %s/%s", repo_key, tree_id)
+        raise HTTPException(status_code=500, detail="internal error")
+
+
 @router.post("/sync")
 async def sync_code(
     req: CodeSyncRequest,
@@ -152,6 +203,28 @@ async def sync_code(
         )
     except Exception:
         logger.exception("Code sync failed for %s/%s", req.repo_key, req.tree_id)
+        raise HTTPException(status_code=500, detail="internal error")
+
+
+@router.post("/index-files")
+async def index_raw_code_files(
+    req: CodeIndexFilesRequest,
+    graphiti: Graphiti = Depends(get_graphiti),
+    _: DBUser = Depends(verify_caller),
+):
+    """Parse raw source files with Tree-sitter on the server and sync AST chunks + code graph."""
+    _validate_repo_key(req.repo_key)
+    try:
+        return await code_index.index_raw_files(
+            graphiti=graphiti,
+            repo_key=req.repo_key,
+            tree_id=req.tree_id,
+            files=[f.model_dump() for f in req.files],
+            deleted_paths=req.deleted_paths,
+            replace_all=req.replace_all,
+        )
+    except Exception:
+        logger.exception("Raw file code index failed for %s/%s", req.repo_key, req.tree_id)
         raise HTTPException(status_code=500, detail="internal error")
 
 
@@ -196,6 +269,31 @@ async def search_code(
         raise HTTPException(status_code=503, detail="code search unavailable")
     except Exception:
         logger.exception("Code search failed for %s/%s", req.repo_key, req.tree_id)
+        raise HTTPException(status_code=500, detail="internal error")
+
+
+@router.post("/inspect")
+async def inspect_code(
+    req: CodeInspectRequest,
+    graphiti: Graphiti = Depends(get_graphiti),
+    _: DBUser = Depends(verify_caller),
+):
+    """Inspect a symbol or file path: definitions, 1-hop callers/callees/imports, and memory facts."""
+    _validate_repo_key(req.repo_key)
+    try:
+        return await code_graph.inspect_symbol(
+            graphiti=graphiti,
+            repo_key=req.repo_key,
+            tree_id=req.tree_id,
+            symbol=req.symbol,
+            path_prefix=req.path_prefix,
+            include_memory=req.include_memory,
+            limit=req.limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Code inspect failed for %s/%s", req.repo_key, req.tree_id)
         raise HTTPException(status_code=500, detail="internal error")
 
 

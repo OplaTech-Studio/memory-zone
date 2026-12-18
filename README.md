@@ -25,9 +25,10 @@ Coding agents forget everything when a session ends: the decisions you made, the
 ## Features
 
 - **Temporal knowledge graph.** Entities, facts and episodes per project, built on [Graphiti](https://github.com/getzep/graphiti). A contradicted fact is expired with a timestamp, never silently overwritten.
-- **Remote code search.** Sync a repository's Tree-sitter chunks once, then search them from anywhere with keyword and semantic ranking combined. Each git worktree or machine keeps its own copy.
+- **Remote code search & AST code graph.** Sync a repository's Tree-sitter chunks from `kode`, Git hooks, or directly in the browser (zero LLM tokens). Builds per-checkout `:CALLS`, `:IMPORTS_FILE`, and `:IMPLEMENTS` edges, prevents multi-repo vector starvation via scoped cosine fallback, and supports two-stage reranking (AST structural boost + optional `/v1/rerank` cross-encoder such as `nvidia/Nemotron-3.5-Rerank-8B-BF16`).
+- **Unified retrieval & zero-effort auto-hooks.** `get_context` merges temporal facts, entities, KB episodes, and entity-anchored AST code definitions + 1-hop caller signatures under a single `max_tokens` budget. Non-blocking Git (`post-commit`/`post-checkout`) and Claude Code (`SessionStart`/`Stop`) hooks keep memory and code synchronized automatically.
 - **Works with your agent.** One MCP endpoint for Claude Code, Cursor, Codex CLI, Antigravity or any `mcp-remote` client.
-- **Knowledge base.** Upload `.md`, `.txt`, `.pdf`, `.docx`, `.pptx` or `.xlsx` files and they become part of the project's memory.
+- **Incremental knowledge base.** Upload `.md`, `.txt`, `.pdf`, `.docx`, `.pptx` or `.xlsx` files; re-uploading or editing an existing document diffs chunks by SHA-256 so unchanged sections keep their graph episodes and spend zero LLM tokens.
 - **Dashboard.** Explore the graph in 2D or 3D, browse the fact timeline, search indexed code and copy ready-made client configuration.
 - **Bring your own model.** Any OpenAI-compatible endpoint: OpenAI, DeepSeek, OpenRouter, vLLM, Ollama and others.
 - **Small footprint.** One app container and Neo4j. No Postgres, Kafka, Redis or separate workers.
@@ -88,9 +89,9 @@ Related entities clustered into topics, each with a generated summary: incidents
 
 ![Communities of related entities](assets/screenshots/communities.png)
 
-### Code Index
+### Code Index & AST Graph
 
-Checkouts synced by `kode`, with file and chunk counts and the embedding model used. Search by meaning or by exact symbol; results show the matching function with syntax highlighting and which ranking channels found it.
+Checkouts synced by `kode` or indexed from a local folder, with file and chunk counts, interactive file-dependency and symbol-call graphs, and the embedding model used. Search by meaning or inspect any symbol's callers, callees, imports, and related memory facts.
 
 ![Code search results for a natural-language query](assets/screenshots/code-index.png)
 
@@ -225,7 +226,7 @@ The dashboard's **API Keys & Connect** page generates these snippets with your k
 
 | Tool | What the agent can do |
 |---|---|
-| `get_context` | Get the relevant facts, entities and episodes for a task, sized to a token budget |
+| `get_context` | Get the relevant facts, entities, episodes, and matching AST code chunks + call-graph signatures for a task, sized to a token budget |
 | `search_memory` | Search the project's memory |
 | `add_memory` | Save a fact, decision or conversation turn |
 | `delete_entity` | Remove a wrongly extracted entity |
@@ -233,7 +234,8 @@ The dashboard's **API Keys & Connect** page generates these snippets with your k
 | `run_sagas` | Compact long conversations into short summaries |
 | `build_communities` | Group related entities into topics |
 | `list_code_repos` | List synced repositories and checkouts |
-| `search_code` | Search a synced checkout by keyword and meaning |
+| `search_code` | Search a synced checkout by keyword, scoped vector similarity, AST boost, and optional cross-encoder reranking |
+| `inspect_code_symbol` | Inspect a symbol or file's definitions, 1-hop callers/callees, interface `:IMPLEMENTS` relations, file imports, and related temporal memory facts |
 
 ## How It Works
 
@@ -260,11 +262,27 @@ Settings are environment variables in `.env`. [`.env.example`](.env.example) lis
 | `ADMIN_USERNAME` | | `admin` | Dashboard user name |
 | `LLM_BASE_URL`, `LLM_API_KEY` | | | Separate endpoint for the chat model |
 | `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY` | | | Separate endpoint for the embedder |
+| `RERANKER_MODEL` | | | Optional `/v1/rerank` cross-encoder (e.g. `nvidia/Nemotron-3.5-Rerank-8B-BF16`, `Qwen/Qwen3-Reranker-0.6B`); reuses `OPENAI_BASE_URL` + `OPENAI_API_KEY` unless `RERANKER_BASE_URL` / `RERANKER_API_KEY` are set |
 | `INGEST_CONCURRENCY` | | `2` | Projects ingested in parallel; keep within your LLM rate limit |
 | `DEFAULT_ADMIN_KEY` | | | API key created on first start |
 | `HOST_PORT` | | `8080` | Port published on the host |
 
 If ingestion fails, check `docker compose logs app`: at startup the app checks that the configured models exist and logs what it found.
+
+## Evaluation Benchmark
+
+Run the built-in retrieval, multi-repo vector isolation, and temporal supersession benchmark whenever comparing embedder or reranker models:
+
+```sh
+cd backend
+# Deterministic offline check (zero network, zero tokens)
+.venv/bin/python -m app.eval_benchmark --mode offline
+
+# Live Neo4j 5.26+ comparison between two model configurations
+RERANKER_MODEL="" .venv/bin/python -m app.eval_benchmark --mode live --output before.json
+RERANKER_MODEL="nvidia/Nemotron-3.5-Rerank-8B-BF16" .venv/bin/python -m app.eval_benchmark --mode live --output after.json
+.venv/bin/python -m app.eval_benchmark --compare before.json after.json
+```
 
 ## Contributing
 

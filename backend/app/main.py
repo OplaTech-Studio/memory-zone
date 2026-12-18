@@ -26,7 +26,7 @@ from app.models.database import (  # noqa: E402
     SessionLocal,
     init_db,
 )
-from app.routes import api_keys, auth_routes, code, graph, health, memory, projects  # noqa: E402
+from app.routes import api_keys, auth_routes, code, graph, health, hooks, memory, projects  # noqa: E402
 from app.groups import backfill_groups  # noqa: E402
 from app.services.code_index import init_code_indexes  # noqa: E402
 from app.services.graphiti_service import flush_token_usage, init_graphiti  # noqa: E402
@@ -124,7 +124,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    for r in (health, auth_routes, memory, projects, graph, api_keys, code):
+    for r in (health, auth_routes, memory, projects, graph, api_keys, code, hooks):
         application.include_router(r.router)
 
     # The built frontend (Next.js static export). Last, so every API route wins over it.
