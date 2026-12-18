@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph reranker hooks eval; do
+for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -98,6 +98,8 @@ frontend/src/
 - Before calling the embedder, reuse the vector of any existing `:CodeChunk` with the same `(embedding_model, embedding_dim, content_sha256)`.
 - `POST /code/search` returns `503` only when every channel (BM25 and vector) failed. Clients treat `503` as "fall back to the local index", so an empty `200` must mean "no match".
 - `root_hash` is SHA-256 over the sorted `rel_path \0 sha256 \n` pairs and must stay byte-identical to the Go client in `kode`.
+- `:CALLS` resolve through the caller file's imports (`code_ast.CallResolver`), never by bare name across packages. A chunk stores its call references (`F`, `pkg.F`, `x.M`, `.M`) and its file anchor the import bindings; kode sends neither, so the server derives them from the chunk text, parsing a chunk alone when kode's redaction broke the whole-file parse.
+- Edges are derived data. When their derivation changes, bump `code_index.GRAPH_VERSION`: each checkout whose `code_trees.graph_version` is older rebuilds its graph from the stored chunks on its next sync that changes a file, or at once through `POST /code/{repo_key}/{tree_id}/relink`. A relink that fails or is cut short leaves `graph_version` at 0, so the next changing sync rebuilds it.
 
 ### Code index API
 
@@ -111,6 +113,7 @@ frontend/src/
 | `POST /code/diff` | Compare a `(rel_path, sha256)` manifest; returns `missing_or_changed`, `extra_on_server`, `rejected_paths` |
 | `POST /code/sync` | Upsert chunks and delete removed paths. Limits: 200 files per call, 2,000 chunks per file, 64 KiB per chunk, 8 MiB per body. |
 | `POST /code/search` | RRF over BM25 (`code_chunk_fts`, weight 1.0) and vector (`code_chunk_vec` + scoped cosine fallback, weight 1.15), AST structural boost, optional `/v1/rerank` (`RERANKER_MODEL`) |
+| `POST /code/{repo_key}/{tree_id}/relink` | Rebuild one checkout's `:CALLS`/`:IMPLEMENTS` from the chunks already stored (no upload, no embedding) |
 | `DELETE /code/{repo_key}/{tree_id}` | Delete one checkout's chunks and manifest |
 | `DELETE /code/{repo_key}` | Delete every checkout of a repository (also run by `DELETE /projects/{id}`) |
 | `GET /hooks/mz_auto_hook.py` | Download zero-dependency Git & Claude Code auto-hook script (contains no credentials) |

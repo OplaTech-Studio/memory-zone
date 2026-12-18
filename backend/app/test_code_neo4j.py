@@ -87,7 +87,8 @@ async def main() -> None:
         print("OK  schema: constraint, range, full-text indexes")
 
         f1 = _file("internal/auth/jwt.go", "func VerifyToken() bool { return true }", "VerifyToken")
-        f2 = _file("internal/authz/policy.go", "func Allow() bool { return VerifyToken() }", "Allow")
+        f2 = _file("internal/authz/policy.go", 'package authz\nimport "example.com/app/internal/auth"\n'
+                   "func Allow() bool { return auth.VerifyToken() }", "Allow")
         root = code_index.compute_root_hash({f["rel_path"]: f["sha256"] for f in (f1, f2)})
         res = await code_index.sync_files(g, REPO, T1, root, [f1, f2], [])
         assert res["in_sync"] and res["pending_embeddings"] == 0, res
@@ -186,16 +187,37 @@ async def main() -> None:
         print("    write plan:", sorted(ops))
         assert any("IndexSeek" in o for o in ops), "per-file delete does not use code_chunk_tree"
 
-        # Per-row relink lookups must seek: an index scan there runs once per (caller, symbol)
-        # over every repository's chunks.
-        for name in ("_RELINK_CALLS_CYPHER", "_RELINK_EXPLICIT_IMPLEMENTS_CYPHER",
-                     "_RELINK_GO_IMPLEMENTS_CYPHER", "_RELINK_IMPORTS_CYPHER",
-                     "_GO_TYPES_IN_DIRS_CYPHER", "_GO_TYPES_BY_NAME_CYPHER"):
+        # Per-row relink lookups must seek: an index scan there runs once per row over every
+        # repository's chunks.
+        for name in ("_RELINK_CALLS_CYPHER", "_DROP_CALLS_CYPHER",
+                     "_RELINK_EXPLICIT_IMPLEMENTS_CYPHER", "_RELINK_GO_IMPLEMENTS_CYPHER",
+                     "_RELINK_IMPORTS_CYPHER", "_STORED_CHUNKS_CYPHER", "_SET_GRAPH_FIELDS_CYPHER"):
             ops = await _explain(driver, getattr(code_index, name), repo_key=REPO, tree_id=T1,
-                                 changed_paths=["a"], touched_symbols=["x"], edges=[],
-                                 prefixes=["a/"], names=["x"])
+                                 changed_paths=["a"], touched_symbols=["x"], edges=[], ids=["x"],
+                                 paths=["a"], rows=[])
             assert not ops & {"NodeIndexScan", "NodeByLabelScan", "AllNodesScan"}, (name, ops)
+        # Once per relink, one checkout: a code_chunk_tree seek, never the label.
+        for name in ("_SYMBOL_TABLE_CYPHER", "_CALLERS_CYPHER", "_FILE_ANCHORS_CYPHER",
+                     "_DROP_SYMBOL_EDGES_CYPHER"):
+            ops = await _explain(driver, getattr(code_index, name), repo_key=REPO, tree_id=T1,
+                                 all=False, changed_paths=["a"], touched_symbols=["x"], batch=1)
+            assert any("IndexSeek" in o for o in ops) and "NodeByLabelScan" not in ops, (name, ops)
         print("OK  relink lookups plan index seeks only")
+
+        # Real kode chunks (excerpts, kode's labels and redaction): import-aware :CALLS, Go
+        # :IMPLEMENTS, and a legacy graph rebuilt in place.
+        from app.test_code_kode import check_kode_graph, sync_kode_fixture
+        t_kode = uuid.uuid4().hex
+        await sync_kode_fixture(g, REPO, t_kode)
+        await check_kode_graph(g, REPO, t_kode)
+        await driver.execute_query(
+            "MATCH (c:CodeChunk {repo_key: $r, tree_id: $t})-[e:CALLS|IMPLEMENTS]->() DELETE e",
+            r=REPO, t=t_kode)
+        out = await code_index.relink_tree(driver, REPO, t_kode)
+        assert out["relinked"], out
+        await check_kode_graph(g, REPO, t_kode)
+        await code_index.delete_tree(driver, REPO, t_kode)
+        print("OK  kode checkout graph and relink on Neo4j")
 
         out = await code_index.delete_tree(driver, REPO, T1)
         assert out["deleted_chunks"] == 2 and out["deleted_files"] == 2, out

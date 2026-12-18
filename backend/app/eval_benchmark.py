@@ -300,6 +300,59 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 # ── In-Memory Graph Driver for Offline Benchmark ─────────────────────────────────────────
 
+def fake_code_graph_query(
+    nodes: list[dict[str, Any]], edges: set[tuple[str, str, str, str]], q: str, p: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """In-memory answers to code_index's relink and graph-rebuild queries, shared by the offline
+    drivers. ``edges`` holds (src_chunk_id, type, dst_chunk_id, symbol) and is updated in place.
+    Returns None for any other query."""
+    rk, tid = p.get("repo_key"), p.get("tree_id")
+
+    def tree() -> list[dict[str, Any]]:
+        return [n for n in nodes
+                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("rel_path")]
+
+    if "c.import_bindings AS bindings" in q:
+        return [{"rel_path": n["rel_path"], "imports": n.get("imports") or [],
+                 "bindings": n.get("import_bindings") or []}
+                for n in tree() if n.get("is_file_anchor")]
+    if "CASE WHEN c.symbol_kind = 'interface'" in q:
+        return [{**{k: n.get(k) for k in ("chunk_id", "rel_path", "language", "symbol_name",
+                                          "symbol_kind", "receiver", "start_line")},
+                 "methods": (n.get("interface_methods") or [])
+                 if n.get("symbol_kind") == "interface" else []}
+                for n in tree() if n.get("symbol_name")]
+    if "size(coalesce(c.calls, [])) > 0" in q:
+        changed, touched = set(p["changed_paths"]), set(p["touched_symbols"])
+        return [{k: n.get(k) for k in ("chunk_id", "rel_path", "language", "receiver", "calls")}
+                for n in tree() if n.get("calls") and (
+                    p["all"] or n["rel_path"] in changed
+                    or any(s.rsplit(".", 1)[-1] in touched for s in n["calls"]))]
+    if "MATCH (c)-[r:CALLS]->() DELETE r" in q:
+        ids = set(p["ids"])
+        edges.difference_update({e for e in edges if e[1] == "CALLS" and e[0] in ids})
+        return []
+    if "MERGE (caller)-[:CALLS {symbol: edge.symbol}]->(callee)" in q:
+        ids = {n["chunk_id"] for n in tree()}
+        edges.update((e["src"], "CALLS", e["dst"], e["symbol"]) for e in p["edges"]
+                     if e["src"] in ids and e["dst"] in ids)
+        return []
+    if "c.is_file_anchor AS is_file_anchor" in q:
+        paths = set(p["paths"])
+        return [dict(n) for n in tree() if n["rel_path"] in paths]
+    if "SET c += row" in q:
+        by_id = {n["chunk_id"]: n for n in tree()}
+        for row in p["rows"]:
+            by_id[row["chunk_id"]].update(row)
+        return []
+    if "-[r:CALLS|IMPLEMENTS]->()" in q:
+        ids = {n["chunk_id"] for n in tree()}
+        doomed = [e for e in edges if e[1] in ("CALLS", "IMPLEMENTS") and e[0] in ids][: p["batch"]]
+        edges.difference_update(doomed)
+        return [{"n": len(doomed)}]
+    return None
+
+
 class OfflineEvalDriver:
     """Faithful in-memory executor for code_index & code_graph Cypher queries."""
 
@@ -319,6 +372,10 @@ class OfflineEvalDriver:
                 if m:
                     self.vector_dims = int(m.group(1))
             return SimpleNamespace(records=[])
+
+        rows = fake_code_graph_query(self.nodes, self.edges, q, p)
+        if rows is not None:
+            return SimpleNamespace(records=rows)
 
         if "UNWIND $shas AS sha" in q:
             out = []
@@ -342,14 +399,6 @@ class OfflineEvalDriver:
             self.nodes.extend(dict(r) for r in p["rows"])
             return SimpleNamespace(records=[])
 
-        if "RETURN c.rel_path AS rel_path, c.imports AS imports" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return SimpleNamespace(records=[
-                {"rel_path": n["rel_path"], "imports": n.get("imports") or []}
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("is_file_anchor")
-            ])
-
         if "MERGE (src)-[:IMPORTS_FILE]->(dst)" in q:
             rk, tid = p["repo_key"], p["tree_id"]
             anchors = {
@@ -360,16 +409,6 @@ class OfflineEvalDriver:
                 s_id, d_id = anchors.get(e["src"]), anchors.get(e["dst"])
                 if s_id and d_id:
                     self.edges.add((s_id, "IMPORTS_FILE", d_id, ""))
-            return SimpleNamespace(records=[])
-
-        if "MERGE (caller)-[:CALLS {symbol: sym}]->(callee)" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            tree_nodes = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
-            for caller in tree_nodes:
-                for sym in caller.get("calls") or []:
-                    for callee in tree_nodes:
-                        if callee.get("symbol_name") == sym and callee["chunk_id"] != caller["chunk_id"]:
-                            self.edges.add((caller["chunk_id"], "CALLS", callee["chunk_id"], sym))
             return SimpleNamespace(records=[])
 
         if "MERGE (impl)-[:IMPLEMENTS" in q:
@@ -385,35 +424,6 @@ class OfflineEvalDriver:
                             if iface.get("symbol_name") == iface_sym and iface["chunk_id"] != impl["chunk_id"]:
                                 self.edges.add((impl["chunk_id"], "IMPLEMENTS", iface["chunk_id"], iface_sym))
             return SimpleNamespace(records=[])
-
-        if "c.interface_methods AS methods" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return SimpleNamespace(records=[
-                {
-                    "chunk_id": n["chunk_id"],
-                    "rel_path": n["rel_path"],
-                    "symbol_name": n["symbol_name"],
-                    "methods": n.get("interface_methods") or [],
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid
-                and n.get("language") == "go" and n.get("symbol_kind") == "interface"
-                and n.get("interface_methods")
-            ])
-
-        if "c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method'" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return SimpleNamespace(records=[
-                {
-                    "chunk_id": n["chunk_id"],
-                    "rel_path": n["rel_path"],
-                    "symbol_name": n.get("symbol_name") or "",
-                    "symbol_kind": n.get("symbol_kind") or "",
-                    "receiver": n.get("receiver") or "",
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("language") == "go"
-            ])
 
         if "RETURN c.chunk_index AS chunk_index LIMIT 1" in q:
             rk, tid = p["repo_key"], p["tree_id"]

@@ -28,6 +28,7 @@ MAX_CHUNK_LINES = 70
 CHUNK_OVERLAP_LINES = 5
 MAX_CALLS_PER_CHUNK = 40
 MAX_IMPORTS_PER_FILE = 80
+MAX_BINDINGS_PER_FILE = 200
 
 _EXT_TO_LANG: dict[str, str] = {
     ".go": "go",
@@ -119,6 +120,7 @@ class ParsedCodeFile:
     language: str
     line_count: int
     imports: list[str] = field(default_factory=list)
+    import_bindings: list[str] = field(default_factory=list)
     symbols: list[SymbolOutline] = field(default_factory=list)
     chunks: list[ParsedChunk] = field(default_factory=list)
 
@@ -231,6 +233,19 @@ def _extract_go_interface_methods(iface_node: ts.Node, src: bytes) -> list[str]:
     return methods
 
 
+def _go_receiver_type(r_node: ts.Node | None, src: bytes) -> str:
+    """Bare type name of a Go receiver: ``(c *Cache[K, V])`` -> ``Cache``."""
+    if r_node is None:
+        return ""
+    for param in r_node.named_children:
+        t = param.child_by_field_name("type")
+        while t is not None and t.type in ("pointer_type", "generic_type", "parenthesized_type"):
+            t = t.child_by_field_name("type") or (t.named_children[0] if t.named_children else None)
+        if t is not None:
+            return _node_text(t, src)
+    return ""
+
+
 # ── Language-specific symbol extractors ───────────────────────────────────────────────────
 
 
@@ -253,16 +268,10 @@ def _extract_go_symbols(root: ts.Node, src: bytes) -> list[SymbolOutline]:
             name_node = child.child_by_field_name("name")
             if name_node is None:
                 continue
-            recv = ""
-            r_node = child.child_by_field_name("receiver")
-            if r_node is not None:
-                parts = _node_text(r_node, src).strip("()").split()
-                if parts:
-                    recv = parts[-1].lstrip("*")
             out.append(SymbolOutline(
                 name=_node_text(name_node, src),
                 kind="method",
-                receiver=recv,
+                receiver=_go_receiver_type(child.child_by_field_name("receiver"), src),
                 signature=_header_before_body(child, child, "body", src),
                 start_line=s_line,
                 end_line=e_line,
@@ -583,15 +592,40 @@ def _extract_sql_symbols(lines: list[str]) -> list[SymbolOutline]:
 # ── Import & outgoing-call extraction from AST ───────────────────────────────────────────
 
 
-def _extract_imports(lang: str, root: ts.Node, src: bytes) -> list[str]:
+def go_default_package_name(import_path: str) -> str:
+    """Name a Go import binds without an alias: the last path element, skipping a major version
+    suffix (``.../v2``) and dropping ``go-``/``.vN`` decorations (``gopkg.in/yaml.v3`` -> ``yaml``).
+    ponytail: a heuristic; the real name is the target's ``package`` clause."""
+    parts = [p for p in import_path.strip("/").split("/") if p]
+    if len(parts) > 1 and re.fullmatch(r"v\d+", parts[-1]):
+        parts.pop()
+    last = (parts[-1] if parts else "").removeprefix("go-")
+    return re.sub(r"\.v\d+$", "", last).replace("-", "_").replace(".", "_")
+
+
+def _strip_quotes_node(node: ts.Node | None, src: bytes) -> str:
+    return _strip_quotes(_node_text(node, src)) if node is not None else ""
+
+
+def _extract_imports(lang: str, root: ts.Node, src: bytes) -> tuple[list[str], list[str]]:
+    """Import specifiers of a file, and the local names they bind.
+
+    A binding is ``"local spec"`` (a module or package bound as a namespace) or
+    ``"local spec name"`` (one exported symbol ``name`` of ``spec`` bound as ``local``)."""
     imports: list[str] = []
     seen: set[str] = set()
+    bindings: list[str] = []
 
     def add(val: str) -> None:
         clean = val.strip()
         if clean and clean not in seen and len(imports) < MAX_IMPORTS_PER_FILE:
             seen.add(clean)
             imports.append(clean)
+
+    def bind(local: str, spec: str, name: str = "") -> None:
+        if local and spec and " " not in local + spec + name \
+                and len(bindings) < MAX_BINDINGS_PER_FILE:
+            bindings.append(f"{local} {spec} {name}" if name else f"{local} {spec}")
 
     stack = [root]
     while stack:
@@ -600,13 +634,47 @@ def _extract_imports(lang: str, root: ts.Node, src: bytes) -> list[str]:
         if lang == "go" and ntype == "import_spec":
             p_node = node.child_by_field_name("path")
             if p_node is not None:
-                add(_strip_quotes(_node_text(p_node, src)))
+                path = _strip_quotes(_node_text(p_node, src))
+                add(path)
+                n_node = node.child_by_field_name("name")
+                local = _node_text(n_node, src) if n_node is not None else go_default_package_name(path)
+                if local not in ("_", "."):
+                    bind(local, path)
             continue
         if lang in ("typescript", "tsx", "javascript"):
             if ntype in ("import_statement", "export_statement"):
                 s_node = node.child_by_field_name("source")
                 if s_node is not None:
-                    add(_strip_quotes(_node_text(s_node, src)))
+                    spec = _strip_quotes(_node_text(s_node, src))
+                    add(spec)
+                    clause = next((c for c in node.named_children if c.type == "import_clause"), None)
+                    for item in clause.named_children if clause is not None else []:
+                        if item.type == "identifier":  # default import
+                            bind(_node_text(item, src), spec, _node_text(item, src))
+                        elif item.type == "namespace_import" and item.named_children:
+                            bind(_node_text(item.named_children[0], src), spec)
+                        elif item.type == "named_imports":
+                            for spc in item.named_children:
+                                name = _node_text(spc.child_by_field_name("name"), src)
+                                alias = _node_text(spc.child_by_field_name("alias"), src)
+                                bind(alias or name, spec, name)
+            elif ntype == "variable_declarator":
+                val = node.child_by_field_name("value")
+                if val is not None and val.type == "call_expression" \
+                        and _node_text(val.child_by_field_name("function"), src) == "require":
+                    args = val.child_by_field_name("arguments")
+                    spec = next((_strip_quotes_node(a, src) for a in (args.named_children if args else [])
+                                 if a.type == "string"), "")
+                    target = node.child_by_field_name("name")
+                    if target is not None and target.type == "identifier":
+                        bind(_node_text(target, src), spec)
+                    elif target is not None and target.type == "object_pattern":
+                        for pat in target.named_children:
+                            if pat.type == "shorthand_property_identifier_pattern":
+                                bind(_node_text(pat, src), spec, _node_text(pat, src))
+                            elif pat.type == "pair_pattern":
+                                bind(_node_text(pat.child_by_field_name("value"), src), spec,
+                                     _node_text(pat.child_by_field_name("key"), src))
             elif ntype == "call_expression":
                 fn_node = node.child_by_field_name("function")
                 args_node = node.child_by_field_name("arguments")
@@ -620,7 +688,10 @@ def _extract_imports(lang: str, root: ts.Node, src: bytes) -> list[str]:
                 for sub in node.named_children:
                     target = sub.child_by_field_name("name") if sub.type == "aliased_import" else sub
                     if target is not None:
-                        add(_node_text(target, src))
+                        mod = _node_text(target, src)
+                        add(mod)
+                        alias = sub.child_by_field_name("alias") if sub.type == "aliased_import" else None
+                        bind(_node_text(alias, src) if alias is not None else mod, mod)
                 continue
             if ntype == "import_from_statement":
                 # Preserve leading relative dots (e.g. "from .services import code_index").
@@ -641,6 +712,9 @@ def _extract_imports(lang: str, root: ts.Node, src: bytes) -> list[str]:
                         if base_mod and sub_name and not base_mod.endswith(sub_name):
                             sep = "" if base_mod.endswith(".") else "."
                             add(f"{base_mod}{sep}{sub_name}")
+                        alias = child.child_by_field_name("alias") if child.type == "aliased_import" else None
+                        bind(_node_text(alias, src) if alias is not None else sub_name.rsplit(".", 1)[-1],
+                             base_mod, sub_name)
                 continue
         elif lang == "rust":
             if ntype == "use_declaration":
@@ -655,60 +729,79 @@ def _extract_imports(lang: str, root: ts.Node, src: bytes) -> list[str]:
                 continue
 
         stack.extend(reversed(node.named_children))
-    return imports
+    return imports, bindings
+
+
+def _dotted(node: ts.Node | None, src: bytes) -> str:
+    """Text of a pure name chain (``a``, ``a.b``, ``this.x``, ``crate::m``), else ``""``."""
+    if node is None:
+        return ""
+    t = node.type
+    if t in ("identifier", "this", "self", "package_identifier", "type_identifier"):
+        return _node_text(node, src)
+    if t == "scoped_identifier":
+        return _node_text(node, src).replace("::", ".")
+    if t in ("attribute", "member_expression", "selector_expression", "field_expression"):
+        obj = (node.child_by_field_name("object") or node.child_by_field_name("operand")
+               or node.child_by_field_name("value"))
+        attr = (node.child_by_field_name("attribute") or node.child_by_field_name("property")
+                or node.child_by_field_name("field"))
+        left = _dotted(obj, src)
+        if left and attr is not None:
+            return f"{left}.{_node_text(attr, src)}"
+    return ""
+
+
+# Per language: call node types, and member-access node type -> (object field, member field).
+_CALL_NODES: dict[str, tuple[str, ...]] = {
+    "go": ("call_expression",),
+    "typescript": ("call_expression", "new_expression"),
+    "tsx": ("call_expression", "new_expression"),
+    "javascript": ("call_expression", "new_expression"),
+    "python": ("call",),
+    "rust": ("call_expression",),
+}
+_MEMBER_NODES: dict[str, tuple[str, str]] = {
+    "selector_expression": ("operand", "field"),
+    "member_expression": ("object", "property"),
+    "attribute": ("object", "attribute"),
+    "field_expression": ("value", "field"),
+    "scoped_identifier": ("path", "name"),
+}
 
 
 def _extract_call_sites(lang: str, root: ts.Node, src: bytes) -> list[tuple[int, str]]:
-    """Return (1-based line_no, callee_symbol_name) for every call expression in ``root``."""
+    """Return (1-based line_no, call reference) for every call expression in ``root``.
+
+    A reference is ``name`` for an unqualified call, ``qual.name`` when the callee is reached
+    through a name chain (a package or module alias, ``self``/``this``, a variable, a type), and
+    ``.name`` for a member of any other expression (``f().name()``, ``xs[0].name()``)."""
     sites: list[tuple[int, str]] = []
+    call_nodes = _CALL_NODES.get(lang, ())
     stack = [root]
     while stack:
         node = stack.pop()
         ntype = node.type
-        callee = ""
-        if lang == "go" and ntype == "call_expression":
-            fn = node.child_by_field_name("function")
-            if fn is not None:
-                if fn.type == "identifier":
-                    callee = _node_text(fn, src)
-                elif fn.type == "selector_expression":
-                    callee = _node_text(fn.child_by_field_name("field"), src)
-        elif lang in ("typescript", "tsx", "javascript") and ntype in ("call_expression", "new_expression"):
+        name, qual, member = "", "", False
+        if ntype in call_nodes:
             fn = node.child_by_field_name("function") or node.child_by_field_name("constructor")
-            if fn is not None:
-                if fn.type == "identifier":
-                    callee = _node_text(fn, src)
-                elif fn.type == "member_expression":
-                    callee = _node_text(fn.child_by_field_name("property"), src)
-        elif lang == "python" and ntype == "call":
-            fn = node.child_by_field_name("function")
-            if fn is not None:
-                if fn.type == "identifier":
-                    callee = _node_text(fn, src)
-                elif fn.type == "attribute":
-                    callee = _node_text(fn.child_by_field_name("attribute"), src)
-        elif lang == "rust" and ntype == "call_expression":
-            fn = node.child_by_field_name("function")
-            if fn is not None:
-                if fn.type == "identifier":
-                    callee = _node_text(fn, src)
-                elif fn.type == "field_expression":
-                    callee = _node_text(fn.child_by_field_name("field"), src)
-                elif fn.type == "scoped_identifier":
-                    callee = _node_text(fn.child_by_field_name("name"), src)
+            if fn is not None and fn.type == "identifier":
+                name = _node_text(fn, src)
+            elif fn is not None and fn.type in _MEMBER_NODES:
+                obj_field, name_field = _MEMBER_NODES[fn.type]
+                name = _node_text(fn.child_by_field_name(name_field), src)
+                qual, member = _dotted(fn.child_by_field_name(obj_field), src), True
         elif lang == "bash" and ntype == "command":
-            fn = node.child_by_field_name("name")
-            if fn is not None:
-                callee = _node_text(fn, src)
+            name = _node_text(node.child_by_field_name("name"), src)
 
-        callee = callee.strip()
+        name = name.strip()
         if (
-            callee
-            and len(callee) >= 2
-            and callee not in _NOISY_CALL_NAMES
-            and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", callee)
+            name
+            and len(name) >= 2
+            and name not in _NOISY_CALL_NAMES
+            and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name)
         ):
-            sites.append((node.start_point.row + 1, callee))
+            sites.append((node.start_point.row + 1, f"{qual}.{name}" if member else name))
 
         stack.extend(reversed(node.named_children))
     return sites
@@ -866,7 +959,7 @@ def parse_file_ast(rel_path: str, content: str, language: str = "") -> ParsedCod
 
     root, src = _parse_tree(lang, norm)
     symbols = _extract_symbols(lang, root, src, lines)
-    imports = _extract_imports(lang, root, src) if root is not None else []
+    imports, bindings = _extract_imports(lang, root, src) if root is not None else ([], [])
     call_sites = _extract_call_sites(lang, root, src) if root is not None else []
     chunks = _build_chunks(lines, symbols, call_sites)
     return ParsedCodeFile(
@@ -874,19 +967,75 @@ def parse_file_ast(rel_path: str, content: str, language: str = "") -> ParsedCod
         language=lang,
         line_count=len(lines),
         imports=imports,
+        import_bindings=bindings,
         symbols=symbols,
         chunks=chunks,
     )
 
 
+def _match_symbol(
+    symbols: list[SymbolOutline], sym_name: str, s_line: int, e_line: int
+) -> SymbolOutline | None:
+    """The declaration a client chunk labels. kode labels a member ``Type.method`` (Go:
+    ``*Type.method``) where the AST names it ``method`` with receiver ``Type``."""
+    if not sym_name:
+        return None
+    recv, dot, member = sym_name.rpartition(".")
+    recv = type_name(recv)
+    named = [s for s in symbols
+             if s.name == sym_name or (dot and s.name == member and s.receiver == recv)]
+    if not named and dot and not _IDENT_RE.match(recv):
+        # kode cannot label a generic receiver (``(c *Cache[K, V])`` becomes ``V].Get``).
+        named = [s for s in symbols if s.name == member and s.receiver]
+    # A label names a declaration inside the chunk's own lines; the same name elsewhere in the
+    # file is another declaration.
+    pool = [s for s in named if s.start_line <= e_line and s.end_line >= s_line]
+    return min(pool, key=lambda s: abs(s.start_line - s_line)) if pool else None
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _error_spans(root: ts.Node) -> list[tuple[int, int]]:
+    """1-based line spans of the ERROR and MISSING nodes of a tree."""
+    spans: list[tuple[int, int]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "ERROR" or node.is_missing:
+            spans.append((node.start_point.row + 1, node.end_point.row + 1))
+        elif node.has_error:
+            stack.extend(node.children)
+    return spans
+
+
+def _parse_chunk_alone(
+    lang: str, content: str, start_line: int
+) -> tuple[list[SymbolOutline], list[tuple[int, str]]] | None:
+    """Symbols and call sites of one chunk parsed on its own, in file line numbers; ``None``
+    when the chunk does not parse cleanly by itself either."""
+    prefix = "package p\n" if lang == "go" else ""
+    text = prefix + content
+    root, src = _parse_tree(lang, text)
+    if root is None or root.has_error:
+        return None
+    offset = start_line - 1 - prefix.count("\n")
+    symbols = _extract_symbols(lang, root, src, text.split("\n"))
+    for sym in symbols:
+        sym.start_line += offset
+        sym.end_line += offset
+    return symbols, [(ln + offset, ref) for ln, ref in _extract_call_sites(lang, root, src)]
+
+
 def enrich_synced_file(
     rel_path: str, language: str, chunks: list[dict[str, Any]]
-) -> tuple[str, list[str], list[dict[str, Any]]]:
+) -> tuple[str, list[str], list[str], list[dict[str, Any]]]:
     """Enrich pre-sliced chunks (such as those pushed by ``kode`` via POST /code/sync) with
-    ``receiver``, ``signature``, ``calls``, and file-level ``imports`` in a single AST pass."""
+    ``receiver``, ``signature``, ``calls``, ``implements``, ``interface_methods``, and file-level
+    ``imports`` and import bindings in a single AST pass."""
     lang = (language or "").strip().lower() or detect_language(rel_path)
     if not chunks:
-        return lang, [], []
+        return lang, [], [], []
 
     max_line = max(max(int(c.get("end_line") or 1), int(c.get("start_line") or 1)) for c in chunks)
     # Reconstruct a line-accurate buffer so one Tree-sitter parse covers the whole file.
@@ -903,15 +1052,13 @@ def enrich_synced_file(
     full_text = "\n".join(buf)
     root, src = _parse_tree(lang, full_text)
     symbols = _extract_symbols(lang, root, src, buf)
-    file_imports = _extract_imports(lang, root, src) if root is not None else []
-    call_sites = _extract_call_sites(lang, root, src) if root is not None else []
-
-    by_name_line: dict[tuple[str, int], SymbolOutline] = {
-        (s.name, s.start_line): s for s in symbols
-    }
-    by_name: dict[str, SymbolOutline] = {}
-    for s in symbols:
-        by_name.setdefault(s.name, s)
+    file_imports, bindings = _extract_imports(lang, root, src) if root is not None else ([], [])
+    file_calls = _extract_call_sites(lang, root, src) if root is not None else []
+    # A client may send text that no longer parses as a whole: kode redacts ``key: value`` and
+    # ``token := ...`` look-alikes in code, leaving ``repoKeys :[redacted] ...``. Tree-sitter's
+    # recovery can then swallow or misplace the declarations that follow, so a chunk touching
+    # an error is parsed on its own when that parse is clean.
+    errors = _error_spans(root) if root is not None and root.has_error else []
 
     enriched: list[dict[str, Any]] = []
     for c in chunks:
@@ -919,21 +1066,32 @@ def enrich_synced_file(
         s_line = int(c_copy.get("start_line") or 1)
         e_line = max(s_line, int(c_copy.get("end_line") or s_line))
         sym_name = (c_copy.get("symbol_name") or "").strip()
-        matched = by_name_line.get((sym_name, s_line)) or (by_name.get(sym_name) if sym_name else None)
-        if matched is None:
-            for s in symbols:
+        symbols_here, call_sites = symbols, file_calls
+        if any(a <= e_line and b >= s_line for a, b in errors):
+            alone = _parse_chunk_alone(lang, c_copy.get("content") or "", s_line)
+            if alone is not None:
+                symbols_here, call_sites = alone
+        matched = _match_symbol(symbols_here, sym_name, s_line, e_line)
+        if matched is None and not sym_name:
+            # An unlabelled chunk takes the top-level declaration it starts in. A labelled one
+            # that matched nothing keeps its label: an enclosing declaration is a guess, and in
+            # a tree recovered from a parse error, often the wrong one.
+            for s in symbols_here:
                 if s.top_level and s.start_line <= s_line <= s.end_line:
                     matched = s
-                    if not sym_name:
-                        sym_name = s.name
-                        c_copy["symbol_name"] = s.name
-                        c_copy["symbol_kind"] = c_copy.get("symbol_kind") or s.kind
+                    sym_name = s.name
+                    c_copy["symbol_name"] = s.name
+                    c_copy["symbol_kind"] = c_copy.get("symbol_kind") or s.kind
                     break
 
         if not c_copy.get("receiver") and matched is not None:
             c_copy["receiver"] = matched.receiver
         else:
             c_copy.setdefault("receiver", "")
+        if not c_copy["receiver"] and c_copy.get("symbol_kind") == "method" and "." in sym_name:
+            # No declaration found (unparseable span): kode's ``Type.method`` label names it.
+            recv = type_name(sym_name.rpartition(".")[0])
+            c_copy["receiver"] = recv if _IDENT_RE.match(recv) else ""
 
         if not c_copy.get("signature"):
             if matched is not None and matched.signature:
@@ -954,15 +1112,15 @@ def enrich_synced_file(
             c_copy["calls"] = _calls_in_span(call_sites, s_line, e_line, sym_name)
 
         if not c_copy.get("implements"):
-            c_copy["implements"] = list(matched.implements) if matched is not None else []
+            c_copy["implements"] = list(matched.implements) if matched else []
         if not c_copy.get("interface_methods"):
             c_copy["interface_methods"] = (
-                list(matched.interface_methods) if matched is not None else []
+                list(matched.interface_methods) if matched else []
             )
 
         enriched.append(c_copy)
 
-    return lang, file_imports, enriched
+    return lang, file_imports, bindings, enriched
 
 
 # ── Internal repository import resolution ────────────────────────────────────────────────
@@ -1069,3 +1227,204 @@ def build_go_package_index(known_paths: set[str]) -> dict[str, list[str]]:
     # Keep only the first primary file per package dir so package imports create clean 1-to-1
     # anchor edges rather than fanning out to 20 sibling files in the same package.
     return {d: files[:1] for d, files in by_dir.items()}
+
+
+# ── Import-aware call resolution ─────────────────────────────────────────────────────────
+
+_IMPORT_SCOPED_LANGS = frozenset({"go", "python", "typescript", "tsx", "javascript"})
+
+
+def member_name(symbol_name: str, symbol_kind: str = "", receiver: str = "") -> str:
+    """Bare name a call uses for a symbol: kode labels members ``Type.method`` or
+    ``*Type.method``; the AST and every call site name them ``method``."""
+    if symbol_kind == "method" or receiver:
+        return symbol_name.rsplit(".", 1)[-1]
+    return symbol_name
+
+
+def type_name(receiver: str) -> str:
+    """``*Cache[K, V]`` -> ``Cache``."""
+    return re.sub(r"\[.*", "", (receiver or "").strip().lstrip("*&"))
+
+
+def parse_bindings(raw: list[str] | None) -> dict[str, tuple[str, str]]:
+    """``["sb github.com/x/sandbox", "z .x y"]`` -> ``{"sb": (path, ""), "z": (".x", "y")}``."""
+    out: dict[str, tuple[str, str]] = {}
+    for item in raw or []:
+        parts = item.split(" ")
+        if len(parts) in (2, 3) and parts[0] and parts[1]:
+            out.setdefault(parts[0], (parts[1], parts[2] if len(parts) == 3 else ""))
+    return out
+
+
+def _is_method(row: dict[str, Any]) -> bool:
+    return row.get("symbol_kind") == "method" or bool(row.get("receiver"))
+
+
+class CallResolver:
+    """Resolve the call references of a checkout's chunks to callee chunks.
+
+    Go, Python, TypeScript and JavaScript resolve through the caller file's imports:
+
+    - ``pkg.F`` reaches only ``F`` in the package or module the file imports as ``pkg``, and
+      nothing when that import is outside the checkout (``errors.New`` never reaches a ``New``
+      of the repository).
+    - ``F`` stays in the caller's package (Go) or file, then its named imports (Python, TS/JS).
+    - ``x.M()`` on a value of unknown type reaches methods ``M`` of the caller's own
+      package/file and of the packages/files it imports, receiver type ``x`` and the caller's
+      own receiver type first; ``self.M``/``this.M`` stays in the caller's file.
+
+    Other languages keep name matching across the checkout. Every reference keeps at most
+    ``limit`` callees, nearest first.
+
+    ``symbols`` rows carry chunk_id, rel_path, language, symbol_name, symbol_kind, receiver,
+    start_line; ``bindings`` maps a file to its import bindings (see ``_extract_imports``).
+    """
+
+    def __init__(
+        self,
+        symbols: list[dict[str, Any]],
+        bindings: dict[str, list[str]],
+        known_paths: set[str],
+        limit: int = 4,
+    ) -> None:
+        self.limit = limit
+        self.known_paths = known_paths
+        self.go_dirs = {posixpath.dirname(p) for p in known_paths if p.endswith(".go")}
+        self.raw_bindings = bindings
+        self.by_member: dict[str, list[dict[str, Any]]] = {}
+        for row in symbols:
+            name = member_name(row.get("symbol_name") or "", row.get("symbol_kind") or "",
+                               row.get("receiver") or "")
+            if name:
+                self.by_member.setdefault(name, []).append(row)
+        self._bindings: dict[str, dict[str, tuple[str, str]]] = {}
+        self._modules: dict[tuple[str, str], list[str]] = {}
+        self._scope: dict[str, set[str]] = {}
+
+    def go_import_dir(self, import_path: str) -> str | None:
+        """Checkout directory of a Go import path: the longest path suffix that is a package
+        directory. ponytail: without a domain in the first element (``net/http``, but also a
+        local module ``acme/kode/...``) the suffix needs two elements, so the standard library
+        never lands on a same-named top-level directory; reading go.mod would make it exact."""
+        parts = [p for p in import_path.strip("/").split("/") if p]
+        shortest = 1 if parts and "." in parts[0] else 2
+        for i in range(1, len(parts) - shortest + 1):
+            suffix = "/".join(parts[i:])
+            if suffix in self.go_dirs:
+                return suffix
+        return None
+
+    def bindings_of(self, rel_path: str) -> dict[str, tuple[str, str]]:
+        if rel_path not in self._bindings:
+            self._bindings[rel_path] = parse_bindings(self.raw_bindings.get(rel_path))
+        return self._bindings[rel_path]
+
+    def module_files(self, importer: str, spec: str) -> list[str]:
+        key = (importer, spec)
+        if key not in self._modules:
+            self._modules[key] = resolve_internal_imports(importer, [spec], self.known_paths)
+        return self._modules[key]
+
+    def _bound(self, caller_path: str, lang: str, local: str, rest: str = "") -> tuple[set[str], str]:
+        """(files, or Go package dirs, and the imported symbol name) behind the import bound to
+        ``local``, followed by the dotted ``rest`` (``pkg.mod`` of ``import pkg``). Empty
+        places: the import is outside the checkout."""
+        spec, name = self.bindings_of(caller_path)[local]
+        if lang == "go":
+            d = self.go_import_dir(spec)
+            return ({d} if d is not None else set()), ""
+        if lang == "python":
+            sep = "" if spec.endswith(".") else "."
+            mod = f"{spec}{sep}{name}" if name else spec
+            path = [p for p in rest.split(".") if p]
+            # Longest importable module first; what remains names a class in it.
+            for cut in range(len(path), -1, -1):
+                sub = ".".join([mod, *path[:cut]]) if cut else mod
+                if files := self.module_files(caller_path, sub):
+                    left = path[cut:]
+                    return set(files), (left[0] if left else "")
+            if name and not rest:
+                return set(self.module_files(caller_path, spec)), name
+            return set(), ""
+        return set(self.module_files(caller_path, spec)), (name or rest.split(".", 1)[0])
+
+    def _lookup(self, caller_path: str, lang: str, qual: str) -> tuple[set[str], str] | None:
+        """Resolve a call qualifier through the longest import binding it starts with."""
+        binds = self.bindings_of(caller_path)
+        if lang == "go":
+            return self._bound(caller_path, lang, qual) if qual in binds else None
+        parts = qual.split(".")
+        for cut in range(len(parts), 0, -1):
+            local = ".".join(parts[:cut])
+            if local in binds:
+                return self._bound(caller_path, lang, local, ".".join(parts[cut:]))
+        return None
+
+    def scope_of(self, caller_path: str, lang: str) -> set[str]:
+        """The caller's own file (Go: package) plus every one it imports from the checkout."""
+        if caller_path not in self._scope:
+            scope = {posixpath.dirname(caller_path) if lang == "go" else caller_path}
+            for local in self.bindings_of(caller_path):
+                scope |= self._bound(caller_path, lang, local)[0]
+            self._scope[caller_path] = scope
+        return self._scope[caller_path]
+
+    def _rank(self, caller: dict[str, Any], rows: list[dict[str, Any]], prefer: set[str]):
+        c_path = caller["rel_path"]
+        c_dir = posixpath.dirname(c_path)
+        rows = [r for r in rows if r["chunk_id"] != caller["chunk_id"]]
+        rows.sort(key=lambda r: (
+            0 if type_name(r.get("receiver") or "") in prefer else 1,
+            0 if r["rel_path"] == c_path else 1,
+            0 if posixpath.dirname(r["rel_path"]) == c_dir else 1,
+            r["rel_path"], r.get("start_line") or 0, r["chunk_id"],
+        ))
+        return rows[: self.limit]
+
+    def resolve(self, caller: dict[str, Any], ref: str) -> list[dict[str, Any]]:
+        """Callee chunks of one call reference (``F``, ``pkg.F``, ``x.M``, ``.M``)."""
+        qual, dot, name = ref.rpartition(".")
+        cands = self.by_member.get(name) or []
+        if not cands:
+            return []
+        c_path = caller["rel_path"]
+        lang = caller.get("language") or detect_language(c_path)
+        own_type = type_name(caller.get("receiver") or "")
+        prefer = {qual.rsplit(".", 1)[-1], own_type} - {""}
+
+        if lang not in _IMPORT_SCOPED_LANGS:
+            # ponytail: plain name matching where imports carry no bindings (Rust, shell, SQL).
+            return self._rank(caller, cands, prefer)
+
+        go = lang == "go"
+        place = (lambda r: posixpath.dirname(r["rel_path"])) if go else (lambda r: r["rel_path"])
+        own = posixpath.dirname(c_path) if go else c_path
+
+        if not dot:
+            local = [r for r in cands if place(r) == own and not _is_method(r)]
+            if local or go:
+                return self._rank(caller, local, set())
+            if name not in self.bindings_of(c_path):
+                return []
+            files, symbol = self._bound(c_path, lang, name)
+            if not symbol:
+                return []
+            hits = cands if symbol == name else (self.by_member.get(symbol) or [])
+            return self._rank(caller, [r for r in hits if r["rel_path"] in files
+                                       and not _is_method(r)], set())
+
+        if qual in ("self", "cls", "this"):
+            return self._rank(caller, [r for r in cands if r["rel_path"] == c_path and _is_method(r)],
+                              {own_type})
+        found = self._lookup(c_path, lang, qual) if qual else None
+        if found is not None:
+            places, cls = found
+            if cls:  # a class imported by name: ``Cls.method()``
+                return self._rank(caller, [r for r in cands if r["rel_path"] in places
+                                           and type_name(r.get("receiver") or "") == cls], set())
+            return self._rank(caller, [r for r in cands if place(r) in places and not _is_method(r)],
+                              set())
+        # A method called on a value whose type is unknown: stay within the caller's scope.
+        scope = self.scope_of(c_path, lang)
+        return self._rank(caller, [r for r in cands if _is_method(r) and place(r) in scope], prefer)

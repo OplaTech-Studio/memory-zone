@@ -117,7 +117,7 @@ Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed
 
 ![File dependency graph of internal/tools](assets/screenshots/code-graph-files.png)
 
-**Symbol call graph.** `:CALLS` edges between functions and methods, with `:IMPLEMENTS` edges from types to the interfaces they implement. Following the call paths out of an entry point is a quick way into unfamiliar code: here, `*Authorizer.EvaluateShell` fans out to the parsing, rule-matching and verdict helpers in `internal/agent/evaluate.go`.
+**Symbol call graph.** `:CALLS` edges between functions and methods, with `:IMPLEMENTS` edges from types to the interfaces they implement. Calls resolve through the caller's imports (Go, Python, TypeScript, JavaScript): `sandbox.Wrap(...)` links only to `Wrap` in the package imported as `sandbox`, and `errors.New` links to nothing in the repository. Go types implement an interface when their methods cover its method set. Following the call paths out of an entry point is a quick way into unfamiliar code: here, `*Authorizer.EvaluateShell` fans out to the parsing, rule-matching and verdict helpers in `internal/agent/evaluate.go`.
 
 ![Symbol call graph of internal/agent/evaluate.go centred on Authorizer.EvaluateShell](assets/screenshots/code-graph-symbols.png)
 

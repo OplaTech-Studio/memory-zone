@@ -26,6 +26,7 @@ from app.groups import register_group  # noqa: E402
 from app.models.database import Base, DBUser, engine, init_db  # noqa: E402
 from app.routes import code as code_routes  # noqa: E402
 from app.routes.memory import _assemble_context, _estimate_tokens, _gather_code_context  # noqa: E402
+from app.eval_benchmark import fake_code_graph_query  # noqa: E402
 from app.services import code_ast, code_graph, code_index  # noqa: E402
 
 REPO = "kode-11112222333344445555666677778888"
@@ -60,6 +61,10 @@ class GraphAwareFakeNeo4j:
         q = " ".join(query.split())
         if q.startswith(("CREATE ", "DROP ", "SHOW INDEXES")):
             return _R([])
+
+        rows = fake_code_graph_query(self.nodes, self.edges, q, p)
+        if rows is not None:
+            return _R(rows)
 
         if q.startswith("CALL () {"):
             rk, tid = p["repo_key"], p["tree_id"]
@@ -96,14 +101,6 @@ class GraphAwareFakeNeo4j:
             hits = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
             return _R([{"chunk_index": hits[0]["chunk_index"]}] if hits else [])
 
-        if "WHERE c.is_file_anchor = true" in q and "RETURN c.rel_path AS rel_path, c.imports AS imports" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return _R([
-                {"rel_path": n["rel_path"], "imports": n.get("imports") or []}
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("is_file_anchor")
-            ])
-
         if "MERGE (src)-[:IMPORTS_FILE]->(dst)" in q:
             rk, tid = p["repo_key"], p["tree_id"]
             anchors = {
@@ -115,34 +112,6 @@ class GraphAwareFakeNeo4j:
                 s_id, d_id = anchors.get(e["src"]), anchors.get(e["dst"])
                 if s_id and d_id:
                     self.edges.add((s_id, "IMPORTS_FILE", d_id, ""))
-            return _R([])
-
-        if "MERGE (caller)-[:CALLS {symbol: sym}]->(callee)" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            changed = set(p["changed_paths"])
-            touched = set(p["touched_symbols"])
-            tree_nodes = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
-            for caller in tree_nodes:
-                calls = caller.get("calls") or []
-                in_changed = caller["rel_path"] in changed
-                if not calls or (not in_changed and not any(s in touched for s in calls)):
-                    continue
-                for sym in calls:
-                    if not in_changed and sym not in touched:
-                        continue
-                    cands = [
-                        n for n in tree_nodes
-                        if n.get("symbol_name") == sym
-                        and n["chunk_id"] != caller["chunk_id"]
-                        and (in_changed or n["rel_path"] in changed)
-                    ]
-                    cands.sort(key=lambda n: (
-                        0 if n["rel_path"] == caller["rel_path"] else 1,
-                        n["rel_path"],
-                        n.get("start_line") or 1,
-                    ))
-                    for callee in cands[: code_index.MAX_CALLEES_PER_SYMBOL]:
-                        self.edges.add((caller["chunk_id"], "CALLS", callee["chunk_id"], sym))
             return _R([])
 
         if "MERGE (impl)-[:IMPLEMENTS" in q:
@@ -169,38 +138,6 @@ class GraphAwareFakeNeo4j:
                             ):
                                 self.edges.add((impl["chunk_id"], "IMPLEMENTS", iface["chunk_id"], iface_sym))
             return _R([])
-
-        if "c.interface_methods AS methods" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return _R([
-                {
-                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
-                    "symbol_name": n["symbol_name"], "methods": n.get("interface_methods") or [],
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid
-                and n.get("language") == "go" and n.get("symbol_kind") == "interface"
-                and n.get("interface_methods")
-            ])
-
-        if "UNWIND $prefixes AS prefix" in q or "UNWIND $names AS name" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            if "prefixes" in p:
-                hit = lambda n: any(n["rel_path"].startswith(x) for x in p["prefixes"])  # noqa: E731
-            else:
-                hit = lambda n: n.get("symbol_name") in p["names"]  # noqa: E731
-            return _R([
-                {
-                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
-                    "symbol_name": n.get("symbol_name") or "", "symbol_kind": n.get("symbol_kind") or "",
-                    "receiver": n.get("receiver") or "", "start_line": n.get("start_line"),
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("language") == "go"
-                and (n.get("symbol_kind") in ("struct", "type")
-                     or (n.get("symbol_kind") == "method" and n.get("receiver")))
-                and hit(n)
-            ])
 
         if "db.index.fulltext.queryNodes" in q:
             rk, tid, pref = p["repo_key"], p["tree_id"], p["prefix"]
@@ -708,7 +645,7 @@ MULTI_BATCH = [
         ("internal/store/cache.go",
          "package store\n\ntype Cache interface {\n\tGet(k string) string\n\tPut(k string)\n}\n"),
         ("web/src/order.ts",
-         "import { Submitter } from './submitter';\n\n"
+         "import { Submitter, send } from './submitter';\n\n"
          "export class OrderService implements Submitter {\n  submit(): void { send(); }\n}\n"),
     ],
     [

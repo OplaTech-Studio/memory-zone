@@ -38,6 +38,7 @@ from app.models.database import (  # noqa: E402
     Base, DBCodeFile, DBCodeTree, DBSchemaMark, DBUser, SessionLocal, engine, init_db,
 )
 from app.routes import code as code_routes  # noqa: E402
+from app.eval_benchmark import fake_code_graph_query  # noqa: E402
 from app.services import code_index  # noqa: E402
 
 REPO = "kode-0123456789abcdef0123456789abcdef"
@@ -116,6 +117,9 @@ class FakeNeo4j:
         if q.startswith("SHOW INDEXES"):
             opts = {"indexConfig": {"vector.dimensions": self.vector_dims}}
             return _R([{"options": opts}] if self.vector_dims else [])
+        rows = fake_code_graph_query(self.nodes, self.edges, q, p)
+        if rows is not None:
+            return _R(rows)
         if "UNWIND $shas" in q:
             out = []
             for sha in p["shas"]:
@@ -144,13 +148,6 @@ class FakeNeo4j:
             self._drop_edges_for({n["chunk_id"] for n in doomed if "chunk_id" in n})
             self.nodes = [n for n in self.nodes if not any(n is d for d in doomed)]
             return _R([{"n": len(doomed)}])
-        if "WHERE c.is_file_anchor = true" in q and "RETURN c.rel_path AS rel_path, c.imports AS imports" in q:
-            ok = self._filter(q, p)
-            return _R([
-                {"rel_path": n["rel_path"], "imports": n.get("imports") or []}
-                for n in self.nodes
-                if ok(n) and n.get("is_file_anchor") is True
-            ])
         if "MERGE (src)-[:IMPORTS_FILE]->(dst)" in q:
             rk, tid = p["repo_key"], p["tree_id"]
             anchors = {
@@ -162,35 +159,6 @@ class FakeNeo4j:
                 s_id, d_id = anchors.get(e["src"]), anchors.get(e["dst"])
                 if s_id and d_id:
                     self.edges.add((s_id, "IMPORTS_FILE", d_id, ""))
-            return _R([])
-        if "MERGE (caller)-[:CALLS {symbol: sym}]->(callee)" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            changed = set(p["changed_paths"])
-            touched = set(p["touched_symbols"])
-            tree_nodes = [n for n in self.nodes if n.get("repo_key") == rk and n.get("tree_id") == tid]
-            for caller in tree_nodes:
-                calls = caller.get("calls") or []
-                if not calls:
-                    continue
-                in_changed = caller["rel_path"] in changed
-                if not in_changed and not any(s in touched for s in calls):
-                    continue
-                for sym in calls:
-                    if not in_changed and sym not in touched:
-                        continue
-                    cands = [
-                        n for n in tree_nodes
-                        if n.get("symbol_name") == sym
-                        and n["chunk_id"] != caller["chunk_id"]
-                        and (in_changed or n["rel_path"] in changed)
-                    ]
-                    cands.sort(key=lambda n: (
-                        0 if n["rel_path"] == caller["rel_path"] else 1,
-                        n["rel_path"],
-                        n.get("start_line") or 1,
-                    ))
-                    for callee in cands[: code_index.MAX_CALLEES_PER_SYMBOL]:
-                        self.edges.add((caller["chunk_id"], "CALLS", callee["chunk_id"], sym))
             return _R([])
         if "MERGE (impl)-[:IMPLEMENTS" in q:
             rk, tid = p["repo_key"], p["tree_id"]
@@ -205,29 +173,6 @@ class FakeNeo4j:
                             if iface.get("symbol_name") == iface_sym and iface["chunk_id"] != impl["chunk_id"]:
                                 self.edges.add((impl["chunk_id"], "IMPLEMENTS", iface["chunk_id"], iface_sym))
             return _R([])
-        if "c.interface_methods AS methods" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return _R([
-                {
-                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
-                    "symbol_name": n["symbol_name"], "methods": n.get("interface_methods") or [],
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid
-                and n.get("language") == "go" and n.get("symbol_kind") == "interface"
-                and n.get("interface_methods")
-            ])
-        if "c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method'" in q:
-            rk, tid = p["repo_key"], p["tree_id"]
-            return _R([
-                {
-                    "chunk_id": n["chunk_id"], "rel_path": n["rel_path"],
-                    "symbol_name": n.get("symbol_name") or "", "symbol_kind": n.get("symbol_kind") or "",
-                    "receiver": n.get("receiver") or "",
-                }
-                for n in self.nodes
-                if n.get("repo_key") == rk and n.get("tree_id") == tid and n.get("language") == "go"
-            ])
         if "RETURN c.chunk_index AS chunk_index LIMIT 1" in q:
             ok = self._filter(q, p)
             return _R([{"chunk_index": n["chunk_index"]} for n in self.nodes if ok(n)][:1])

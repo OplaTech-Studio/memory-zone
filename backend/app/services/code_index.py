@@ -89,13 +89,17 @@ _SCHEMA = (
 )
 
 MAX_CALLEES_PER_SYMBOL = 4
+# Bump when the derivation of :CALLS/:IMPLEMENTS changes: every checkout built by an older one
+# rebuilds its graph from stored chunks on its next changing sync (or POST .../relink).
+# 1: bare-name :CALLS. 2: import-aware :CALLS, kode member labels matched, Go method sets.
+GRAPH_VERSION = 2
 SCOPED_VECTOR_MAX_CHUNKS = 20_000
 _TRIVIAL_GO_1METHOD_IFACES: frozenset[str] = frozenset({"Error", "String", "Close"})
 
 _FILE_ANCHORS_CYPHER = """
 MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
 WHERE c.is_file_anchor = true AND c.rel_path IS NOT NULL
-RETURN c.rel_path AS rel_path, c.imports AS imports
+RETURN c.rel_path AS rel_path, c.imports AS imports, c.import_bindings AS bindings
 """
 
 # USING INDEX SEEK pins the per-symbol lookups to code_chunk_sym seeks. Without it the planner
@@ -113,43 +117,51 @@ UNWIND impl.implements AS iface_sym
 MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, symbol_name: iface_sym})
 USING INDEX SEEK iface:CodeChunk(repo_key, tree_id, symbol_name)
 WHERE iface.chunk_id <> impl.chunk_id
-  AND iface.symbol_kind IN ['interface', 'class', 'type']
+  AND iface.symbol_kind IN ['interface', 'trait', 'class', 'type']
   AND (impl.rel_path IN $changed_paths OR iface.rel_path IN $changed_paths)
 MERGE (impl)-[:IMPLEMENTS {interface: iface_sym}]->(iface)
 """
 
-_GO_INTERFACES_CYPHER = """
+# Every named chunk of a checkout, without content: the symbol table that :CALLS and Go
+# :IMPLEMENTS resolve against (one code_chunk_tree seek per relink).
+# ponytail: O(chunks of the checkout) per sync batch, ~0.1 s at 10k chunks; past ~100k, load
+# only the names the batch's callers and touched symbols need.
+_SYMBOL_TABLE_CYPHER = """
 MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
-WHERE c.rel_path IS NOT NULL AND c.language = 'go'
-  AND c.symbol_kind = 'interface'
-  AND c.interface_methods IS NOT NULL AND size(c.interface_methods) > 0
-RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
-       c.symbol_name AS symbol_name, c.interface_methods AS methods
+WHERE c.rel_path IS NOT NULL AND c.symbol_name IS NOT NULL AND c.symbol_name <> ''
+RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path, c.language AS language,
+       c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind, c.receiver AS receiver,
+       c.start_line AS start_line,
+       CASE WHEN c.symbol_kind = 'interface' THEN c.interface_methods ELSE [] END AS methods
 """
 
-_GO_TYPE_FILTER = """c.language = 'go'
-  AND (c.symbol_kind IN ['struct', 'type'] OR (c.symbol_kind = 'method' AND c.receiver <> ''))
-RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path,
-       c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
-       c.receiver AS receiver, c.start_line AS start_line
+# Chunks whose outgoing :CALLS a relink rebuilds: those of changed files, and those elsewhere
+# calling a name a changed file defines (``last(split(...))`` is the called name of ``pkg.F``).
+_CALLERS_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE c.rel_path IS NOT NULL AND size(coalesce(c.calls, [])) > 0
+  AND ($all OR c.rel_path IN $changed_paths
+       OR ANY(s IN c.calls WHERE last(split(s, '.')) IN $touched_symbols))
+RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path, c.language AS language,
+       c.receiver AS receiver, c.calls AS calls
 """
 
-# Go types and methods of the given package directories (rel_path prefix seek; the caller keeps
-# only exact directory matches).
-_GO_TYPES_IN_DIRS_CYPHER = """
-UNWIND $prefixes AS prefix
-MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
-USING INDEX SEEK c:CodeChunk(repo_key, tree_id, rel_path)
-WHERE c.rel_path STARTS WITH prefix
-  AND """ + _GO_TYPE_FILTER
+_DROP_CALLS_CYPHER = """
+UNWIND $ids AS id
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: id})
+USING INDEX SEEK c:CodeChunk(chunk_id)
+MATCH (c)-[r:CALLS]->()
+DELETE r
+"""
 
-# Go types and methods with one of the given names, anywhere in the checkout.
-_GO_TYPES_BY_NAME_CYPHER = """
-UNWIND $names AS name
-MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, symbol_name: name})
-USING INDEX SEEK c:CodeChunk(repo_key, tree_id, symbol_name)
-WHERE c.rel_path IS NOT NULL
-  AND """ + _GO_TYPE_FILTER
+_RELINK_CALLS_CYPHER = """
+UNWIND $edges AS edge
+MATCH (caller:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.src})
+USING INDEX SEEK caller:CodeChunk(chunk_id)
+MATCH (callee:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.dst})
+USING INDEX SEEK callee:CodeChunk(chunk_id)
+MERGE (caller)-[:CALLS {symbol: edge.symbol}]->(callee)
+"""
 
 _RELINK_GO_IMPLEMENTS_CYPHER = """
 UNWIND $edges AS edge
@@ -171,26 +183,31 @@ WHERE dst.is_file_anchor = true
 MERGE (src)-[:IMPORTS_FILE]->(dst)
 """
 
-_RELINK_CALLS_CYPHER = f"""
-MATCH (caller:CodeChunk {{repo_key: $repo_key, tree_id: $tree_id}})
-WHERE caller.rel_path IS NOT NULL
-  AND caller.calls IS NOT NULL AND size(caller.calls) > 0
-  AND (caller.rel_path IN $changed_paths
-       OR ANY(sym IN caller.calls WHERE sym IN $touched_symbols))
-UNWIND caller.calls AS sym
-WITH caller, sym
-WHERE caller.rel_path IN $changed_paths OR sym IN $touched_symbols
-CALL (caller, sym) {{
-  MATCH (callee:CodeChunk {{repo_key: $repo_key, tree_id: $tree_id, symbol_name: sym}})
-  USING INDEX SEEK callee:CodeChunk(repo_key, tree_id, symbol_name)
-  WHERE callee.chunk_id <> caller.chunk_id
-    AND (caller.rel_path IN $changed_paths OR callee.rel_path IN $changed_paths)
-  WITH callee
-  ORDER BY CASE WHEN callee.rel_path = caller.rel_path THEN 0 ELSE 1 END,
-           callee.rel_path ASC, callee.start_line ASC
-  LIMIT {MAX_CALLEES_PER_SYMBOL}
-  MERGE (caller)-[:CALLS {{symbol: sym}}]->(callee)
-}}
+# A full rebuild reads the stored chunks of a few files at a time and re-derives their graph
+# metadata from the stored content, then drops the checkout's symbol edges in batches.
+_STORED_CHUNKS_CYPHER = """
+UNWIND $paths AS p
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: p})
+USING INDEX SEEK c:CodeChunk(repo_key, tree_id, rel_path)
+RETURN c.chunk_id AS chunk_id, c.rel_path AS rel_path, c.language AS language,
+       c.chunk_index AS chunk_index, c.symbol_name AS symbol_name, c.symbol_kind AS symbol_kind,
+       c.start_line AS start_line, c.end_line AS end_line, c.content AS content,
+       c.is_file_anchor AS is_file_anchor, c.imports AS imports
+"""
+
+_SET_GRAPH_FIELDS_CYPHER = """
+UNWIND $rows AS row
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: row.chunk_id})
+USING INDEX SEEK c:CodeChunk(chunk_id)
+SET c += row
+"""
+
+_DROP_SYMBOL_EDGES_CYPHER = """
+MATCH (c:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})-[r:CALLS|IMPLEMENTS]->()
+WHERE c.rel_path IS NOT NULL
+WITH r LIMIT $batch
+DELETE r
+RETURN count(*) AS n
 """
 
 _REUSE_CYPHER = """
@@ -531,7 +548,12 @@ def _commit_manifest(
 ) -> dict[str, Any]:
     """Apply one sync to the manifest in a single short transaction. Its first statement is a
     write, so the transaction takes SQLite's write lock up front (waiting on busy_timeout)
-    instead of failing a read-to-write upgrade."""
+    instead of failing a read-to-write upgrade.
+
+    With upserts, the checkout's ``graph_version`` drops to 0 in the same transaction until the
+    relink that follows finishes, so a relink that fails or never ends (a restart) leaves the
+    graph marked stale. ``graph_stale`` in the result: the edges were already stale or built by
+    an older derivation before this sync."""
     # ponytail: SQLite dialect insert; the service ships with SQLite only.
     with SessionLocal.begin() as s:
         if upserts:
@@ -556,7 +578,23 @@ def _commit_manifest(
                 .where(_pair(repo_key, tree_id), DBCodeFile.rel_path.in_(part))
                 .execution_options(synchronize_session=False)
             )
-        return _recompute(s, repo_key, tree_id, spec)
+        before = s.execute(select(DBCodeTree.graph_version).where(
+            DBCodeTree.repo_key == repo_key, DBCodeTree.tree_id == tree_id)).scalar()
+        state = _recompute(s, repo_key, tree_id, spec)
+        # A checkout without a summary row has no edges yet, so nothing of it is stale.
+        state["graph_stale"] = before is not None and before < GRAPH_VERSION
+        if upserts:
+            s.execute(update(DBCodeTree).where(
+                DBCodeTree.repo_key == repo_key, DBCodeTree.tree_id == tree_id,
+            ).values(graph_version=0))
+        return state
+
+
+def _set_graph_version(repo_key: str, tree_id: str, version: int) -> None:
+    with SessionLocal.begin() as s:
+        s.execute(update(DBCodeTree).where(
+            DBCodeTree.repo_key == repo_key, DBCodeTree.tree_id == tree_id,
+        ).values(graph_version=version))
 
 
 def _read_state(repo_key: str, tree_id: str, spec: tuple[str, int]) -> dict[str, Any]:
@@ -741,7 +779,7 @@ async def sync_files(
         texts: dict[str, str] = {}
         enriched_todo: list[dict[str, Any]] = []
         for f in todo:
-            lang, file_imports, enriched_chunks = await asyncio.to_thread(
+            lang, file_imports, bindings, enriched_chunks = await asyncio.to_thread(
                 code_ast.enrich_synced_file,
                 f["rel_path"],
                 f.get("language") or "",
@@ -752,6 +790,7 @@ async def sync_files(
                 **f,
                 "language": lang,
                 "imports": merged_imports,
+                "import_bindings": bindings,
                 "chunks": enriched_chunks,
             }
             for c in f_enriched["chunks"]:
@@ -799,6 +838,7 @@ async def sync_files(
                     "interface_methods": c.get("interface_methods") or [],
                     "is_file_anchor": is_anchor,
                     "imports": (f.get("imports") or []) if is_anchor else [],
+                    "import_bindings": (f.get("import_bindings") or []) if is_anchor else [],
                     "start_line": c["start_line"],
                     "end_line": c["end_line"],
                     "content": c["content"],
@@ -834,10 +874,18 @@ async def sync_files(
             state = await asyncio.to_thread(
                 _commit_manifest, repo_key, tree_id, manifest_rows, deletes, spec)
             t_manifest = time.perf_counter()
-            if changed_paths:
-                await _relink_graph_edges(
-                    driver, repo_key, tree_id, changed_paths, sorted(touched_symbols),
-                )
+            if changed_paths and state.pop("graph_stale"):
+                # Edges built by an older derivation, or a relink that never finished: rebuild
+                # the whole checkout's graph once from what is stored (no re-upload).
+                try:
+                    await _rebuild_graph(driver, repo_key, tree_id)
+                except Exception:
+                    logger.warning("Code graph rebuild failed for %s/%s; the next sync retries",
+                                   repo_key, tree_id, exc_info=True)
+            elif changed_paths and await _relink_graph_edges(
+                driver, repo_key, tree_id, changed_paths, sorted(touched_symbols),
+            ):
+                await asyncio.to_thread(_set_graph_version, repo_key, tree_id, GRAPH_VERSION)
             t_end = time.perf_counter()
             logger.info(
                 "code sync %s/%s: files=%d deletes=%d chunks=%d texts=%d lock_wait_ms=%d "
@@ -1178,13 +1226,43 @@ def _trivial_iface(methods: Any) -> bool:
     return len(req) == 1 and next(iter(req)) in _TRIVIAL_GO_1METHOD_IFACES
 
 
-async def _go_type_rows(
-    driver: Any, query: str, repo_key: str, tree_id: str, **params: Any
-) -> list[dict[str, Any]]:
-    if not next(iter(params.values())):
-        return []
-    res = await driver.execute_query(query, repo_key=repo_key, tree_id=tree_id, **params)
-    return [dict(r) for r in res.records]
+def _go_implements_edges(
+    table: list[dict[str, Any]], changed_set: set[str] | None
+) -> list[dict[str, str]]:
+    """Go implicit interfaces: a type implements an interface when its package's methods on it
+    cover the interface's method names. ``changed_set`` None means the whole checkout; else an
+    edge needs a changed side (the interface's file, or a file of the type's package)."""
+    changed_dirs = None if changed_set is None else {
+        posixpath.dirname(p) for p in changed_set if p.endswith(".go")}
+    go_rows = sorted((r for r in table if r.get("language") == "go"),
+                     key=lambda r: (r["rel_path"], r.get("start_line") or 0, r["chunk_id"]))
+    ifaces = [r for r in go_rows if r.get("symbol_kind") == "interface" and r.get("methods")]
+    type_chunks: dict[tuple[str, str], dict[str, Any]] = {}
+    methods_by_type: dict[tuple[str, str], set[str]] = {}
+    for r in go_rows:
+        pkg_dir = posixpath.dirname(r["rel_path"])
+        if r.get("symbol_kind") in ("struct", "type"):
+            # Deterministic first-wins for duplicate type names (build-tagged files).
+            type_chunks.setdefault((pkg_dir, r["symbol_name"]), r)
+        elif r.get("symbol_kind") == "method" and r.get("receiver"):
+            methods_by_type.setdefault((pkg_dir, code_ast.type_name(r["receiver"])), set()).add(
+                code_ast.member_name(r["symbol_name"], "method"))
+    edges: list[dict[str, str]] = []
+    for iface in ifaces:
+        req = set(iface["methods"])
+        if _trivial_iface(req):
+            continue
+        iface_changed = changed_set is None or iface["rel_path"] in changed_set
+        for (pkg_dir, _), t in type_chunks.items():
+            if t["chunk_id"] == iface["chunk_id"]:
+                continue
+            if not (iface_changed or pkg_dir in changed_dirs or t["rel_path"] in changed_set):
+                continue
+            have = methods_by_type.get((pkg_dir, t["symbol_name"]))
+            if have and req <= have:
+                edges.append({"impl_id": t["chunk_id"], "iface_id": iface["chunk_id"],
+                              "iface_name": iface["symbol_name"]})
+    return edges
 
 
 async def _relink_graph_edges(
@@ -1193,132 +1271,158 @@ async def _relink_graph_edges(
     tree_id: str,
     changed_paths: list[str],
     touched_symbols: list[str],
-) -> None:
-    """Materialise :CALLS and :IMPORTS_FILE edges for ``changed_paths`` (both outgoing and
-    incoming from untouched files whose target chunk was replaced by DETACH DELETE).
+    full: bool = False,
+) -> bool:
+    """Materialise :CALLS, :IMPLEMENTS and :IMPORTS_FILE edges for ``changed_paths``: outgoing
+    ones, and incoming ones from untouched files whose target chunk was replaced by DETACH
+    DELETE. ``full`` rebuilds every edge of the checkout (``changed_paths`` lists every file).
 
-    Runs inside ``_pair_lock(repo_key, tree_id)``. Edge creation failures log a warning rather
-    than failing ``/code/sync`` so chunk search and manifest convergence never break.
+    :CALLS resolve in Python against the checkout's symbol table and the callers' import
+    bindings (``code_ast.CallResolver``); a caller outside ``changed_paths`` that calls a name a
+    changed file defines gets all its outgoing :CALLS recomputed, so batch order never changes
+    the result.
+
+    Runs inside ``_pair_lock(repo_key, tree_id)``. Returns False after logging a failure rather
+    than failing ``/code/sync``, so chunk search and manifest convergence never break; the caller
+    marks the checkout's graph stale so the next sync rebuilds it.
     """
     if not changed_paths:
-        return
+        return True
     changed_set = set(changed_paths)
+    touched = sorted({code_ast.member_name(s, "method") for s in touched_symbols if s})
     try:
+        res = await driver.execute_query(_FILE_ANCHORS_CYPHER, repo_key=repo_key, tree_id=tree_id)
+        anchors = {r["rel_path"]: r for r in res.records if r.get("rel_path")}
+        known_paths = set(anchors)
+        res = await driver.execute_query(_SYMBOL_TABLE_CYPHER, repo_key=repo_key, tree_id=tree_id)
+        table = [dict(r) for r in res.records]
+
+        # :CALLS
+        res = await driver.execute_query(
+            _CALLERS_CYPHER, repo_key=repo_key, tree_id=tree_id, all=full,
+            changed_paths=[] if full else changed_paths, touched_symbols=[] if full else touched,
+        )
+        callers = [dict(r) for r in res.records]
+        resolver = code_ast.CallResolver(
+            table, {p: list(a.get("bindings") or []) for p, a in anchors.items()}, known_paths,
+            MAX_CALLEES_PER_SYMBOL,
+        )
+        stale = [c["chunk_id"] for c in callers if c["rel_path"] not in changed_set]
+        for part in _batched(stale, NEO4J_ROWS_PER_TX):
+            await driver.execute_query(_DROP_CALLS_CYPHER, repo_key=repo_key, tree_id=tree_id,
+                                       ids=part)
+        call_edges = [
+            {"src": c["chunk_id"], "dst": callee["chunk_id"], "symbol": ref.lstrip(".")}
+            for c in callers for ref in dict.fromkeys(c["calls"] or [])
+            for callee in resolver.resolve(c, ref)
+        ]
+        for part in _batched(call_edges, NEO4J_ROWS_PER_TX):
+            await driver.execute_query(_RELINK_CALLS_CYPHER, repo_key=repo_key, tree_id=tree_id,
+                                       edges=part)
+
+        # :IMPLEMENTS, declared (TS, Python, Rust) and Go's implicit ones
         for path_batch in _batched(changed_paths, PATHS_PER_STATEMENT):
             await driver.execute_query(
-                _RELINK_CALLS_CYPHER,
-                repo_key=repo_key,
-                tree_id=tree_id,
-                changed_paths=path_batch,
-                touched_symbols=touched_symbols,
+                _RELINK_EXPLICIT_IMPLEMENTS_CYPHER, repo_key=repo_key, tree_id=tree_id,
+                changed_paths=path_batch, touched_symbols=[] if full else touched_symbols,
             )
-            await driver.execute_query(
-                _RELINK_EXPLICIT_IMPLEMENTS_CYPHER,
-                repo_key=repo_key,
-                tree_id=tree_id,
-                changed_paths=path_batch,
-                touched_symbols=touched_symbols,
-            )
+        if full or any(p.endswith(".go") for p in changed_paths):
+            impl_edges = _go_implements_edges(table, None if full else changed_set)
+            for part in _batched(impl_edges, NEO4J_ROWS_PER_TX):
+                await driver.execute_query(_RELINK_GO_IMPLEMENTS_CYPHER, repo_key=repo_key,
+                                           tree_id=tree_id, edges=part)
 
-        if any(p.endswith(".go") for p in changed_paths):
-            ifaces_res = await driver.execute_query(
-                _GO_INTERFACES_CYPHER, repo_key=repo_key, tree_id=tree_id,
-            )
-            ifaces = [dict(r) for r in ifaces_res.records if r.get("methods")]
-            if ifaces:
-                # An edge needs a changed side: a type in a changed package (its full method
-                # set: every Go file of those directories), or a changed interface (only types
-                # with a method of that name can match). Never the whole checkout.
-                changed_dirs = {posixpath.dirname(p) for p in changed_paths if p.endswith(".go")}
-                recs = await _go_type_rows(
-                    driver, _GO_TYPES_IN_DIRS_CYPHER, repo_key, tree_id,
-                    prefixes=sorted(f"{d}/" if d else "" for d in changed_dirs),
-                )
-                recs = [r for r in recs if posixpath.dirname(r["rel_path"]) in changed_dirs]
-                wanted = sorted({
-                    m for i in ifaces if i["rel_path"] in changed_set
-                    for m in i["methods"] if not _trivial_iface(i["methods"])
-                })
-                if wanted:
-                    methods = await _go_type_rows(
-                        driver, _GO_TYPES_BY_NAME_CYPHER, repo_key, tree_id, names=wanted)
-                    receivers = sorted({r["receiver"] for r in methods
-                                        if r["symbol_kind"] == "method" and r.get("receiver")})
-                    recs += methods + await _go_type_rows(
-                        driver, _GO_TYPES_BY_NAME_CYPHER, repo_key, tree_id, names=receivers)
-                # Deterministic first-wins for duplicate type names (build-tagged files).
-                recs = sorted({r["chunk_id"]: r for r in recs}.values(),
-                              key=lambda r: (r["rel_path"], r.get("start_line") or 0, r["chunk_id"]))
-                type_chunks: dict[tuple[str, str], dict[str, str]] = {}
-                methods_by_type: dict[tuple[str, str], set[str]] = {}
-                for rec in recs:
-                    pkg_dir = posixpath.dirname(rec["rel_path"])
-                    if rec["symbol_kind"] in ("struct", "type") and rec.get("symbol_name"):
-                        type_chunks.setdefault((pkg_dir, rec["symbol_name"]), {
-                            "chunk_id": rec["chunk_id"],
-                            "rel_path": rec["rel_path"],
-                        })
-                    elif rec["symbol_kind"] == "method" and rec.get("receiver") and rec.get("symbol_name"):
-                        methods_by_type.setdefault((pkg_dir, rec["receiver"]), set()).add(rec["symbol_name"])
-
-                impl_edges: list[dict[str, str]] = []
-                for iface in ifaces:
-                    req_methods = set(iface["methods"] or [])
-                    if not req_methods:
-                        continue
-                    if _trivial_iface(req_methods):
-                        continue
-                    iface_changed = iface["rel_path"] in changed_set
-                    for (pkg_dir, tname), t_info in type_chunks.items():
-                        if t_info["chunk_id"] == iface["chunk_id"]:
-                            continue
-                        if not (iface_changed or pkg_dir in changed_dirs or t_info["rel_path"] in changed_set):
-                            continue
-                        have = methods_by_type.get((pkg_dir, tname))
-                        if have and req_methods.issubset(have):
-                            impl_edges.append({
-                                "impl_id": t_info["chunk_id"],
-                                "iface_id": iface["chunk_id"],
-                                "iface_name": iface["symbol_name"],
-                            })
-                for edge_batch in _batched(impl_edges, NEO4J_ROWS_PER_TX):
-                    await driver.execute_query(
-                        _RELINK_GO_IMPLEMENTS_CYPHER,
-                        repo_key=repo_key,
-                        tree_id=tree_id,
-                        edges=edge_batch,
-                    )
-
-        res = await driver.execute_query(_FILE_ANCHORS_CYPHER, repo_key=repo_key, tree_id=tree_id)
-        anchors: dict[str, list[str]] = {
-            r["rel_path"]: list(r["imports"] or [])
-            for r in res.records
-            if r.get("rel_path")
-        }
+        # :IMPORTS_FILE
         if len(anchors) >= 2:
-            known_paths = set(anchors.keys())
             go_pkg_idx = code_ast.build_go_package_index(known_paths)
             import_edges: list[dict[str, str]] = []
-            for src_path, raw_imps in anchors.items():
-                if not raw_imps:
-                    continue
+            for src_path, a in anchors.items():
                 for dst_path in code_ast.resolve_internal_imports(
-                    src_path, raw_imps, known_paths, go_pkg_idx
+                    src_path, list(a.get("imports") or []), known_paths, go_pkg_idx
                 ):
                     if src_path in changed_set or dst_path in changed_set:
                         import_edges.append({"src": src_path, "dst": dst_path})
             for edge_batch in _batched(import_edges, NEO4J_ROWS_PER_TX):
-                await driver.execute_query(
-                    _RELINK_IMPORTS_CYPHER,
-                    repo_key=repo_key,
-                    tree_id=tree_id,
-                    edges=edge_batch,
-                )
+                await driver.execute_query(_RELINK_IMPORTS_CYPHER, repo_key=repo_key,
+                                           tree_id=tree_id, edges=edge_batch)
+        return True
     except Exception:
         logger.warning(
-            "Code graph edge relinking failed for %s/%s; chunks remain searchable",
-            repo_key, tree_id, exc_info=True,
+            "Code graph edge relinking failed for %s/%s; chunks remain searchable and the next "
+            "sync rebuilds the graph", repo_key, tree_id, exc_info=True,
         )
+        return False
+
+
+REBUILD_FILES_PER_BATCH = 100
+
+
+def _stored_label(chunk: dict[str, Any]) -> dict[str, str]:
+    """The label to re-derive a stored chunk from. A dotless ``method`` label was filled in by an
+    older server for a chunk kode sent unlabelled (kode labels members ``Type.method``), at
+    times from a tree broken by redacted text, so it is dropped and filled in again."""
+    name, kind = chunk.get("symbol_name") or "", chunk.get("symbol_kind") or ""
+    if kind == "method" and "." not in name:
+        return {"symbol_name": "", "symbol_kind": ""}
+    return {"symbol_name": name, "symbol_kind": kind}
+
+
+async def _rederive_graph_fields(driver: Any, repo_key: str, tree_id: str, paths: list[str]) -> int:
+    """Re-run the AST enrichment of a sync over the chunks stored for ``paths``, from their
+    stored content, and write the derived fields back. Brings chunks stored by an older version
+    (bare-name calls, kode's ``Type.method`` labels unmatched, no import bindings) up to date
+    without the client uploading anything. Returns the number of chunks updated."""
+    updated = 0
+    for part in _batched(sorted(paths), REBUILD_FILES_PER_BATCH):
+        res = await driver.execute_query(_STORED_CHUNKS_CYPHER, repo_key=repo_key,
+                                         tree_id=tree_id, paths=part)
+        by_file: dict[str, list[dict[str, Any]]] = {}
+        for r in res.records:
+            by_file.setdefault(r["rel_path"], []).append(dict(r))
+        rows: list[dict[str, Any]] = []
+        for rel, stored in by_file.items():
+            _, imports, bindings, chunks = await asyncio.to_thread(
+                code_ast.enrich_synced_file, rel, stored[0].get("language") or "",
+                [{"chunk_index": c["chunk_index"], **_stored_label(c), "start_line": c["start_line"],
+                  "end_line": c["end_line"], "content": c.get("content") or ""} for c in stored],
+            )
+            for c, src in zip(chunks, stored):
+                row = {
+                    "chunk_id": src["chunk_id"], "symbol_name": c["symbol_name"],
+                    "symbol_kind": c["symbol_kind"], "receiver": c["receiver"],
+                    "signature": c["signature"], "calls": c["calls"],
+                    "implements": c["implements"], "interface_methods": c["interface_methods"],
+                }
+                if src.get("is_file_anchor"):
+                    # Imports a client sent are kept; the parsed ones are re-derived.
+                    row["imports"] = list(dict.fromkeys([*(src.get("imports") or []), *imports]))
+                    row["import_bindings"] = bindings
+                rows.append(row)
+        for row_batch in _batched(rows, NEO4J_ROWS_PER_TX):
+            await driver.execute_query(_SET_GRAPH_FIELDS_CYPHER, repo_key=repo_key,
+                                       tree_id=tree_id, rows=row_batch)
+        updated += len(rows)
+    return updated
+
+
+async def _rebuild_graph(driver: Any, repo_key: str, tree_id: str) -> dict[str, Any]:
+    """Re-derive every chunk's graph fields from stored content and rebuild the checkout's
+    :CALLS and :IMPLEMENTS edges (and any missing :IMPORTS_FILE). Holds no lock itself."""
+    paths = sorted((await asyncio.to_thread(_load_manifest, repo_key, tree_id)).keys())
+    chunks = await _rederive_graph_fields(driver, repo_key, tree_id, paths)
+    dropped = await _delete_loop(driver, _DROP_SYMBOL_EDGES_CYPHER, repo_key=repo_key,
+                                 tree_id=tree_id)
+    ok = await _relink_graph_edges(driver, repo_key, tree_id, paths, [], full=True)
+    await asyncio.to_thread(_set_graph_version, repo_key, tree_id, GRAPH_VERSION if ok else 0)
+    return {"files": len(paths), "chunks": chunks, "dropped_edges": dropped, "relinked": ok}
+
+
+async def relink_tree(driver: Any, repo_key: str, tree_id: str) -> dict[str, Any]:
+    """Rebuild one checkout's code graph from what Neo4j already stores (no client upload, no
+    embedding). Served by ``POST /code/{repo_key}/{tree_id}/relink``."""
+    async with _pair_lock(repo_key, tree_id):
+        await init_code_indexes(driver)
+        return await _rebuild_graph(driver, repo_key, tree_id)
 
 
 def _prepare_raw_files(

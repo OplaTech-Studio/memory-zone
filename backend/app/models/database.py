@@ -359,6 +359,9 @@ class DBCodeTree(Base):
     pending_files = Column(Integer, nullable=False, default=0)
     pending_model = Column(String, nullable=False, default="")
     pending_dim = Column(Integer, nullable=False, default=0)
+    # Version of the code graph derivation the checkout's :CALLS/:IMPLEMENTS edges were last
+    # fully built with; 0 while a relink is running or after one failed (see code_index).
+    graph_version = Column(Integer, nullable=False, default=0)
     updated_at = Column(DateTime, default=utcnow, nullable=False)
 
 
@@ -373,6 +376,7 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     _add_queue_columns()
     _add_kb_document_columns()
+    _add_code_tree_columns()
 
 
 def _backup_sqlite(reason: str) -> None:
@@ -444,6 +448,21 @@ def _add_kb_document_columns() -> None:
             text("ALTER TABLE kb_documents ADD COLUMN reused_chunks INTEGER NOT NULL DEFAULT 0")
         )
     logger.info("Added kb_documents.reused_chunks column")
+
+
+def _add_code_tree_columns() -> None:
+    """``code_trees.graph_version``: existing checkouts start at 0, so their next changing sync
+    rebuilds the code graph from the chunks already stored."""
+    from sqlalchemy import inspect, text
+
+    if "graph_version" in {c["name"] for c in inspect(engine).get_columns("code_trees")}:
+        return
+    _backup_sqlite("adding code_trees.graph_version")
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE code_trees ADD COLUMN graph_version INTEGER NOT NULL DEFAULT 0")
+        )
+    logger.info("Added code_trees.graph_version column")
 
 
 def _drop_old_code_tables() -> None:

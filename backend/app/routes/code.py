@@ -297,6 +297,24 @@ async def inspect_code(
         raise HTTPException(status_code=500, detail="internal error")
 
 
+@router.post("/{repo_key}/{tree_id}/relink")
+async def relink_code_tree(
+    repo_key: str,
+    tree_id: str = Path(..., pattern=TREE_ID_PATTERN),
+    graphiti: Graphiti = Depends(get_graphiti),
+    _: DBUser = Depends(verify_caller),
+):
+    """Rebuild one checkout's code graph (:CALLS, :IMPLEMENTS) from the chunks already stored:
+    no upload and no embedding. Checkouts built by an older server also rebuild on their next
+    sync that changes a file; this runs it now."""
+    _validate_repo_key(repo_key)
+    try:
+        return await code_index.relink_tree(graphiti.driver, repo_key, tree_id)
+    except Exception:
+        logger.exception("Code graph relink failed for %s/%s", repo_key, tree_id)
+        raise HTTPException(status_code=500, detail="internal error")
+
+
 @router.delete("/{repo_key}/{tree_id}")
 async def delete_code_tree(
     repo_key: str,
