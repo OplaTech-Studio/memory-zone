@@ -2,9 +2,9 @@
 
 # Memory Zone
 
-**Self-hosted long-term memory and remote code search for AI coding agents.**
+**Self-hosted long-term memory and a searchable code graph for AI coding agents.**
 
-A temporal knowledge graph and a hybrid code index behind one MCP endpoint.
+A temporal knowledge graph and an AST code index behind one MCP endpoint.
 One application container, one Neo4j instance.
 
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-18181b?style=flat-square&labelColor=09090b&color=27272a)](backend/requirements.txt)
@@ -14,7 +14,7 @@ One application container, one Neo4j instance.
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-18181b?style=flat-square&labelColor=09090b&color=27272a)](docker-compose.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181b?style=flat-square&labelColor=09090b&color=27272a)](LICENSE)
 
-[Features](#features) · [kode](#better-together-memory-zone--kode) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [Auto-hooks](#auto-hooks) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
+[Features](#features) · [Code Index](#code-index--ast-graph) · [kode](#better-together-memory-zone--kode) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [Auto-hooks](#auto-hooks) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
 
 </div>
 
@@ -22,14 +22,16 @@ One application container, one Neo4j instance.
 
 Coding agents forget everything when a session ends: the decisions you made, the gotchas you hit, the shape of the codebase. Memory Zone gives them a memory that lasts. Agents write facts as they work and read back a compact, relevant context at the start of the next session, from any machine. Facts that change are kept with their history, so an agent can see what used to be true and when it stopped being true.
 
+Next to memory sits the **Code Index**: each checkout's Tree-sitter chunks, searchable by meaning, with file-import and call graphs and a symbol inspector that shows who calls a function, what it calls, and what the project's memory says about it. Agents reach it through the same MCP endpoint; people reach it in the dashboard.
+
 ## Features
 
+- **Code Index & AST graph.** Sync a repository's Tree-sitter chunks from `kode`, Git hooks, or directly in the browser (zero LLM tokens). Search it by meaning, walk per-checkout `:CALLS`, `:IMPORTS_FILE`, and `:IMPLEMENTS` edges, and inspect any symbol's definitions, callers, callees and linked memory facts, from the dashboard or from an agent through `search_code` and `inspect_code_symbol`. Retrieval prevents multi-repo vector starvation via scoped cosine fallback and supports two-stage reranking (AST structural boost + optional `/v1/rerank` cross-encoder such as `nvidia/Nemotron-3.5-Rerank-8B-BF16`). [See it in the tour](#code-index--ast-graph).
 - **Temporal knowledge graph.** Entities, facts and episodes per project, built on [Graphiti](https://github.com/getzep/graphiti). A contradicted fact is expired with a timestamp, never silently overwritten.
-- **Remote code search & AST code graph.** Sync a repository's Tree-sitter chunks from `kode`, Git hooks, or directly in the browser (zero LLM tokens). Builds per-checkout `:CALLS`, `:IMPORTS_FILE`, and `:IMPLEMENTS` edges, prevents multi-repo vector starvation via scoped cosine fallback, and supports two-stage reranking (AST structural boost + optional `/v1/rerank` cross-encoder such as `nvidia/Nemotron-3.5-Rerank-8B-BF16`).
 - **Unified retrieval & zero-effort auto-hooks.** `get_context` merges temporal facts, entities, KB episodes, and entity-anchored AST code definitions + 1-hop caller signatures under a single `max_tokens` budget. Non-blocking Git (`post-commit`/`post-checkout`) and Claude Code (`SessionStart`/`Stop`) hooks keep memory and code synchronized automatically.
 - **Works with your agent.** One MCP endpoint for Claude Code, Cursor, Codex CLI, Antigravity or any `mcp-remote` client, plus a native sync client in [kode](https://github.com/OplaTech-Studio/kode).
 - **Incremental knowledge base.** Upload `.md`, `.txt`, `.pdf`, `.docx`, `.pptx` or `.xlsx` files; re-uploading or editing an existing document diffs chunks by SHA-256 so unchanged sections keep their graph episodes and spend zero LLM tokens.
-- **Dashboard.** Explore the graph in 2D or 3D, browse the fact timeline, search indexed code and copy ready-made client configuration.
+- **Dashboard.** Explore the graph in 2D or 3D, browse the fact timeline, search and graph indexed code, and copy ready-made client configuration.
 - **Bring your own model.** Any OpenAI-compatible endpoint: OpenAI, DeepSeek, OpenRouter, vLLM, Ollama and others.
 - **Small footprint.** One app container and Neo4j. No Postgres, Kafka, Redis or separate workers.
 
@@ -47,7 +49,7 @@ Install kode with `go install github.com/OplaTech-Studio/kode/cmd/kode@latest`, 
 
 ## A Tour of the Dashboard
 
-Every screenshot below comes from a demo project, `github.com/acme/storefront`: two months of an agent working on a Go checkout service, four team documents and the service's code.
+The memory screenshots below come from a demo project, `github.com/acme/storefront`: two months of an agent working on a Go checkout service and four team documents. The Code Index screenshots come from a real repository, the public [kode](https://github.com/OplaTech-Studio/kode) source.
 
 ### Graph
 
@@ -103,9 +105,29 @@ Related entities clustered into topics, each with a generated summary: incidents
 
 ### Code Index & AST Graph
 
-Checkouts synced by `kode` or indexed from a local folder, with file and chunk counts, interactive file-dependency and symbol-call graphs, and the embedding model used. Search by meaning or inspect any symbol's callers, callees, imports, and related memory facts.
+Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed separately under its own tree id. The header counts repositories, checkouts, files, AST chunks and files still waiting for embeddings; the checkout card shows the embedding model, the root hash a client compares against, and when it was last synced. The views below use the kode repository: 300 files, 6,553 chunks.
 
-![Code search results for a natural-language query](assets/screenshots/code-index.png)
+![Code Index overview for the kode repository with a search for where shell commands are sandboxed](assets/screenshots/code-overview.png)
+
+**Search by meaning.** Ask a question in plain words. Each hit is ranked by full-text (BM25) and vector similarity fused together, and its tag says which channels matched. grep needs the identifier you are looking for; a semantic search works when you only know what the code does. Asking "how does the permission authorizer decide" puts the `Authorizer` struct and `NewAuthorizer` at the top, then the doc comment that explains the deny, ask, allow order.
+
+![Semantic code search returning the Authorizer struct and NewAuthorizer for a natural-language question](assets/screenshots/code-search.png)
+
+**File dependencies.** `:IMPORTS_FILE` edges between files, filtered by a path prefix so a package stays legible. Use it to see what a package leans on before moving or splitting files, and which files sit at the centre of it.
+
+![File dependency graph of internal/tools](assets/screenshots/code-graph-files.png)
+
+**Symbol call graph.** `:CALLS` edges between functions and methods, with `:IMPLEMENTS` edges from types to the interfaces they implement. Following the call paths out of an entry point is a quick way into unfamiliar code: here, `*Authorizer.EvaluateShell` fans out to the parsing, rule-matching and verdict helpers in `internal/agent/evaluate.go`.
+
+![Symbol call graph of internal/agent/evaluate.go centred on Authorizer.EvaluateShell](assets/screenshots/code-graph-symbols.png)
+
+**Symbol & Memory Inspector.** Click any node, or type a symbol or file name. The inspector lists every definition (kode's `sandbox.Wrap` has three, one per platform), its 1-hop callers and callees, the interfaces it implements or is implemented by, and the files it imports. Callers are the impact analysis: before changing `Wrap`'s signature you see its callers in the debug adapter, the MCP stdio launcher, the background-process starter and the sandbox tests. **Linked Memory Facts** are facts from the project's memory whose text mentions the symbol or its file, looked up when you inspect, so a decision recorded in an earlier session appears next to the code it is about.
+
+![Symbol and Memory Inspector for Wrap showing linked memory facts, callers and callees](assets/screenshots/code-inspector.png)
+
+**Indexed files.** Every file in the checkout with its language, chunk count, embedding status, content hash and sync time, filterable by path or language. Use it to confirm a file reached the index and that its vectors are current.
+
+![Indexed files of internal/agent with chunk counts and embedding status](assets/screenshots/code-files.png)
 
 ### API Keys & Connect
 
@@ -292,6 +314,90 @@ For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionSta
 | `list_code_repos` | List synced repositories and checkouts |
 | `search_code` | Search a synced checkout by keyword, scoped vector similarity, AST boost, and optional cross-encoder reranking |
 | `inspect_code_symbol` | Inspect a symbol or file's definitions, 1-hop callers/callees, interface `:IMPLEMENTS` relations, file imports, and related temporal memory facts |
+
+### Code tools by example
+
+The code tools are read-only and spend no LLM tokens. The examples below run against the kode repository from the [tour](#code-index--ast-graph); responses are shortened where marked `...`.
+
+**`list_code_repos`** finds the `repo_key` and checkout `tree_id` the other two tools take. Checkouts are listed newest first.
+
+```jsonc
+// list_code_repos
+{ "repo_key": "kode-064b9d19f25a97bcefa55d20dceef5f1" }
+```
+
+```text
+Synced code index: 1 repo(s), 1 checkout(s), 300 file(s), 6553 chunk(s).
+
+- repo_key: kode-064b9d19f25a97bcefa55d20dceef5f1 (1 checkout(s), 300 files, 6553 chunks)
+  - tree_id=54f2543faa97ff54d6715b665ab238cc | files=300 chunks=6553 | model=text-embedding-3-small (1536d) | updated=2026-12-18T05:04:59.492776Z
+```
+
+**`search_code`** answers a question in plain words. Without `tree_id` it searches the newest checkout; `path_prefix` narrows it to a directory or file, and `limit` caps the hits (1 to 20).
+
+```jsonc
+// search_code
+{
+  "query": "how does the permission authorizer decide",
+  "repo_key": "kode-064b9d19f25a97bcefa55d20dceef5f1",
+  "limit": 3
+}
+```
+
+```text
+Code search results for 'how does the permission authorizer decide' in kode-064b9d19f25a97bcefa55d20dceef5f1 (tree_id=54f2543faa97ff54d6715b665ab238cc, indexed_files=300):
+
+[1] internal/agent/authorizer.go:101-111 (struct Authorizer) [bm25+vector | score=0.0410]
+type Authorizer struct {
+    worktreeRoot     string
+    ...
+    session          *sessionPolicy
+}
+
+[2] internal/agent/authorizer.go:211-266 (func NewAuthorizer) [bm25+vector | score=0.0366]
+func NewAuthorizer(opts AuthorizerOptions) (*Authorizer, error) {
+    ...
+
+[3] internal/agent/authorizer.go:92-100 [bm25+vector | score=0.0335]
+// Authorizer enforces the session permission policy (deny -> ask -> allow),
+// shell AST splitting, safe-literal validation, and per-command flag allowlists.
+...
+```
+
+**`inspect_code_symbol`** shows where a symbol is defined, who calls it, what it calls, and the memory facts that mention it. Ask it before changing a function's signature.
+
+```jsonc
+// inspect_code_symbol
+{ "symbol": "Wrap", "repo_key": "kode-064b9d19f25a97bcefa55d20dceef5f1" }
+```
+
+```text
+Code Graph Inspection for 'Wrap' in kode-064b9d19f25a97bcefa55d20dceef5f1 (tree_id=54f2543faa97ff54d6715b665ab238cc):
+
+Definitions (3):
+[1] internal/sandbox/landlock_linux.go:31-56 — func Wrap(selfExe string, spec procgroup.Spec, policy Policy) (procgroup.Spec, error)
+...
+[2] internal/sandbox/sandbox_other.go:22-24 — func Wrap(_ string, _ procgroup.Spec, _ Policy) (procgroup.Spec, error)
+...
+[3] internal/sandbox/seatbelt_darwin.go:34-40 — func Wrap(_ string, spec procgroup.Spec, policy Policy) (procgroup.Spec, error)
+...
+
+Callers (6):
+  <- internal/dap/adapter.go:156 (func wrapAdapterSpec(...) (procgroup.Spec, error))
+  <- internal/mcp/stdio.go:400 (func startStdioProcess(...) (io.ReadWriteCloser, error))
+  <- internal/tools/background.go:130 (func defaultBackgroundStarter(selfExe string, status sandbox.Status) BackgroundStarter)
+  ...
+
+Callees (9):
+  -> internal/sandbox/sandbox.go:441 (func WrapForSeatbelt(sandboxExecPath string, spec procgroup.Spec, policy Policy) (procgroup.Spec, error))
+  -> internal/sandbox/sandbox.go:465 (func withSandboxTmpDir(env []string, projectTmpDir string) ([]string, error))
+  -> internal/sandbox/seatbelt_darwin.go:15 (func Detect(_ string) Status)
+  ...
+
+Related Memory Facts (2):
+  - [active] kode's sandbox.Wrap runs shell commands under macOS Seatbelt on darwin
+  ...
+```
 
 ## How It Works
 
