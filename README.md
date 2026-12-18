@@ -14,7 +14,7 @@ One application container, one Neo4j instance.
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-18181b?style=flat-square&labelColor=09090b&color=27272a)](docker-compose.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181b?style=flat-square&labelColor=09090b&color=27272a)](LICENSE)
 
-[Features](#features) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
+[Features](#features) · [kode](#better-together-memory-zone--kode) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [Auto-hooks](#auto-hooks) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
 
 </div>
 
@@ -27,11 +27,23 @@ Coding agents forget everything when a session ends: the decisions you made, the
 - **Temporal knowledge graph.** Entities, facts and episodes per project, built on [Graphiti](https://github.com/getzep/graphiti). A contradicted fact is expired with a timestamp, never silently overwritten.
 - **Remote code search & AST code graph.** Sync a repository's Tree-sitter chunks from `kode`, Git hooks, or directly in the browser (zero LLM tokens). Builds per-checkout `:CALLS`, `:IMPORTS_FILE`, and `:IMPLEMENTS` edges, prevents multi-repo vector starvation via scoped cosine fallback, and supports two-stage reranking (AST structural boost + optional `/v1/rerank` cross-encoder such as `nvidia/Nemotron-3.5-Rerank-8B-BF16`).
 - **Unified retrieval & zero-effort auto-hooks.** `get_context` merges temporal facts, entities, KB episodes, and entity-anchored AST code definitions + 1-hop caller signatures under a single `max_tokens` budget. Non-blocking Git (`post-commit`/`post-checkout`) and Claude Code (`SessionStart`/`Stop`) hooks keep memory and code synchronized automatically.
-- **Works with your agent.** One MCP endpoint for Claude Code, Cursor, Codex CLI, Antigravity or any `mcp-remote` client.
+- **Works with your agent.** One MCP endpoint for Claude Code, Cursor, Codex CLI, Antigravity or any `mcp-remote` client, plus a native sync client in [kode](https://github.com/OplaTech-Studio/kode).
 - **Incremental knowledge base.** Upload `.md`, `.txt`, `.pdf`, `.docx`, `.pptx` or `.xlsx` files; re-uploading or editing an existing document diffs chunks by SHA-256 so unchanged sections keep their graph episodes and spend zero LLM tokens.
 - **Dashboard.** Explore the graph in 2D or 3D, browse the fact timeline, search indexed code and copy ready-made client configuration.
 - **Bring your own model.** Any OpenAI-compatible endpoint: OpenAI, DeepSeek, OpenRouter, vLLM, Ollama and others.
 - **Small footprint.** One app container and Neo4j. No Postgres, Kafka, Redis or separate workers.
+
+## Better together: Memory Zone + kode
+
+[kode](https://github.com/OplaTech-Studio/kode) is a terminal coding agent from the same team, a single Go binary. It keeps its own local memory graph and uses Memory Zone as the shared, durable copy:
+
+- **Offline first.** kode writes to its local graph and syncs in the background, so a server outage never blocks a session.
+- **Nothing missed.** kode mirrors the fact change log (`GET /projects/{id}/facts/feed`), so expired and deleted facts reach every machine, not only new ones.
+- **Recall without asking.** The first message of each kode session searches local and synced memory automatically.
+- **Code by meaning.** kode syncs its Tree-sitter chunks with `POST /code/sync`; its `semantic_search` then ranks through this server's hybrid index.
+- **See it in the terminal.** `/memory graph` draws the project's memory as a 3D braille graph, local facts and server facts marked apart.
+
+Install kode with `go install github.com/OplaTech-Studio/kode/cmd/kode@latest`, then see [Connect an Agent](#connect-an-agent).
 
 ## A Tour of the Dashboard
 
@@ -178,6 +190,11 @@ docker compose start
 
 To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped.
 
+**Kubernetes.** The image runs unchanged, with two constraints:
+
+- Run exactly **one replica** with the `Recreate` strategy. Code syncs are serialized by an in-process lock, and ingestion workers are threads of that process. A second replica, or a rolling update that briefly runs two, breaks both.
+- Use `GET /healthz` for liveness and `GET /health` for readiness. Put the SQLite data directory (`/app/data`) on a persistent volume, and Neo4j on its own StatefulSet.
+
 ## Connect an Agent
 
 Every MCP request carries an API key and the project it works on:
@@ -220,7 +237,46 @@ Every MCP request carries an API key and the project it works on:
 }
 ```
 
+**kode** (native sync, no MCP needed). In `~/.kode/config.yaml`:
+
+```yaml
+remote:
+  mode: sync
+  url: http://localhost:8080
+```
+
+Put the key in `~/.kode/.env` as `KODE_REMOTE_API_KEY=zp_live_YOUR_API_KEY`. kode picks the project from the repository, so no project header is needed. Run `/memory` inside kode to check the connection.
+
 The dashboard's **API Keys & Connect** page generates these snippets with your key and project filled in.
+
+## Auto-hooks
+
+For agents without a native client, `GET /hooks/mz_auto_hook.py` serves a single-file Python 3.9+ helper with no dependencies and no credentials inside. It reads `MZ_URL`, `MZ_API_KEY` and `MZ_PROJECT_ID` from the environment or from `~/.config/memory-zone/env`.
+
+```sh
+mkdir -p ~/.config/memory-zone ~/.local/bin
+cat > ~/.config/memory-zone/env <<'EOF'
+MZ_URL=http://localhost:8080
+MZ_API_KEY=zp_live_YOUR_API_KEY
+MZ_PROJECT_ID=my-project
+EOF
+chmod 600 ~/.config/memory-zone/env
+curl -fsSL http://localhost:8080/hooks/mz_auto_hook.py -o ~/.local/bin/mz_auto_hook.py
+
+# Git: sync the code index and record each commit, in the background
+python3 ~/.local/bin/mz_auto_hook.py install-git --project-id my-project
+```
+
+For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionStart` injects the project context; `Stop` saves the turn after redacting secrets. Both fail open when the server is down.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 ~/.local/bin/mz_auto_hook.py claude-session-start"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 ~/.local/bin/mz_auto_hook.py claude-stop"}]}]
+  }
+}
+```
 
 ## MCP Tools
 
