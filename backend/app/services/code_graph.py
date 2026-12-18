@@ -134,6 +134,8 @@ ORDER BY src_path ASC, dst_path ASC
 LIMIT $limit
 """
 
+# CONTAINS is only the cheap prefilter; find_related_facts keeps a fact when a needle occurs as
+# a whole identifier or path in it (so "Wrap" never matches "wrappers").
 _RELATED_FACTS_CYPHER = """
 MATCH (src:Entity)-[e:RELATES_TO]->(dst:Entity)
 WHERE e.group_id IN $group_ids
@@ -237,43 +239,81 @@ def extract_code_identifiers(texts: list[str], max_items: int = 6) -> list[str]:
     return out
 
 
+# Characters that continue an identifier or a path: a needle must not touch one on either side.
+_WORD = r"A-Za-z0-9_"
+
+
+def _needle_pattern(needle: str) -> re.Pattern[str]:
+    """Whole-identifier match. A bare identifier (``Wrap``) is case-sensitive, as code is; a
+    qualified one (``sandbox.Wrap``, ``internal/sandbox``, ``seatbelt_darwin.go``) is not."""
+    qualified = any(ch in needle for ch in "./")
+    before = rf"(?<![{_WORD}.-])" if qualified else rf"(?<![{_WORD}])"
+    return re.compile(before + re.escape(needle) + rf"(?![{_WORD}/-])",
+                      re.IGNORECASE if qualified else 0)
+
+
+def code_needles(symbol_name: str, rel_path: str = "", receiver: str = "") -> list[str]:
+    """Names a memory fact may use for a symbol: its bare name, its qualified forms (Go package
+    or module ``pkg.Name``, ``Type.method``) and its file. kode labels Go members
+    ``*Type.method``; the bare name is the part after the dot."""
+    name = (symbol_name or "").strip().lstrip("*&")
+    bare = name.rsplit(".", 1)[-1]
+    out = [bare, name] if name else []
+    if receiver:
+        out.append(f"{receiver}.{bare}")
+    if rel_path:
+        stem = posixpath.basename(rel_path).rsplit(".", 1)[0]
+        pkg = posixpath.basename(posixpath.dirname(rel_path)) if rel_path.endswith(".go") else stem
+        if bare and pkg:
+            out.append(f"{pkg}.{bare}")
+        out += [rel_path, posixpath.basename(rel_path)]
+    return list(dict.fromkeys(n for n in out if len(n) >= 3))
+
+
 async def find_related_facts(
     graphiti: Any,
     project_id: str,
     needles: list[str],
     limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Query Graphiti's Neo4j RELATES_TO edges for active or historical facts mentioning any needle.
+    """Query Graphiti's Neo4j RELATES_TO edges for active or historical facts mentioning any needle
+    as a whole identifier or path. Facts naming a qualified needle (``sandbox.Wrap``, a file
+    path) rank above facts naming only the bare one.
 
     Costs zero LLM/embedder tokens and enforces ``project_of(group_id) == project_id``.
     """
-    clean_needles = sorted({
-        n.strip().lower()
-        for n in needles
-        if n and len(n.strip()) >= 3
-    })[:8]
-    if not clean_needles or getattr(graphiti, "driver", None) is None:
+    clean = list(dict.fromkeys(n.strip() for n in needles if n and len(n.strip()) >= 3))[:24]
+    if not clean or getattr(graphiti, "driver", None) is None:
         return []
+    bounded = max(1, min(int(limit), 20))
     try:
         group_ids = await resolve_group_ids(project_id, None)
         res = await graphiti.driver.execute_query(
             _RELATED_FACTS_CYPHER,
             group_ids=group_ids,
-            needles=clean_needles,
-            limit=max(1, min(int(limit), 20)),
+            needles=sorted({n.lower() for n in clean}),
+            # The prefilter also admits substring hits ("wrappers"); oversample so the ones that
+            # survive the whole-word check still fill the answer.
+            limit=bounded * 5,
         )
     except Exception:
         logger.warning("Related memory facts lookup failed for %s", project_id, exc_info=True)
         return []
 
-    facts: list[dict[str, Any]] = []
-    for rec in res.records:
+    patterns = [(_needle_pattern(n), any(ch in n for ch in "./")) for n in clean]
+    ranked: list[tuple[bool, bool, int, dict[str, Any]]] = []
+    for pos, rec in enumerate(res.records):
         gid = rec.get("group_id") or ""
         if project_of(gid) != project_id:
             continue
+        hay = "\n".join((rec.get("fact") or "", rec.get("source_name") or "",
+                         rec.get("target_name") or ""))
+        hits = [qualified for pat, qualified in patterns if pat.search(hay)]
+        if not hits:
+            continue
         expired = _iso(rec.get("expired_at"))
         invalid = _iso(rec.get("invalid_at"))
-        facts.append({
+        ranked.append((expired is not None or invalid is not None, not any(hits), pos, {
             "uuid": rec.get("uuid") or "",
             "name": rec.get("name") or "",
             "fact": rec.get("fact") or "",
@@ -283,8 +323,10 @@ async def find_related_facts(
             "invalid_at": invalid,
             "expired_at": expired,
             "active": expired is None and invalid is None,
-        })
-    return facts
+        }))
+    # Active facts first, then facts naming a qualified needle, then newest first.
+    ranked.sort(key=lambda t: t[:3])
+    return [t[3] for t in ranked[:bounded]]
 
 
 async def inspect_symbol(
@@ -411,10 +453,8 @@ async def inspect_symbol(
     if include_memory:
         needles = [clean_sym]
         for d in defs:
-            if d.get("symbol_name"):
-                needles.append(d["symbol_name"])
-            needles.append(d["rel_path"])
-            needles.append(posixpath.basename(d["rel_path"]))
+            needles += code_needles(d.get("symbol_name") or "", d["rel_path"],
+                                    d.get("receiver") or "")
         related_facts = await find_related_facts(graphiti, repo_key, needles, limit=8)
 
     return {

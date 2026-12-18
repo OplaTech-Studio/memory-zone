@@ -14,6 +14,8 @@ OplaTech-Studio/kode), chunked and redacted the way kode's uploader does. It pin
 - Go :IMPLEMENTS from kode's chunks: ui.Prompter and headlessApprover implement dap.Approver
   (kode's own compile-time checks), shellTool implements tools.Tool, also when a redacted line
   breaks the file's parse.
+- Memory facts link to a symbol by whole identifier: "privilege wrappers" is not ``Wrap``,
+  "runs" is not ``Run``; a fact naming ``sandbox.Wrap`` or the file ranks first.
 - A checkout whose graph was built by an older server (bare-name calls, no import bindings,
   graph_version 0) gets exactly the graph of a fresh sync, without a re-upload: on its next
   sync that changes a file, or at once via POST /code/{repo_key}/{tree_id}/relink; a relink
@@ -41,6 +43,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.auth import verify_caller  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.dependencies import get_graphiti  # noqa: E402
+from app.groups import register_group  # noqa: E402
 from app.models.database import DBCodeTree, DBUser, SessionLocal, init_db  # noqa: E402
 from app.routes import code as code_routes  # noqa: E402
 from app.services import code_ast, code_graph, code_index  # noqa: E402
@@ -620,6 +623,32 @@ def check_python_and_ts_imports() -> None:
     print("OK  Python and TypeScript calls resolve through their imports, never by bare name")
 
 
+def check_fact_links_whole_identifiers() -> None:
+    driver = GraphAwareFakeNeo4j()
+    g = SimpleNamespace(driver=driver, embedder=None)
+    asyncio.run(sync_kode_fixture(g, REPO, "3" * 32))
+    register_group(REPO, REPO)
+
+    def fact(uuid: str, text: str, src: str = "kode", dst: str = "agent") -> dict:
+        return {"uuid": uuid, "group_id": REPO, "name": uuid, "fact": text, "source_name": src,
+                "target_name": dst, "valid_at": None, "invalid_at": None, "expired_at": None,
+                "created_at": f"2026-12-0{len(driver.memory_facts) + 1}T00:00:00Z"}
+
+    driver.memory_facts.extend([
+        fact("wrappers", "Shell commands go through privilege wrappers before they run"),
+        fact("runs", "The agent runs gofmt after every edit"),
+        fact("bare", "Wrap returns an error when no backend exists"),
+        fact("qualified", "sandbox.Wrap rewrites the spec for sandbox-exec on macOS"),
+        fact("file", "seatbelt_darwin.go holds the macOS Seatbelt backend"),
+    ])
+    insp = asyncio.run(code_graph.inspect_symbol(g, REPO, "3" * 32, "Wrap", "internal/sandbox"))
+    ids = [f["uuid"] for f in insp["related_facts"]]
+    assert ids[:2] in (["qualified", "file"], ["file", "qualified"]) and ids[2:] == ["bare"], ids
+    insp = asyncio.run(code_graph.inspect_symbol(g, REPO, "3" * 32, "Run", "internal/procgroup"))
+    assert "runs" not in [f["uuid"] for f in insp["related_facts"]], insp["related_facts"]
+    print("OK  memory facts link by whole identifier; qualified names and files rank first")
+
+
 def check_legacy_checkout_converges() -> None:
     """A graph built by the previous server converges to a fresh sync's graph without upload."""
     driver = GraphAwareFakeNeo4j()
@@ -702,6 +731,7 @@ def main() -> None:
     settings.embedder_model = ""  # zero embedder / zero LLM calls
     check_kode_checkout_graph()
     check_python_and_ts_imports()
+    check_fact_links_whole_identifiers()
     check_legacy_checkout_converges()
     print("test_code_kode: OK")
 
