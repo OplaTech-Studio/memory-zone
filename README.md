@@ -413,6 +413,20 @@ Memory is written through a queue and extracted into the graph by the LLM; code 
 
 Settings are environment variables in `.env`. [`.env.example`](.env.example) lists them with comments.
 
+**Using Claude.** Set `LLM_PROVIDER=anthropic` to run the chat model on the native Anthropic API. Pointing `LLM_BASE_URL` at Anthropic's OpenAI-compatible layer does not work: it rejects the structured-output requests used for extraction. Anthropic has no embeddings API, so the embedder still needs its own OpenAI-compatible endpoint. A minimal `.env`:
+
+```env
+LLM_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+LLM_MODEL=claude-sonnet-5-5
+# Optional: a cheaper model for the small calls.
+LLM_SMALL_MODEL=claude-haiku-5-5
+
+EMBEDDER_BASE_URL=https://api.openai.com/v1
+EMBEDDER_API_KEY=sk-...
+EMBEDDER_MODEL=text-embedding-3-small
+```
+
 | Variable | Required | Default | Description |
 |---|:---:|---|---|
 | `ADMIN_PASSWORD` | yes | | Password of the dashboard account |
@@ -423,6 +437,11 @@ Settings are environment variables in `.env`. [`.env.example`](.env.example) lis
 | `EMBEDDING_DIM` | | `1024` | Vector size of `EMBEDDER_MODEL` |
 | `ADMIN_USERNAME` | | `admin` | Dashboard user name |
 | `LLM_BASE_URL`, `LLM_API_KEY` | | | Separate endpoint for the chat model |
+| `LLM_PROVIDER` | | `openai` | `openai` (any OpenAI-compatible endpoint) or `anthropic` (Claude, see below) |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | | | Claude key (`LLM_API_KEY` wins if set) and optional gateway URL; never falls back to `OPENAI_*` |
+| `LLM_SMALL_MODEL`, `LLM_EFFORT` | | | Claude only: cheaper model for small calls (empty reuses `LLM_MODEL`); `low`, `medium`, `high`, `xhigh` or `max` |
+| `CLAUDE_MAX_OUTPUT_TOKENS` | | `16000` | Claude only: `max_tokens`, which includes thinking tokens |
+| `CLAUDE_REFUSAL_FALLBACK` | | `false` | Claude only: opt in to the server-side refusal fallback beta |
 | `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY` | | | Separate endpoint for the embedder |
 | `RERANKER_MODEL` | | | Optional `/v1/rerank` cross-encoder (e.g. `nvidia/Nemotron-3.5-Rerank-8B-BF16`, `Qwen/Qwen3-Reranker-0.6B`); reuses `OPENAI_BASE_URL` + `OPENAI_API_KEY` unless `RERANKER_BASE_URL` / `RERANKER_API_KEY` are set |
 | `INGEST_CONCURRENCY` | | `2` | Projects ingested in parallel; keep within your LLM rate limit |

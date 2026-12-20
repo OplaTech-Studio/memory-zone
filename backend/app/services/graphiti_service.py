@@ -247,6 +247,69 @@ async def preflight(kind: str, base_url: str | None, api_key: str, model: str) -
     )
 
 
+async def preflight_claude(client, base_url: str | None, model: str, kind: str = "LLM") -> dict:
+    """Claude counterpart of ``preflight``: ask the Models API whether the model exists.
+
+    Diagnostic only; never raises and never changes the configured model.
+    """
+    shown = base_url or "https://api.anthropic.com"
+    r: dict = {"component": kind, "base_url": shown, "configured_model": model}
+    try:
+        info = await client.models.retrieve(model)
+    except Exception as e:
+        logger.error(
+            "%s PREFLIGHT FAILED: Models API lookup of %r at %s failed (%s: %s). Check "
+            "ANTHROPIC_API_KEY and LLM_MODEL; ingestion will fail.",
+            kind, model, shown, type(e).__name__, str(e)[:200],
+        )
+        r.update(ok=False, problem=f"{type(e).__name__}: {str(e)[:200]}")
+    else:
+        logger.info("%s preflight OK: %s knows model %r", kind, shown, getattr(info, "id", model))
+        r.update(ok=True, served_models=[getattr(info, "id", model)])
+    LAST_PREFLIGHT.append(r)
+    return r
+
+
+async def verify_claude_structured_output(llm_client) -> dict:
+    """Prove Claude accepts the structured-output request this service really sends.
+
+    One tiny call through ``ClaudeClient._generate_response`` itself, so the request builder
+    (schema transform, output_config, max_tokens) and the parser are the production ones.
+    Reports only; never raises.
+    """
+    from graphiti_core.llm_client.config import ModelSize
+    from graphiti_core.prompts.models import Message
+    from pydantic import BaseModel
+
+    class _Probe(BaseModel):
+        ok: bool
+
+    result: dict = {"component": "structured_output", "configured_mode": "anthropic_json_schema"}
+    if not settings.structured_output_probe_enabled:
+        result.update(ok=None, problem="probe disabled by STRUCTURED_OUTPUT_PROBE_ENABLED=false")
+        LAST_PREFLIGHT.append(result)
+        return result
+    try:
+        out = await llm_client._generate_response(
+            [Message(role="user", content='Reply with {"ok": true}')], _Probe, 256, ModelSize.medium
+        )
+        if out.get("ok") is not True:
+            raise ValueError(f"unexpected probe reply: {out!r}")
+    except Exception as e:
+        text = f"{type(e).__name__}: {str(e)[:300]}"
+        logger.error(
+            "Claude structured-output probe FAILED (%s). If this is a 400 naming output_config "
+            "or the schema, ingestion will fail the same way; otherwise check the key and model.",
+            text,
+        )
+        result.update(ok=False, problem=f"probe failed: {text}")
+    else:
+        logger.info("Structured-output probe OK: %s accepts output_config json_schema", llm_client.model)
+        result["ok"] = True
+    LAST_PREFLIGHT.append(result)
+    return result
+
+
 # Token usage is batched rather than written per LLM call.
 #
 # The previous version opened a session, read row 1, added to it and committed on *every*
@@ -329,6 +392,26 @@ def build_openai_client(base_url: str | None, api_key: str) -> AsyncOpenAI:
     )
 
 
+def record_token_usage(llm_client, model: str, prompt_tokens: int, completion_tokens: int) -> None:
+    """Count one LLM call: in-memory tracker, batched DB counter, and the running job's total.
+
+    Shared by the OpenAI SDK wrapper below and by the Claude client, so both providers feed the
+    same three sinks.
+    """
+    try:
+        llm_client.token_tracker.record(model, prompt_tokens, completion_tokens)
+    except Exception:
+        logger.exception("In-memory token tracking failed")
+    with _pending_lock:
+        _pending["input"] += prompt_tokens
+        _pending["output"] += completion_tokens
+    job_usage = job_token_usage.get()
+    if job_usage is not None:
+        job_usage[0] += prompt_tokens
+        job_usage[1] += completion_tokens
+    flush_token_usage()
+
+
 def instrument_token_usage(llm_client) -> None:
     """Count tokens at the OpenAI SDK boundary rather than through graphiti's hook.
 
@@ -355,20 +438,9 @@ def instrument_token_usage(llm_client) -> None:
             return response
         prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
         completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-        try:
-            llm_client.token_tracker.record(
-                kwargs.get("model") or "unknown", prompt_tokens, completion_tokens
-            )
-        except Exception:
-            logger.exception("In-memory token tracking failed")
-        with _pending_lock:
-            _pending["input"] += prompt_tokens
-            _pending["output"] += completion_tokens
-        job_usage = job_token_usage.get()
-        if job_usage is not None:
-            job_usage[0] += prompt_tokens
-            job_usage[1] += completion_tokens
-        flush_token_usage()
+        record_token_usage(
+            llm_client, kwargs.get("model") or "unknown", prompt_tokens, completion_tokens
+        )
         return response
 
     completions.create = create_and_count
@@ -390,34 +462,52 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     # small_model deliberately mirrors model: graphiti's OpenAIClient builds a single
     # AsyncOpenAI from config.base_url, so model and small_model cannot sit on different
     # hosts. Serving a separate small model would need its own client.
-    llm_base_url, llm_api_key = settings.llm_endpoint
-    llm_config = LLMConfig(
-        api_key=llm_api_key,
-        base_url=llm_base_url,
-        model=settings.llm_model,
-        small_model=settings.llm_model,
-        max_tokens=settings.llm_max_output_tokens,
-    )
-    # OpenAIGenericClient, not OpenAIClient. The latter sends structured requests to
-    # POST /v1/responses (the OpenAI Responses API), which vLLM does not serve — every
-    # extraction 404s, and the message reads "The model does not exist or you do not have
-    # access", pointing at the model name rather than the endpoint. The generic client uses
-    # chat/completions with a json_schema response_format, which vLLM enforces via
-    # constrained decoding. It also works against OpenAI proper, so there is one path.
-    #
-    # max_tokens is passed here as well as on the config, and both are needed: the client's
-    # __init__ overwrites self.max_tokens with its own parameter (default 16384) after
-    # super().__init__ has read the config, so a config-only value is discarded. See
-    # settings.llm_max_output_tokens for why 16384 is the wrong number against vLLM.
-    llm_client = OpenAIGenericClient(
-        config=llm_config,
-        # Hardcoded, not configurable: see the note in config.py where the setting used to
-        # be. json_object makes this model echo the schema instead of filling it in.
-        structured_output_mode="json_schema",
-        client=build_openai_client(llm_base_url, llm_api_key),
-        max_tokens=settings.llm_max_output_tokens,
-    )
-    instrument_token_usage(llm_client)
+    use_claude = settings.llm_provider == "anthropic"
+    if use_claude:
+        # Lazy: the OpenAI path must not depend on the anthropic package.
+        from app.services.claude_llm import ClaudeClient, build_anthropic_client
+
+        llm_base_url, llm_api_key = settings.anthropic_endpoint
+        llm_config = LLMConfig(
+            api_key=llm_api_key,
+            base_url=llm_base_url,
+            model=settings.llm_model,
+            small_model=settings.llm_small_model or settings.llm_model,
+            max_tokens=settings.claude_max_output_tokens,
+        )
+        llm_client = ClaudeClient(
+            config=llm_config, client=build_anthropic_client(llm_base_url, llm_api_key)
+        )
+        llm_client.usage_hook = lambda model, p, c: record_token_usage(llm_client, model, p, c)
+    else:
+        llm_base_url, llm_api_key = settings.llm_endpoint
+        llm_config = LLMConfig(
+            api_key=llm_api_key,
+            base_url=llm_base_url,
+            model=settings.llm_model,
+            small_model=settings.llm_model,
+            max_tokens=settings.llm_max_output_tokens,
+        )
+        # OpenAIGenericClient, not OpenAIClient. The latter sends structured requests to
+        # POST /v1/responses (the OpenAI Responses API), which vLLM does not serve — every
+        # extraction 404s, and the message reads "The model does not exist or you do not have
+        # access", pointing at the model name rather than the endpoint. The generic client uses
+        # chat/completions with a json_schema response_format, which vLLM enforces via
+        # constrained decoding. It also works against OpenAI proper, so there is one path.
+        #
+        # max_tokens is passed here as well as on the config, and both are needed: the client's
+        # __init__ overwrites self.max_tokens with its own parameter (default 16384) after
+        # super().__init__ has read the config, so a config-only value is discarded. See
+        # settings.llm_max_output_tokens for why 16384 is the wrong number against vLLM.
+        llm_client = OpenAIGenericClient(
+            config=llm_config,
+            # Hardcoded, not configurable: see the note in config.py where the setting used to
+            # be. json_object makes this model echo the schema instead of filling it in.
+            structured_output_mode="json_schema",
+            client=build_openai_client(llm_base_url, llm_api_key),
+            max_tokens=settings.llm_max_output_tokens,
+        )
+        instrument_token_usage(llm_client)
 
     # Embedder
     embedder_base_url, embedder_api_key = settings.embedder_endpoint
@@ -429,6 +519,13 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     embedder = OpenAIEmbedder(
         config=embedder_config, client=build_openai_client(embedder_base_url, embedder_api_key)
     )
+    if use_claude and not (embedder_base_url and settings.embedder_model):
+        logger.error(
+            "LLM_PROVIDER=anthropic needs a SEPARATE OpenAI-compatible embedder (Anthropic has no "
+            "embeddings API), but it is not fully configured. Set EMBEDDER_BASE_URL, "
+            "EMBEDDER_API_KEY and EMBEDDER_MODEL. Embedding (memory writes, code index, search) "
+            "will fail until then."
+        )
 
     # Reranker — reuses llm_config. Nothing here calls it: every search recipe used by this
     # app reranks with rrf (pure maths, no LLM). But it cannot simply be dropped —
@@ -439,9 +536,19 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     # it needs logprobs support on the served model (a model without it crashes rank()),
     # and its logit_bias uses hardcoded OpenAI token ids that mean nothing to another
     # tokenizer — scores would be silently meaningless on a non-OpenAI model.
-    reranker = OpenAIRerankerClient(
-        config=llm_config, client=build_openai_client(llm_base_url, llm_api_key)
-    )
+    if use_claude:
+        # Built from the embedder's OpenAI-compatible endpoint, never the Claude one: the
+        # reranker client speaks OpenAI chat completions.
+        reranker_config = LLMConfig(
+            api_key=embedder_api_key, base_url=embedder_base_url, model=settings.embedder_model
+        )
+        reranker = OpenAIRerankerClient(
+            config=reranker_config, client=build_openai_client(embedder_base_url, embedder_api_key)
+        )
+    else:
+        reranker = OpenAIRerankerClient(
+            config=llm_config, client=build_openai_client(llm_base_url, llm_api_key)
+        )
 
     # Graphiti instance
     graphiti = Graphiti(
@@ -476,19 +583,34 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     # similarity without raising.
     from graphiti_core.embedder.client import EMBEDDING_DIM
 
-    logger.info(
-        "LLM structured output mode: json_schema | embedding dim: %d (set EMBEDDING_DIM as a "
-        "real environment variable, not in .env, if the embedder model's size differs)",
-        EMBEDDING_DIM,
-    )
+    if use_claude:
+        logger.info(
+            "LLM provider: anthropic (native Messages API, output_config json_schema) | "
+            "embedding dim: %d (set EMBEDDING_DIM as a real environment variable, not in .env, "
+            "if the embedder model's size differs)",
+            EMBEDDING_DIM,
+        )
+        await preflight_claude(llm_client.client, llm_base_url, settings.llm_model, "LLM")
+        if llm_config.small_model != settings.llm_model:
+            await preflight_claude(
+                llm_client.client, llm_base_url, llm_config.small_model, "LLM small"
+            )
+        await preflight("Embedder", embedder_base_url, embedder_api_key, settings.embedder_model)
+        await verify_claude_structured_output(llm_client)
+    else:
+        logger.info(
+            "LLM structured output mode: json_schema | embedding dim: %d (set EMBEDDING_DIM as a "
+            "real environment variable, not in .env, if the embedder model's size differs)",
+            EMBEDDING_DIM,
+        )
 
-    # Report what the configured endpoints actually serve, before anything depends on it.
-    await preflight("LLM", llm_base_url, llm_api_key, settings.llm_model)
-    await preflight("Embedder", embedder_base_url, embedder_api_key, settings.embedder_model)
-    # Then prove the endpoint accepts the structured-output mode it is configured with. Listing
-    # the served models is not enough: the model can be present and every extraction still 400
-    # on the response_format, which is a failure the API surface never shows.
-    await verify_structured_output(llm_client, settings.llm_model)
+        # Report what the configured endpoints actually serve, before anything depends on it.
+        await preflight("LLM", llm_base_url, llm_api_key, settings.llm_model)
+        await preflight("Embedder", embedder_base_url, embedder_api_key, settings.embedder_model)
+        # Then prove the endpoint accepts the structured-output mode it is configured with. Listing
+        # the served models is not enough: the model can be present and every extraction still 400
+        # on the response_format, which is a failure the API surface never shows.
+        await verify_structured_output(llm_client, settings.llm_model)
 
     await graphiti.build_indices_and_constraints()
     return graphiti
