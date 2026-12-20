@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph reranker hooks eval; do
+for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph reranker hooks eval claude_client; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -41,10 +41,16 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 for f in src/lib/*.check.ts; do node --experimental-strip-types "$f" || exit 1; done
 ```
 
-`app.test_code_neo4j` is the one integration test. It skips itself unless `MZ_NEO4J_TEST_URI` is set. Point it only at a disposable Neo4j 5.26+: it recreates the server-wide `code_chunk_vec` index with its own dimension.
+`app.test_code_neo4j` is an integration test. It skips itself unless `MZ_NEO4J_TEST_URI` is set. Point it only at a disposable Neo4j 5.26+: it recreates the server-wide `code_chunk_vec` index with its own dimension.
 
 ```sh
 MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=... .venv/bin/python -m app.test_code_neo4j
+```
+
+`app.test_claude_live` is the second integration test: it skips itself unless `MZ_CLAUDE_TEST_KEY` and `MZ_CLAUDE_TEST_MODEL` are set, then makes one small, billed structured-output call to the real Claude API. It is not in the loop above; the offline `claude_client` suite is.
+
+```sh
+MZ_CLAUDE_TEST_KEY=sk-ant-... MZ_CLAUDE_TEST_MODEL=claude-... .venv/bin/python -m app.test_claude_live
 ```
 
 Each suite is a plain module with a docstring that states what it pins. Add new checks the same way (`backend/app/test_<topic>.py`, `frontend/src/lib/<name>.check.ts`) and add the suite name to the loop above.
@@ -68,7 +74,7 @@ backend/
     eval_benchmark.py    Offline & live Neo4j retrieval, reranking, and temporal eval harness
     models/              SQLAlchemy schema (SQLite, WAL) and Pydantic models
     routes/              memory, projects, graph, code, hooks, api_keys, auth, health
-    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, kb, queue, fact_log
+    services/            graphiti, claude_llm, memory, code_index, code_ast, code_graph, reranker, kb, queue, fact_log
 frontend/src/
   app/                   App Router shell and design tokens
   components/            Dashboard views
@@ -123,6 +129,8 @@ The full OpenAPI schema is at `/docs` after sign-in.
 
 - Every setting comes from the environment through `app/config.py`. Add new settings there and document them in `.env.example`.
 - Keep the startup preflight diagnostic only: it logs whether the configured models exist and accept JSON-schema output, and never changes which model is used or stops the boot.
+- `LLM_PROVIDER` is `openai` (default) or `anthropic`; anything else fails at load. The `anthropic` path (`services/claude_llm.py`, imported lazily so the OpenAI path never needs the SDK) keeps the embedder on an OpenAI-compatible endpoint, and its key comes from `LLM_API_KEY` or `ANTHROPIC_API_KEY`, never from `OPENAI_*`. A missing key or embedder is logged as an error, not fatal.
+- The `anthropic` path never sends `temperature`, `top_p`, `top_k`, an assistant prefill, a forced `tool_choice` or a `thinking` block: current Claude models answer 400 to them. Structured output goes through `output_config.format`, and `max_tokens` is never below `CLAUDE_MAX_OUTPUT_TOKENS` because it includes thinking tokens. `app.test_claude_client` pins this.
 - A weak `JWT_SECRET_KEY` (under 32 characters) is logged as an error but does not stop the boot. Keep it that way so a misconfigured deployment is visible rather than down.
 
 ### Dependencies
