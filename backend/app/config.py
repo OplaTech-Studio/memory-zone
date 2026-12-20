@@ -10,6 +10,8 @@ from pydantic import ConfigDict, field_validator
 from pydantic_settings import BaseSettings
 
 _MIN_JWT_SECRET_LEN = 32
+_LLM_PROVIDERS = ("openai", "anthropic")
+_LLM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 class Settings(BaseSettings):
@@ -36,6 +38,23 @@ class Settings(BaseSettings):
     embedder_base_url: str = ""
     embedder_api_key: str = ""
     embedder_model: str = ""
+    # LLM provider: "openai" (any OpenAI-compatible endpoint, the default) or "anthropic"
+    # (Claude through the native Anthropic SDK, app/services/claude_llm.py). The embedder is
+    # OpenAI-compatible in both cases, since Anthropic has no embeddings API.
+    llm_provider: str = "openai"
+    # Only used when LLM_PROVIDER=anthropic. The key falls back from LLM_API_KEY to this; it
+    # never falls back to OPENAI_API_KEY. ANTHROPIC_BASE_URL is optional, for a gateway.
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = ""
+    # Model for graphiti's cheap calls (dedupe, attribute extraction). Empty reuses LLM_MODEL.
+    llm_small_model: str = ""
+    # max_tokens sent to Claude. It covers thinking tokens too, so the 4096 that suits vLLM
+    # would truncate the JSON mid-object.
+    claude_max_output_tokens: int = 16000
+    # Optional output_config.effort: low | medium | high | xhigh | max. Empty sends nothing.
+    llm_effort: str = ""
+    # Opt in to the server-side refusal fallback beta (fallbacks="default"). Off by default.
+    claude_refusal_fallback: bool = False
     # Embedding requests one POST /code/sync keeps in flight (64 chunks each). A 50-file batch
     # is ~1,000 chunks: run one at a time, a 2-3 s embedder round trip adds up to most of a minute.
     code_embed_concurrency: int = 8
@@ -62,6 +81,16 @@ class Settings(BaseSettings):
         return self._endpoint(self.llm_base_url, self.llm_api_key)
 
     @property
+    def anthropic_endpoint(self) -> tuple[str | None, str]:
+        """(base_url, api_key) for the Claude client.
+
+        Deliberately never consults OPENAI_BASE_URL / OPENAI_API_KEY: those are the shared
+        defaults of the OpenAI-compatible embedder and would send an OpenAI key to Anthropic.
+        An empty key is returned as "" so the caller can report the misconfiguration.
+        """
+        return (self.anthropic_base_url or None), (self.llm_api_key or self.anthropic_api_key)
+
+    @property
     def embedder_endpoint(self) -> tuple[str | None, str]:
         return self._endpoint(self.embedder_base_url, self.embedder_api_key)
 
@@ -73,6 +102,22 @@ class Settings(BaseSettings):
         clean = base.rstrip("/")
         url = clean if clean.endswith("/rerank") else f"{clean}/rerank"
         return url, key
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _check_llm_provider(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v not in _LLM_PROVIDERS:
+            raise ValueError(f"LLM_PROVIDER must be one of {', '.join(_LLM_PROVIDERS)}; got {v!r}")
+        return v
+
+    @field_validator("llm_effort")
+    @classmethod
+    def _check_llm_effort(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v and v not in _LLM_EFFORTS:
+            raise ValueError(f"LLM_EFFORT must be empty or one of {', '.join(_LLM_EFFORTS)}; got {v!r}")
+        return v
 
     # ── The single account ────────────────────────────────────────────────
     # The env is the source of truth: the password hash is re-synced from it on every start.
@@ -176,6 +221,13 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+if settings.llm_provider == "anthropic" and not settings.anthropic_endpoint[1]:
+    # Same spirit as the weak JWT secret: be loud, but boot, so the misconfiguration is visible.
+    logging.getLogger(__name__).error(
+        "LLM_PROVIDER=anthropic but no API key is set — set ANTHROPIC_API_KEY (or LLM_API_KEY). "
+        "Every LLM call will fail until then."
+    )
 
 # graphiti reads its LLM concurrency cap from os.environ at import time.
 os.environ.setdefault("SEMAPHORE_LIMIT", str(settings.graphiti_semaphore_limit))
