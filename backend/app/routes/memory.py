@@ -363,8 +363,8 @@ def _check_scope(project_id: str, agent_id: str | None) -> None:
 def _job_state(job_id: str) -> str | None:
     """``running``/``done``/``failed`` from the ledger, ``pending`` if only queued, else None.
 
-    The ledger wins over the queue: a job that failed and was re-queued for another attempt
-    has both, and its ledger row says what is actually happening to it.
+    The ledger wins over the queue: a job that waits for another attempt has both, and its
+    ledger row says what it is waiting for.
     """
     db = SessionLocal()
     try:
@@ -731,7 +731,7 @@ async def _kb_publish(
     """Queue one knowledge-base job. Returns the job id.
 
     The queue is consumed in order, so a document's removal runs before the chunks replacing
-    it. ``cutoff`` is the guarantee — a retried job goes to the back of the queue, and the
+    it. ``cutoff`` is the guarantee — a job that is tried again lets later ones pass, and the
     removal must still only remove the previous version. See _delete_doc.
     """
     job_id = str(uuid4())

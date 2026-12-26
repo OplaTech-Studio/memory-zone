@@ -163,23 +163,32 @@ class DBQueueItem(Base):
     # already running" in SQL, and the API can tell a retried job id is already queued.
     project_id = Column(String, nullable=True, index=True)
     job_id = Column(String, nullable=True, index=True)
+    # So the worker can still take jobs that need no LLM while the quota is used up.
+    kind = Column(String, nullable=True)
+    # A job that waits for its next attempt is left alone until then. NULL = ready.
+    not_before = Column(DateTime, nullable=True)
 
 
 class DBIngestionJob(Base):
     """What happened to one ingestion job. Written by the worker, not by the API.
 
-    It answers ``GET /memory/jobs/{id}``: **no row means "not started yet"**. It is also the
-    idempotency ledger — a job whose row is already terminal is not run again — and it bounds
-    a crash loop: ``attempts`` is incremented before the work starts, so a job that kills the
-    process is abandoned after ``MAX_ATTEMPTS`` restarts instead of looping forever.
+    It answers ``GET /memory/jobs/{id}``: **no row means "not started yet"** while the job is
+    still queued, and "unknown job" otherwise. It is also the idempotency ledger — a job whose
+    row is already terminal is not run again — and it bounds a crash loop: ``attempts`` is
+    incremented before the work starts, so a job that kills the process is abandoned after
+    ``MAX_ATTEMPTS`` restarts instead of looping forever.
     """
 
     __tablename__ = "ingestion_jobs"
 
     id = Column(String, primary_key=True)  # uuid, minted by the API and carried in the message
-    status = Column(String, nullable=False, default="running")  # running | done | failed
+    # running | retrying | waiting for quota | done | failed
+    status = Column(String, nullable=False, default="running")
     attempts = Column(Integer, nullable=False, default=0)
     error = Column(String, nullable=True)
+    # How many parts of a split message are in the graph already, so the next attempt goes on
+    # behind them instead of ingesting them twice.
+    parts_done = Column(Integer, nullable=False, default=0)
     group_id = Column(String, nullable=True)  # compound project:agent scope
     # The saga the job belonged to, which for a knowledge-base chunk names its document.
     saga = Column(String, nullable=True, index=True)
@@ -374,7 +383,7 @@ def init_db() -> None:
     """
     _drop_old_code_tables()
     Base.metadata.create_all(bind=engine)
-    _add_queue_columns()
+    _add_job_columns()
     _add_kb_document_columns()
     _add_code_tree_columns()
 
@@ -404,19 +413,33 @@ def _backup_sqlite(reason: str) -> None:
     logger.info("Backed up %s to %s before %s", path, target, reason)
 
 
-def _add_queue_columns() -> None:
+def _add_job_columns() -> None:
+    """Columns the queue and its ledger gained after their first version."""
     import json
 
     from sqlalchemy import inspect, text
 
-    have = {c["name"] for c in inspect(engine).get_columns("queue")}
-    missing = [c for c in ("project_id", "job_id") if c not in have]
+    wanted = {
+        "queue": {
+            "project_id": "VARCHAR", "job_id": "VARCHAR", "kind": "VARCHAR",
+            "not_before": "DATETIME",
+        },
+        "ingestion_jobs": {"parts_done": "INTEGER NOT NULL DEFAULT 0"},
+    }
+    insp = inspect(engine)
+    missing = [
+        (table, col, ddl)
+        for table, cols in wanted.items()
+        for col, ddl in cols.items()
+        if col not in {c["name"] for c in insp.get_columns(table)}
+    ]
     if not missing:
         return
-    _backup_sqlite(f"adding queue columns {missing}")
+    names = [f"{table}.{col}" for table, col, _ in missing]
+    _backup_sqlite(f"adding {names}")
     with engine.begin() as conn:
-        for col in missing:
-            conn.execute(text(f"ALTER TABLE queue ADD COLUMN {col} VARCHAR"))
+        for table, col, ddl in missing:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
         # Rows queued by the previous version carry the values only inside the payload.
         rows = conn.execute(text("SELECT id, payload FROM queue")).fetchall()
         for row_id, payload in rows:
@@ -425,12 +448,13 @@ def _add_queue_columns() -> None:
             except ValueError:
                 continue
             conn.execute(
-                text("UPDATE queue SET project_id = :p, job_id = :j WHERE id = :i"),
-                {"p": body.get("project_id"), "j": body.get("job_id"), "i": row_id},
+                text("UPDATE queue SET project_id = :p, job_id = :j, kind = :k WHERE id = :i"),
+                {"p": body.get("project_id"), "j": body.get("job_id"), "k": body.get("kind"),
+                 "i": row_id},
             )
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_project_id ON queue (project_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_job_id ON queue (job_id)"))
-    logger.info("Added queue columns %s", missing)
+    logger.info("Added columns %s", names)
 
 
 def _add_kb_document_columns() -> None:

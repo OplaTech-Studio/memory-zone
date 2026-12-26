@@ -7,8 +7,9 @@ than losing it; the ``attempts`` count in ``ingestion_jobs`` bounds that loop.
 
 Within a project, rows are consumed in insertion order and never two at a time, which keeps a
 project's jobs ordered: a knowledge-base document's removal lands before the chunks replacing
-it. Different projects run concurrently (see INGEST_CONCURRENCY in app/worker.py), so one
-project's long document does not hold up another project's memory.
+it. A job that failed keeps its row and its place, but is left alone until ``not_before``; the
+jobs behind it go ahead meanwhile. Different projects run concurrently (see INGEST_CONCURRENCY
+in app/worker.py), so one project's long document does not hold up another project's memory.
 """
 
 import asyncio
@@ -17,7 +18,7 @@ import json
 import logging
 import threading
 
-from app.models.database import DBQueueItem, SessionLocal
+from app.models.database import DBQueueItem, SessionLocal, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,8 @@ def topic_for(kind: str) -> str:
 
 
 def encode(payload: dict) -> str:
-    """JSON, with every datetime converted — a retry re-encodes a payload ``decode`` already
-    turned back into datetimes."""
+    """JSON, with every datetime converted — ``postpone`` re-encodes a payload ``decode``
+    already turned back into datetimes."""
     return json.dumps(
         {k: v.isoformat() if isinstance(v, datetime.datetime) else v for k, v in payload.items()}
     )
@@ -46,7 +47,7 @@ def encode(payload: dict) -> str:
 
 def decode(raw: str) -> dict:
     body = json.loads(raw)
-    for key in ("reference_time", "produced_at"):
+    for key in ("reference_time", "produced_at", "waiting_since"):
         if body.get(key):
             body[key] = datetime.datetime.fromisoformat(body[key])
     return body
@@ -63,6 +64,7 @@ def enqueue(payload: dict) -> None:
                 payload=encode(payload),
                 project_id=payload.get("project_id"),
                 job_id=payload.get("job_id"),
+                kind=payload["kind"],
             )
         )
         db.commit()
@@ -83,15 +85,26 @@ def next_item(
     topic: str,
     busy_projects: frozenset[str] = frozenset(),
     running_ids: frozenset[int] = frozenset(),
+    llm: bool = True,
+    probe: bool = False,
 ) -> tuple[int, dict] | None:
-    """The oldest job on ``topic`` whose project is not in ``busy_projects`` and that is not
-    already running, or None. Skipping a busy project's rows, rather than taking a later row of
-    it, is what keeps each project's jobs in order. An undecodable row is dropped and logged —
-    it can never become readable, and leaving it would block the topic forever."""
+    """The oldest job on ``topic`` that is due, whose project is not in ``busy_projects`` and
+    that is not already running, or None. Skipping a busy project's rows, rather than taking a
+    later row of it, is what keeps each project's jobs in order. An undecodable row is dropped
+    and logged — it can never become readable, and leaving it would block the topic forever.
+
+    ``llm=False`` takes only jobs that make no LLM call. ``probe=True`` prefers the job that
+    was not tried for the longest time, so that a job the provider refuses for its own sake is
+    not the only one ever tried."""
     db = SessionLocal()
     try:
         while True:
-            query = db.query(DBQueueItem).filter(DBQueueItem.topic == topic)
+            query = db.query(DBQueueItem).filter(
+                DBQueueItem.topic == topic,
+                (DBQueueItem.not_before.is_(None)) | (DBQueueItem.not_before <= utcnow()),
+            )
+            if not llm:
+                query = query.filter(DBQueueItem.kind == KB_DELETE)
             if busy_projects:
                 query = query.filter(
                     (DBQueueItem.project_id.is_(None))
@@ -99,6 +112,10 @@ def next_item(
                 )
             if running_ids:
                 query = query.filter(DBQueueItem.id.notin_(running_ids))
+            if probe:
+                query = query.order_by(
+                    DBQueueItem.not_before.is_not(None), DBQueueItem.not_before
+                )
             row = query.order_by(DBQueueItem.id).first()
             if row is None:
                 return None
@@ -118,6 +135,19 @@ def is_queued(job_id: str) -> bool:
         return (
             db.query(DBQueueItem.id).filter(DBQueueItem.job_id == job_id).first() is not None
         )
+    finally:
+        db.close()
+
+
+def postpone(item_id: int, payload: dict) -> None:
+    """Keep the job queued, untouched until ``payload["not_before"]`` (naive UTC). In place, so
+    the job keeps its position and a crash can neither lose nor double it."""
+    db = SessionLocal()
+    try:
+        db.query(DBQueueItem).filter(DBQueueItem.id == item_id).update(
+            {"payload": encode(payload), "not_before": payload["not_before"]}
+        )
+        db.commit()
     finally:
         db.close()
 

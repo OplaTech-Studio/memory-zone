@@ -88,6 +88,7 @@ frontend/src/
 
 - Memory is partitioned by `group_id`; code by `(repo_key, tree_id)`. Never write a mutation query that crosses them: flushing a project's memory must leave its code chunks alone, and deleting a checkout must leave facts alone. Cross-links between facts and code symbols/files are resolved dynamically at read time (`repo_key == project_id`).
 - Jobs of one project run one at a time, in order; different projects run in parallel up to `INGEST_CONCURRENCY`. `app.test_concurrency` pins this.
+- A failed job stays queued and is tried again after a pause, three attempts in all; the jobs behind it go ahead meanwhile. A provider answering 429 or 402 costs no attempt: the job reads `waiting for quota`, one probe at a time is sent with pauses growing to an hour, and the job is given up after 14 days. Only the worker may write a terminal state, because it refuses to run a job that has one. `app.test_queue` pins this.
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change.
 - `get_context` must never shorten its answer silently. When it drops items to fit `max_tokens` it appends `[Shortened to fit max_tokens=...: N facts withheld]` so the agent can ask again with a larger budget.

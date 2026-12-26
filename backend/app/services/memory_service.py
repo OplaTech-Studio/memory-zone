@@ -39,6 +39,31 @@ def _add_project_tokens(project_id: str, input_delta: int, output_delta: int) ->
         db.close()
 
 
+def _parts_done(job_id: str | None) -> int:
+    """How many parts of the job's message an earlier attempt already put into the graph."""
+    from app.models.database import DBIngestionJob, SessionLocal
+
+    db = SessionLocal()
+    try:
+        job = db.get(DBIngestionJob, job_id) if job_id else None
+        return job.parts_done if job else 0
+    finally:
+        db.close()
+
+
+def _save_parts_done(job_id: str | None, parts_done: int) -> None:
+    from app.models.database import DBIngestionJob, SessionLocal
+
+    db = SessionLocal()
+    try:
+        db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).update(
+            {"parts_done": parts_done}
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
 def _set_job_status(job_id: str | None, status: str, error: str | None = None) -> None:
     """Update an ingestion job row in its own session (safe from a background task)."""
     if not job_id:
@@ -81,8 +106,9 @@ async def ingest_and_auto_process(
     ``previous_episode_uuids=[]`` disables graphiti's own context window, and that is the fix
     for facts bleeding between unrelated memories — see the comment at the call site.
 
-    Updates the ``ingestion_jobs`` row (if ``job_id`` given) to ``done``/``failed`` so callers
-    can poll ``GET /memory/jobs/{id}``. Intended to be scheduled via ``BackgroundTasks.add_task``.
+    Updates the ``ingestion_jobs`` row (if ``job_id`` given) to ``done``. A failure is raised and
+    leaves the row open: whether the job is tried again is the worker's decision, and it refuses
+    a job whose row is already terminal.
     """
     try:
         selected_saga = saga_name or "default_saga"
@@ -134,8 +160,11 @@ async def ingest_and_auto_process(
         usage = [0, 0]
         usage_token = job_token_usage.set(usage)
         touched: list[str] = []
+        already_done = await asyncio.to_thread(_parts_done, job_id)
         try:
             for index, part in enumerate(parts, start=1):
+                if index <= already_done:
+                    continue
                 result = await graphiti.add_episode(
                     # agent_id is optional; without one the episode is simply attributed to the
                     # user, rather than reading "Message from None".
@@ -172,6 +201,8 @@ async def ingest_and_auto_process(
                 )
                 # resolved + invalidated edges: everything this episode added or retired.
                 touched.extend(e.uuid for e in result.edges)
+                if len(parts) > 1:
+                    await asyncio.to_thread(_save_parts_done, job_id, index)
         finally:
             job_token_usage.reset(usage_token)
             # Logged even when a later part failed: the parts before it are in the graph.
@@ -179,16 +210,12 @@ async def ingest_and_auto_process(
         _add_project_tokens(project_id, usage[0], usage[1])
         _set_job_status(job_id, "done")
         logger.info("Ingestion done", extra={"job_id": job_id, "group_id": group_id})
-    except Exception as e:
+    except Exception:
         logger.exception(
             "Background ingestion failed", extra={"job_id": job_id, "group_id": group_id}
         )
-        _set_job_status(job_id, "failed", str(e))
         # Re-raise so the worker sees the failure. Swallowing it here meant the worker's job
         # task returned normally, the job counted as successful, and the queue row — the only
-        # copy of the caller's message — was deleted rather than dead-lettered. Every
-        # ingestion error therefore destroyed the thing it failed to ingest, which is exactly
-        # what dead-lettering exists to prevent. The status written just above is not
-        # redundant: it is what GET /memory/jobs/{id} answers if this ever runs outside the
-        # worker.
+        # copy of the caller's message — was deleted. The ledger is not written here: a row
+        # marked "failed" is terminal, so the worker would refuse the next attempt.
         raise

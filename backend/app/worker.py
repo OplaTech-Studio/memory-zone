@@ -6,10 +6,14 @@ runs graphiti's label propagation — synchronous Python — for minutes; on the
 freeze the dashboard for that long. In a thread the interpreter still switches back to the API
 every few milliseconds. Ingest gets its own thread so it never waits behind a rebuild.
 
-A job's queue row is deleted only after the job reached a conclusion (done, failed, or
-re-queued for another attempt), so a crash or restart mid-job runs it again on the next start.
-``_claim`` bounds that: ``attempts`` lives in the ``ingestion_jobs`` ledger and is incremented
-before the work, so a job that kills the process is abandoned after ``MAX_ATTEMPTS`` tries.
+A job's queue row is deleted only after the job reached a conclusion (done or failed), so a
+crash or restart mid-job runs it again on the next start. ``_claim`` bounds that: ``attempts``
+lives in the ``ingestion_jobs`` ledger and is incremented before the work, so a job that kills
+the process is abandoned after ``MAX_ATTEMPTS`` tries.
+
+A failed attempt leaves the row in the queue with a time before which it is not tried again.
+A provider that answers "rate limit" or "quota used up" costs the job no attempt: it waits, for
+up to ``QUOTA_PATIENCE``, and ``_QuotaGate`` holds the other LLM jobs back meanwhile.
 """
 
 import asyncio
@@ -19,18 +23,27 @@ import logging
 import threading
 import time
 
+from graphiti_core.llm_client.errors import RateLimitError
+
 from app.config import settings
-from app.models.database import DBIngestionJob, DBProject, SessionLocal
+from app.models.database import (
+    DBIngestionJob,
+    DBKbDocument,
+    DBProject,
+    SessionLocal,
+    utcnow,
+)
 from app.services.fact_log import alog_edges, episode_edge_candidates
 from app.services.graphiti_service import init_graphiti
+from app.services.kb import doc_id_of, is_doc_saga
 from app.services.memory_service import ingest_and_auto_process
 from app.services.queue import (
     COMMUNITIES,
     INGEST,
     KB_DELETE,
     delete_item,
-    enqueue,
     next_item,
+    postpone,
     wake,
 )
 
@@ -38,6 +51,14 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
 TERMINAL = ("done", "failed")
+WAITING_FOR_QUOTA = "waiting for quota"
+
+# Seconds before the second and the third attempt.
+RETRY_PAUSES = (60, 300)
+# While the provider refuses for quota: the first pause, doubled each time up to the longest.
+QUOTA_PAUSE_SECONDS = 60
+QUOTA_PAUSE_MAX_SECONDS = 3600
+QUOTA_PATIENCE = datetime.timedelta(days=14)
 
 _shutdown = threading.Event()
 
@@ -73,7 +94,7 @@ def _claim(payload: dict) -> tuple[bool, int]:
         if job.status in TERMINAL:
             return False, job.attempts
         job.attempts += 1
-        job.status = "running"
+        job.status, job.error = "running", None
         db.commit()
         return True, job.attempts
     except Exception:
@@ -104,12 +125,30 @@ def _finish(job_id: str, status: str, error: str | None = None) -> None:
         db.close()
 
 
+def _keep_open(job_id: str, status: str, error: str, *, count_attempt: bool = True) -> None:
+    """Record why the last attempt failed on a job that will be tried again."""
+    db = SessionLocal()
+    try:
+        job = db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).first()
+        if job is not None:
+            job.status, job.error = status, error
+            if not count_attempt:
+                job.attempts -= 1
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to record a waiting job", extra={"job_id": job_id})
+    finally:
+        db.close()
+
+
 def _is_stale(payload: dict) -> str | None:
     """Why this job must not be applied, or None to go ahead.
 
     The project was flushed after the job was queued (applying it would refill the graph that
     was just cleared), or the project no longer exists (the episode would land in the graph of
-    whoever next creates a project with that id).
+    whoever next creates a project with that id), or the job is a chunk of a document that was
+    replaced or deleted while it waited (its removal has run already and would not run again).
     """
     produced_at = payload.get("produced_at")
     db = SessionLocal()
@@ -117,14 +156,19 @@ def _is_stale(payload: dict) -> str | None:
         project = db.query(DBProject).filter(DBProject.id == payload["project_id"]).first()
         if project is None:
             return "project no longer exists"
-        flushed = project.memory_flushed_at
-        if flushed is None or produced_at is None:
+        if produced_at is None:
             return None
         # Naive UTC on the column, aware on the payload. Compare in one frame.
         if produced_at.tzinfo is not None:
             produced_at = produced_at.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-        if produced_at < flushed:
+        flushed = project.memory_flushed_at
+        if flushed is not None and produced_at < flushed:
             return f"project memory was flushed at {flushed.isoformat()}, after this was queued"
+        saga = payload.get("saga")
+        if payload.get("kind") == INGEST and saga and is_doc_saga(saga):
+            doc = db.get(DBKbDocument, (payload["project_id"], doc_id_of(saga)))
+            if doc is None or produced_at < (doc.updated_at or doc.created_at):
+                return "the document was replaced or deleted after this was queued"
         return None
     except Exception:
         logger.exception("Staleness check failed", extra={"job_id": payload["job_id"]})
@@ -263,17 +307,79 @@ async def _run_job(graphiti, payload: dict) -> None:
         payload["saga"],
         payload["username"],
         payload["role"],
-        payload.get("reference_time"),
+        # When it was sent, not when it is ingested: a job can wait for days.
+        payload.get("reference_time") or payload.get("produced_at"),
         payload["job_id"],
     )
+
+
+# ── Failures ────────────────────────────────────────────────────────────────────────────
+
+
+def _quota_error(exc: BaseException) -> BaseException | None:
+    """The provider's own "rate limit" or "quota used up" answer behind ``exc``, or None.
+
+    graphiti replaces it with a RateLimitError of a fixed text and keeps the original as the
+    cause, so the last match in the chain is the one that carries the provider's message. 402
+    is what some providers answer when the balance is spent.
+    """
+    found = None
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, RateLimitError) or getattr(cur, "status_code", None) in (402, 429):
+            found = cur
+        cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+    return found
+
+
+def _error_text(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    cause = exc.__cause__
+    return f"{text} (caused by {type(cause).__name__}: {cause})" if cause else text
+
+
+def _quota_pause(times: int) -> datetime.timedelta:
+    """How long to wait after the provider refused ``times`` times in a row."""
+    # The exponent is capped only to keep the number small; the pause stops growing long before.
+    seconds = QUOTA_PAUSE_SECONDS * 2 ** min(times - 1, 16)
+    return datetime.timedelta(seconds=min(seconds, QUOTA_PAUSE_MAX_SECONDS))
+
+
+class _QuotaGate:
+    """Holds a topic's LLM jobs back while the provider's quota is used up.
+
+    All jobs share one provider, so when one is refused the others would be too, and trying
+    each would only burn a request per job. After a pause one job is let through as a probe;
+    the gate opens when it succeeds and closes for longer when it is refused as well.
+    """
+
+    def __init__(self) -> None:
+        self.refused = 0  # times in a row
+        self.closed_until = datetime.datetime.min
+
+    @property
+    def closed(self) -> bool:
+        return utcnow() < self.closed_until
+
+    def record(self, kind: str, outcome: str) -> None:
+        if outcome == WAITING_FOR_QUOTA:
+            # A job that was already running when another one closed the gate says nothing new.
+            if not self.closed:
+                self.refused += 1
+                self.closed_until = utcnow() + _quota_pause(self.refused)
+        elif outcome == "ok" and kind != KB_DELETE:
+            self.refused, self.closed_until = 0, datetime.datetime.min
 
 
 # ── One job ─────────────────────────────────────────────────────────────────────────────
 
 
 async def handle_message(graphiti, payload: dict) -> str:
-    """Run one job to a conclusion. Returns the outcome. Never raises: every path has already
-    recorded the result or re-queued the job, so the caller deletes the row either way."""
+    """Run one attempt of a job. Returns the outcome. Never raises: every path has already
+    recorded the result. After "retrying" and ``WAITING_FOR_QUOTA`` the payload carries
+    ``not_before`` and the caller postpones the row; after every other outcome it deletes it."""
     job_id, kind = payload["job_id"], payload["kind"]
 
     if reason := await asyncio.to_thread(_is_stale, payload):
@@ -332,13 +438,24 @@ async def handle_message(graphiti, payload: dict) -> str:
         outcome = "failed"
     except Exception as e:
         logger.exception("Job failed", extra={"job_id": job_id, "kind": kind})
-        if attempts < MAX_ATTEMPTS:
-            # Back of the line rather than retried in place, so one poison job cannot stall the
-            # queue. The ledger row stays non-terminal or _claim would refuse the retry.
-            await asyncio.to_thread(enqueue, payload)
+        now = utcnow()
+        quota = _quota_error(e)
+        # The ledger row stays non-terminal in the first two cases, or _claim would refuse the
+        # next attempt. The jobs behind this one go ahead meanwhile, so one poison job cannot
+        # stall the queue.
+        if quota and now - payload.setdefault("waiting_since", now) < QUOTA_PATIENCE:
+            payload["quota_waits"] = payload.get("quota_waits", 0) + 1
+            payload["not_before"] = now + _quota_pause(payload["quota_waits"])
+            await asyncio.to_thread(
+                _keep_open, job_id, WAITING_FOR_QUOTA, str(quota), count_attempt=False
+            )
+            outcome = WAITING_FOR_QUOTA
+        elif not quota and attempts < MAX_ATTEMPTS:
+            payload["not_before"] = now + datetime.timedelta(seconds=RETRY_PAUSES[attempts - 1])
+            await asyncio.to_thread(_keep_open, job_id, "retrying", _error_text(e))
             outcome = "retrying"
         else:
-            await asyncio.to_thread(_finish, job_id, "failed", f"{type(e).__name__}: {e}")
+            await asyncio.to_thread(_finish, job_id, "failed", _error_text(e))
             outcome = "failed"
     finally:
         reporter.cancel()
@@ -366,30 +483,39 @@ def _concurrency(topic: str) -> int:
 
 async def _run(topic: str) -> None:
     """Drain ``topic`` with up to ``_concurrency(topic)`` jobs in flight, never two of the
-    same project at once."""
+    same project at once, and no more than one LLM job while the quota is in doubt."""
     # The API already ran preflight and built the indices; a second pass would only repeat
     # the same LLM probe.
     graphiti = await init_graphiti(checks=False)
     limit = _concurrency(topic)
     logger.info("Worker ready: topic=%s concurrency=%d", topic, limit)
-    running: dict[asyncio.Task, tuple[int, str | None]] = {}
+    running: dict[asyncio.Task, tuple[int, str | None, str]] = {}
+    gate = _QuotaGate()
 
-    async def run_one(item_id: int, payload: dict) -> None:
-        await handle_message(graphiti, payload)
-        await asyncio.to_thread(delete_item, item_id)
+    async def run_one(item_id: int, payload: dict) -> str:
+        outcome = await handle_message(graphiti, payload)
+        if outcome in ("retrying", WAITING_FOR_QUOTA):
+            await asyncio.to_thread(postpone, item_id, payload)
+        else:
+            await asyncio.to_thread(delete_item, item_id)
+        return outcome
 
     try:
         while not _shutdown.is_set():
             wake[topic].clear()
             while len(running) < limit:
-                busy = frozenset(p for _, p in running.values() if p)
-                ids = frozenset(i for i, _ in running.values())
-                item = await asyncio.to_thread(next_item, topic, busy, ids)
+                busy = frozenset(p for _, p, _ in running.values() if p)
+                ids = frozenset(i for i, _, _ in running.values())
+                probe = gate.refused > 0
+                llm = not gate.closed and not (
+                    probe and any(kind != KB_DELETE for _, _, kind in running.values())
+                )
+                item = await asyncio.to_thread(next_item, topic, busy, ids, llm, probe)
                 if item is None:
                     break
                 item_id, payload = item
                 task = asyncio.create_task(run_one(item_id, payload))
-                running[task] = (item_id, payload.get("project_id"))
+                running[task] = (item_id, payload.get("project_id"), payload["kind"])
             if running:
                 # Wake when a slot frees up, or poll for new work every 2s while all slots are
                 # not yet full (an insert also sets the event, but this loop cannot await a
@@ -398,12 +524,14 @@ async def _run(topic: str) -> None:
                     running, timeout=2.0, return_when=asyncio.FIRST_COMPLETED
                 )
                 for task in done:
-                    running.pop(task)
+                    _, _, kind = running.pop(task)
                     if task.exception() is not None:
                         logger.error(
                             "Job runner crashed", exc_info=task.exception(),
                             extra={"topic": topic},
                         )
+                    else:
+                        gate.record(kind, task.result())
             else:
                 await asyncio.to_thread(wake[topic].wait, 2.0)
         # Shutting down: let jobs already started finish (or be abandoned with the process at

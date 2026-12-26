@@ -8,7 +8,7 @@ Pins:
    the same event loop (there is no global lock to serialise them any more), and the edges
    each episode produced are logged for the fact feed.
 3. A caller-chosen ``job_id`` sent twice queues the message once.
-4. Upgrading a database from before the queue had project_id/job_id columns adds and
+4. Upgrading a database from before the queue and the ledger had their later columns adds and
    backfills them, after copying the file aside.
 
 No graphiti, no Neo4j, no LLM.
@@ -177,8 +177,14 @@ def check_queue_migration() -> None:
         )
         conn.execute(
             "INSERT INTO queue (topic, payload) VALUES (?, ?)",
-            ("ingest", json.dumps({"job_id": "old-job", "project_id": "p-old"})),
+            ("ingest", json.dumps({"job_id": "old-job", "project_id": "p-old", "kind": "ingest"})),
         )
+        conn.execute(
+            "CREATE TABLE ingestion_jobs (id VARCHAR PRIMARY KEY, status VARCHAR NOT NULL, "
+            "attempts INTEGER NOT NULL, error VARCHAR, group_id VARCHAR, saga VARCHAR, "
+            "created_at DATETIME)"
+        )
+        conn.execute("INSERT INTO ingestion_jobs (id, status, attempts) VALUES ('done-job', 'done', 1)")
     for old in glob.glob(f"{DB_PATH}.bak-*"):
         os.remove(old)
 
@@ -187,15 +193,18 @@ def check_queue_migration() -> None:
 
     with sqlite3.connect(DB_PATH) as conn:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
-        row = conn.execute("SELECT project_id, job_id FROM queue").fetchone()
-    assert {"project_id", "job_id"} <= cols, cols
-    assert row == ("p-old", "old-job"), row
+        row = conn.execute("SELECT project_id, job_id, kind, not_before FROM queue").fetchone()
+        job_cols = {r[1] for r in conn.execute("PRAGMA table_info(ingestion_jobs)")}
+        job = conn.execute("SELECT id, parts_done FROM ingestion_jobs").fetchone()
+    assert {"project_id", "job_id", "kind", "not_before"} <= cols, cols
+    assert row == ("p-old", "old-job", "ingest", None), row
+    assert "parts_done" in job_cols and job == ("done-job", 0), (job_cols, job)
     backups = glob.glob(f"{DB_PATH}.bak-*")
     assert len(backups) == 1, backups
     with sqlite3.connect(backups[0]) as conn:
         old_cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
     assert "project_id" not in old_cols, "the backup must be the pre-migration file"
-    print("4 OK  old queue rows gain project_id/job_id, after one backup of the file")
+    print("4 OK  old queue and ledger rows gain the new columns, after one backup of the file")
 
 
 if __name__ == "__main__":
