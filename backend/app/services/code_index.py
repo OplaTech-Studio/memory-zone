@@ -50,6 +50,11 @@ VECTOR_RRF_WEIGHT = 1.15
 MAX_EMBED_INPUT_CHARS = 8192
 EMBED_BATCH_SIZE = 64
 EMBED_TIMEOUT_SECONDS = 60.0
+EMBED_BATCH_MIN = 4
+# How many chunks are embedded at once. An embedder on a small machine answers one batch
+# after the other, so a full set of batches can outlast the timeout, and the same sync would
+# fail for ever: a timeout halves it, and quick answers bring it back.
+_embed_batch = EMBED_BATCH_SIZE
 MAX_SEARCH_LIMIT = 20
 MAX_PATH_BYTES = 1024
 # Rows per Neo4j write transaction, and paths per IN list / UNWIND (SQLite allows 32766 bound
@@ -676,15 +681,25 @@ async def _vectors_for(
     failed = False
 
     async def embed(part: list[str]) -> None:
+        global _embed_batch
         nonlocal failed
         async with sem:
             if failed:
                 return
+            started = time.monotonic()
             try:
                 vecs = await asyncio.wait_for(
                     graphiti.embedder.create_batch([texts[sha] for sha in part]),
                     timeout=EMBED_TIMEOUT_SECONDS,
                 )
+            except asyncio.TimeoutError:
+                failed = True
+                if len(part) > EMBED_BATCH_MIN:
+                    _embed_batch = min(_embed_batch, max(EMBED_BATCH_MIN, len(part) // 2))
+                logger.warning("The embedder took over %.0f s for %d chunks; the rest of this sync "
+                               "stays pending, and the next one embeds %d at once",
+                               EMBED_TIMEOUT_SECONDS, len(part), _embed_batch)
+                return
             except Exception:
                 failed = True
                 logger.warning("Code chunk embedding failed; the rest of this sync stays pending",
@@ -694,11 +709,13 @@ async def _vectors_for(
                 failed = True
                 logger.warning("Embedder returned %d vectors for %d inputs", len(vecs), len(part))
                 return
+            if time.monotonic() - started < EMBED_TIMEOUT_SECONDS / 8:
+                _embed_batch = min(EMBED_BATCH_SIZE, max(_embed_batch, 2 * len(part)))
             for sha, vec in zip(part, vecs):
                 if vec:
                     found[sha] = [float(x) for x in vec]
 
-    await asyncio.gather(*(embed(part) for part in _batched(missing, EMBED_BATCH_SIZE)))
+    await asyncio.gather(*(embed(part) for part in _batched(missing, _embed_batch)))
     if dim := next((len(found[sha]) for sha in missing if sha in found), 0):
         try:
             await _ensure_vector_index(driver, dim)

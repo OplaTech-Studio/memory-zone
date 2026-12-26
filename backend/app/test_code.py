@@ -741,6 +741,35 @@ def check_embedding_batches_run_concurrently() -> None:
           f"{settings.code_embed_concurrency} at a time ({elapsed:.2f}s)")
 
 
+def check_slow_embedder_gets_smaller_batches() -> None:
+    _reset()
+
+    class OneByOne(FakeEmbedder):
+        """Embeds a chunk after the other, whoever asks, as a model on a small machine does."""
+
+        async def create_batch(self, texts):
+            self.lock = getattr(self, "lock", None) or asyncio.Lock()
+            async with self.lock:
+                await asyncio.sleep(0.002 * len(texts))
+            return await super().create_batch(texts)
+
+    timeout, code_index.EMBED_TIMEOUT_SECONDS = code_index.EMBED_TIMEOUT_SECONDS, 0.3
+    try:
+        f = _file("big.go", "func Big() {}", n_chunks=code_index.EMBED_BATCH_SIZE * 16)
+        g = _graphiti(embedder=OneByOne())
+        rounds = 0
+        while not _sync(g, [f])["in_sync"]:
+            g.embedder.lock = None  # belongs to the loop of the last sync
+            rounds += 1
+            assert rounds < 12, f"never done, {code_index._embed_batch} at once"
+        assert rounds > 0 and code_index._embed_batch < code_index.EMBED_BATCH_SIZE, rounds
+        print(f"OK  a slow embedder gets {code_index._embed_batch} chunks at once and is done "
+              f"after {rounds + 1} syncs")
+    finally:
+        code_index.EMBED_TIMEOUT_SECONDS = timeout
+        code_index._embed_batch = code_index.EMBED_BATCH_SIZE
+
+
 def check_list_repos_and_files() -> None:
     _reset()
     driver, emb = FakeNeo4j(), FakeEmbedder()
@@ -825,6 +854,7 @@ def main() -> None:
     check_routes()
     check_project_delete_removes_code()
     check_code_sync_creates_project()
+    check_slow_embedder_gets_smaller_batches()
     check_embedding_batches_run_concurrently()
     check_list_repos_and_files()
     check_scoped_vector_starvation_rescue()
