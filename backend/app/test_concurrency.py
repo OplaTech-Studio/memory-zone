@@ -195,10 +195,10 @@ def check_queue_migration() -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
         row = conn.execute("SELECT project_id, job_id, kind, not_before FROM queue").fetchone()
         job_cols = {r[1] for r in conn.execute("PRAGMA table_info(ingestion_jobs)")}
-        job = conn.execute("SELECT id, parts_done FROM ingestion_jobs").fetchone()
+        job = conn.execute("SELECT id, parts_done, edges FROM ingestion_jobs").fetchone()
     assert {"project_id", "job_id", "kind", "not_before"} <= cols, cols
     assert row == ("p-old", "old-job", "ingest", None), row
-    assert "parts_done" in job_cols and job == ("done-job", 0), (job_cols, job)
+    assert "parts_done" in job_cols and job == ("done-job", 0, None), (job_cols, job)
     backups = glob.glob(f"{DB_PATH}.bak-*")
     assert len(backups) == 1, backups
     with sqlite3.connect(backups[0]) as conn:

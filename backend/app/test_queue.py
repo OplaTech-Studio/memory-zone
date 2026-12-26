@@ -11,6 +11,7 @@ No Neo4j, no LLM; graphiti's add_episode is faked, the ingestion around it is re
 
 import asyncio
 import datetime
+import json
 import os
 import tempfile
 import time
@@ -61,6 +62,14 @@ def _status(job_id):
     try:
         job = db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).first()
         return job and (job.status, job.attempts)
+    finally:
+        db.close()
+
+
+def _edges(job_id):
+    db = SessionLocal()
+    try:
+        return json.loads(db.get(DBIngestionJob, job_id).edges)
     finally:
         db.close()
 
@@ -183,6 +192,7 @@ def check_split_message_resumes():
     _set_clock(start + datetime.timedelta(minutes=1))
     _drain(INGEST, g)
     assert _status("long")[0] == "done"
+    assert _edges("long") == ["edge-1", "edge-2", "edge-4", "edge-5"], _edges("long")
     assert g.bodies[2] == g.bodies[3] and len(set(g.bodies)) == len(g.bodies) - 1, (
         "a part that was in the graph already was ingested again"
     )

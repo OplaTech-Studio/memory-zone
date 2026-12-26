@@ -189,6 +189,9 @@ class DBIngestionJob(Base):
     # How many parts of a split message are in the graph already, so the next attempt goes on
     # behind them instead of ingesting them twice.
     parts_done = Column(Integer, nullable=False, default=0)
+    # JSON list of the uuids of the facts the job created or changed. NULL = not recorded: the
+    # job extracts no facts, or it ran before this column existed.
+    edges = Column(Text, nullable=True)
     group_id = Column(String, nullable=True)  # compound project:agent scope
     # The saga the job belonged to, which for a knowledge-base chunk names its document.
     saga = Column(String, nullable=True, index=True)
@@ -424,7 +427,7 @@ def _add_job_columns() -> None:
             "project_id": "VARCHAR", "job_id": "VARCHAR", "kind": "VARCHAR",
             "not_before": "DATETIME",
         },
-        "ingestion_jobs": {"parts_done": "INTEGER NOT NULL DEFAULT 0"},
+        "ingestion_jobs": {"parts_done": "INTEGER NOT NULL DEFAULT 0", "edges": "TEXT"},
     }
     insp = inspect(engine)
     missing = [

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import json
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -384,7 +385,7 @@ async def add_memory(
     """Queue an episode for ingestion. Returns immediately with a job id to poll.
 
     Writes only the queue row; the worker writes the job's ledger row when it starts, so
-    ``GET /memory/jobs/{id}`` reads "no row" as "not started yet".
+    ``GET /memory/jobs/{id}`` reads "queued, but no row" as "not started yet".
     """
     _check_scope(req.project_id, req.agent_id)
 
@@ -433,16 +434,30 @@ def get_ingestion_job(
     api_user: DBUser = Depends(verify_caller),
     db: Session = Depends(get_db),
 ):
-    """Poll the status of a queued ingestion (pending | done | failed).
+    """Poll the status of a queued ingestion.
 
-    A missing row is ``pending``, not 404: the worker writes the row when it starts the job,
-    so "no row" means still queued — or a job id that was never issued.
+    ``state`` is ``pending``, ``running``, ``retrying`` (an attempt failed, the next one comes
+    after a pause), ``waiting for quota`` (the model provider refuses at the moment), ``done``
+    or ``failed``. ``error`` says why in the three states after a failure. 404 when the server
+    knows nothing of the job: it was never queued here, or its project was flushed.
+
+    Once the job is finished, ``edges`` lists the uuids of the facts it created or changed. An
+    empty list means that nothing in the message was kept as a fact; null means that this was
+    not recorded (removals, community rebuilds and jobs older than this field).
     """
+    # Read before the ledger: a job that finishes between the two reads is then still found.
+    queued = is_queued(job_id)
     job = db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).first()
     if job is None:
+        # The worker writes the row when it starts the job, so a queued job may have none yet.
+        if not queued:
+            raise HTTPException(status_code=404, detail=f"No job {job_id!r}")
         return {
             "status": "success",
-            "job": {"id": job_id, "state": "pending", "error": None, "created_at": None},
+            "job": {
+                "id": job_id, "state": "pending", "error": None, "created_at": None,
+                "edges": None,
+            },
         }
     return {
         "status": "success",
@@ -451,6 +466,10 @@ def get_ingestion_job(
             "state": job.status,
             "error": job.error,
             "created_at": job.created_at.isoformat() if job.created_at else None,
+            "edges": (
+                json.loads(job.edges)
+                if job.edges is not None and job.status in ("done", "failed") else None
+            ),
         },
     }
 

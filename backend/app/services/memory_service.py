@@ -1,6 +1,7 @@
 """Background task logic for memory ingestion and auto-processing."""
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -39,25 +40,26 @@ def _add_project_tokens(project_id: str, input_delta: int, output_delta: int) ->
         db.close()
 
 
-def _parts_done(job_id: str | None) -> int:
-    """How many parts of the job's message an earlier attempt already put into the graph."""
+def _load_progress(job_id: str | None) -> tuple[int, list[str]]:
+    """How many parts of the job's message earlier attempts put into the graph, and the edges
+    they created or changed."""
     from app.models.database import DBIngestionJob, SessionLocal
 
     db = SessionLocal()
     try:
         job = db.get(DBIngestionJob, job_id) if job_id else None
-        return job.parts_done if job else 0
+        return (job.parts_done, json.loads(job.edges or "[]")) if job else (0, [])
     finally:
         db.close()
 
 
-def _save_parts_done(job_id: str | None, parts_done: int) -> None:
+def _save_progress(job_id: str | None, parts_done: int, edges: list[str]) -> None:
     from app.models.database import DBIngestionJob, SessionLocal
 
     db = SessionLocal()
     try:
         db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).update(
-            {"parts_done": parts_done}
+            {"parts_done": parts_done, "edges": json.dumps(edges)}
         )
         db.commit()
     finally:
@@ -160,7 +162,7 @@ async def ingest_and_auto_process(
         usage = [0, 0]
         usage_token = job_token_usage.set(usage)
         touched: list[str] = []
-        already_done = await asyncio.to_thread(_parts_done, job_id)
+        already_done, edges = await asyncio.to_thread(_load_progress, job_id)
         try:
             for index, part in enumerate(parts, start=1):
                 if index <= already_done:
@@ -201,8 +203,9 @@ async def ingest_and_auto_process(
                 )
                 # resolved + invalidated edges: everything this episode added or retired.
                 touched.extend(e.uuid for e in result.edges)
-                if len(parts) > 1:
-                    await asyncio.to_thread(_save_parts_done, job_id, index)
+                await asyncio.to_thread(
+                    _save_progress, job_id, index, list(dict.fromkeys(edges + touched))
+                )
         finally:
             job_token_usage.reset(usage_token)
             # Logged even when a later part failed: the parts before it are in the graph.
