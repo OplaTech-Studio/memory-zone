@@ -66,6 +66,10 @@ class InjectEdgeRequest(BaseModel):
     fact: str
 
 
+class InvalidateEdgeRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=20_000)
+
+
 class ProjectCreate(BaseModel):
     id: str  # group_id string
     name: str | None = None  # defaults to the id

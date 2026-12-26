@@ -6,18 +6,27 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException
 from graphiti_core import Graphiti
 from graphiti_core.edges import EntityEdge
+from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.nodes import EntityNode
 
 from app.auth import verify_caller
 from app.dependencies import get_graphiti
 from app.groups import enforce_scope, memory_group_id, project_of, register_group
 from app.models.database import DBUser
-from app.models.schemas import InjectEdgeRequest, InjectEntityRequest
+from app.models.schemas import InjectEdgeRequest, InjectEntityRequest, InvalidateEdgeRequest
 from app.services.fact_log import alog_edges, entity_edge_uuids, episode_edge_candidates
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Graph"])
+
+
+async def _get_edge(graphiti: Graphiti, edge_uuid: str) -> EntityEdge:
+    """The edge, or a 404. graphiti raises for a missing edge instead of returning None."""
+    try:
+        return await graphiti.edges.entity.get_by_uuid(edge_uuid)
+    except EdgeNotFoundError:
+        raise HTTPException(status_code=404, detail="Relationship not found")
 
 
 # ── Manual Injection ─────────────────────────────────────────────────────
@@ -119,9 +128,7 @@ async def get_edge_lineage(
 ):
     """Get episodes that supported a relationship edge (API key or signed-in session)."""
     try:
-        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid)
-        if not edge:
-            raise HTTPException(status_code=404, detail="Relationship not found")
+        edge = await _get_edge(graphiti, edge_uuid)
 
         episodes = []
         if edge.episodes:
@@ -148,28 +155,31 @@ async def get_edge_lineage(
 @router.post("/edges/{edge_uuid}/invalidate")
 async def invalidate_edge(
     edge_uuid: str,
+    req: InvalidateEdgeRequest | None = None,
     graphiti: Graphiti = Depends(get_graphiti),
     api_user: DBUser = Depends(verify_caller),
 ):
     """Mark a relationship fact no longer true (temporal invalidation, not deletion).
 
     Sets ``invalid_at``/``expired_at`` so the fact drops out of current-state search but
-    stays in the graph for historical/lineage queries (API key or signed-in session).
+    stays in the graph for historical/lineage queries (API key or signed-in session). The body
+    is optional; its ``reason`` is kept on the edge and shows up in its ``attributes``.
     """
     try:
-        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid)
-        if not edge:
-            raise HTTPException(status_code=404, detail="Relationship not found")
+        edge = await _get_edge(graphiti, edge_uuid)
 
         # ponytail: direct Cypher SET of just the temporal fields. edge.save() would re-run
         # setRelationshipVectorProperty with a null fact_embedding (not hydrated by get_by_uuid)
         # and crash Neo4j — this touches only invalid_at/expired_at.
         now = datetime.now(timezone.utc)
+        reason = req.reason if req else None
         await graphiti.driver.execute_query(
             "MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() "
-            "SET e.invalid_at = $t, e.expired_at = $t",
+            "SET e.invalid_at = $t, e.expired_at = $t"
+            + (", e.invalidation_reason = $reason" if reason else ""),
             uuid=edge_uuid,
             t=now,
+            reason=reason,
         )
         await alog_edges(project_of(edge.group_id), [edge_uuid])
         return {
@@ -180,6 +190,7 @@ async def invalidate_edge(
                 "fact": edge.fact,
                 "invalid_at": now.isoformat(),
                 "expired_at": now.isoformat(),
+                "reason": reason,
             },
         }
     except HTTPException:
@@ -259,9 +270,7 @@ async def delete_edge(
 ):
     """Delete a relationship edge (API key or signed-in session)."""
     try:
-        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid)
-        if not edge:
-            raise HTTPException(status_code=404, detail="Relationship not found")
+        edge = await _get_edge(graphiti, edge_uuid)
 
         await graphiti.edges.entity.delete_by_uuids([edge_uuid])
         await alog_edges(project_of(edge.group_id), [edge_uuid])
