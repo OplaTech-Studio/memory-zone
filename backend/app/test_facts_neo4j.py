@@ -195,9 +195,52 @@ async def main() -> None:
         emb.down = False
         print("6 OK  409 for another project's id; 503 stores nothing; ending needs no embedder")
 
+        async def search(query, **kw):
+            r = await client.post("/memory/search", json={"project_id": P1, "query": query, **kw})
+            assert r.status_code == 200, r.text
+            return r.json()
+
+        def cosine(a, b):
+            return sum(x * y for x, y in zip(emb.vector(a), emb.vector(b)))
+
+        # The full-text index follows the write within moments, not at once.
+        for _ in range(20):
+            found = await g.driver.execute_query(
+                "CALL db.index.fulltext.queryRelationships('edge_name_and_fact', 'adyen') "
+                "YIELD relationship RETURN count(*) AS n")
+            if found.records[0]["n"]:
+                break
+            await asyncio.sleep(0.5)
+
+        question = "Checkout charges cards"
+        for kind, key in (("edges", "raw_edges"), ("hybrid", "edges")):
+            emb.requests.clear()
+            hits = {e["uuid"]: e for e in (await search(question, search_type=kind))[key]}
+            assert len(emb.requests) == 1, "the question was embedded more than once"
+            assert {stripe["id"], adyen["id"]} <= set(hits), "the default leaves out history"
+            hit = hits[adyen["id"]]
+            assert (hit["source"], hit["name"], hit["target"], hit["fact"], hit["valid_at"][:10]) == (
+                "Checkout", "uses", "Adyen", adyen["fact"], T3[:10]), hit
+            assert abs(hit["score"] - cosine(question, adyen["fact"])) < 0.001, hit["score"]
+            now_true = {e["uuid"] for e in
+                        (await search(question, search_type=kind, current_only=True))[key]}
+            assert adyen["id"] in now_true and not now_true & {stripe["id"], paypal["id"]}, now_true
+        assert (await search("weather", min_score=0.5))["raw_edges"] == []
+        near = await search(question, min_score=0.5)
+        assert near["raw_edges"] and all(e["score"] >= 0.5 for e in near["raw_edges"])
+        assert near["context"] == [e["fact"] for e in near["raw_edges"]]
+        assert (await search("  "))["raw_edges"] == []
+        await g.driver.execute_query(
+            "MATCH ()-[e:RELATES_TO {uuid: $u}]->() REMOVE e.fact_embedding", u=adyen["id"])
+        hits = {e["uuid"]: e for e in (await search("adyen"))["raw_edges"]}
+        assert hits[adyen["id"]]["score"] is None
+        assert adyen["id"] not in {
+            e["uuid"] for e in (await search("adyen", min_score=0))["raw_edges"]}
+        print("7 OK  search returns names, dates and the cosine; current_only and min_score filter")
+
         related = await code_graph.find_related_facts(g, P1, ["Adyen"])
         assert adyen["id"] in {f["uuid"] for f in related}, related
-        print("7 OK  the facts linked to a code symbol include them")
+        print("8 OK  the facts linked to a code symbol include them")
     finally:
         await g.driver.execute_query(
             "MATCH (n) WHERE n.group_id IN $g DETACH DELETE n", g=[P1, P2])

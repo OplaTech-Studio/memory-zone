@@ -9,7 +9,11 @@ from uuid import uuid4
 import anyio.to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from graphiti_core import Graphiti
-from graphiti_core.search.search_config_recipes import COMBINED_HYBRID_SEARCH_RRF
+from graphiti_core.search.search import search as graphiti_search
+from graphiti_core.search.search_config_recipes import (
+    COMBINED_HYBRID_SEARCH_RRF,
+    EDGE_HYBRID_SEARCH_RRF,
+)
 from graphiti_core.search.search_filters import (
     ComparisonOperator,
     DateFilter,
@@ -34,6 +38,7 @@ from app.models.schemas import (
     KbDiffRequest,
     KbEditRequest,
     RetrieveContextRequest,
+    SearchRequest,
 )
 from app.services import code_graph, code_index, reranker
 from app.services.kb import DOC_SAGA_PREFIX, chunk, parse_document, saga_for, slugify
@@ -105,6 +110,48 @@ def _build_search_filter(start_date: str | None, end_date: str | None) -> Search
         if dt is not None
     ]
     return SearchFilters(valid_at=[date_filters]) if date_filters else None
+
+
+def _only_current(search_filter: SearchFilters | None) -> SearchFilters:
+    """Narrow a filter to facts that are true now: not expired, and no end date in the past."""
+    out = search_filter or SearchFilters()
+    out.expired_at = [[DateFilter(comparison_operator=ComparisonOperator.is_null)]]
+    out.invalid_at = [
+        [DateFilter(comparison_operator=ComparisonOperator.is_null)],
+        [DateFilter(date=datetime.now(timezone.utc),
+                    comparison_operator=ComparisonOperator.greater_than)],
+    ]
+    return out
+
+
+# Neo4j maps the cosine from -1..1 to 0..1; search_memory maps it back.
+_EDGE_DETAILS = """
+MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
+WHERE e.uuid IN $uuids
+RETURN e.uuid AS uuid, n.name AS source, m.name AS target,
+       vector.similarity.cosine(e.fact_embedding, $vector) AS similarity
+"""
+
+
+async def _edge_details(graphiti, edges: list, vector: list[float] | None) -> dict[str, dict]:
+    """The names of both ends and the score of each edge. graphiti returns neither: an edge
+    carries only the uuids of its ends, and its search only a rank."""
+    if not edges:
+        return {}
+    res = await graphiti.driver.execute_query(
+        _EDGE_DETAILS, uuids=[e.uuid for e in edges], vector=vector
+    )
+    return {
+        r["uuid"]: {
+            "source": r["source"],
+            "target": r["target"],
+            "score": (
+                None if r["similarity"] is None
+                else round(min(1.0, max(0.0, 2 * r["similarity"] - 1)), 4)
+            ),
+        }
+        for r in res.records
+    }
 
 
 _AUTHOR_PREFIX = "Added by developer: "
@@ -478,34 +525,65 @@ def get_ingestion_job(
 
 @router.post("/memory/search")
 async def search_memory(
-    req: RetrieveContextRequest,
+    req: SearchRequest,
     graphiti: Graphiti = Depends(get_graphiti),
     api_user: DBUser = Depends(verify_caller),
 ):
-    """Search project memories (API key or signed-in session)."""
+    """Search project memories by words and by meaning (API key or signed-in session).
+
+    The facts are in ``raw_edges`` (``search_type: "edges"``, the default) or ``edges``
+    (``"hybrid"``), best first. Each has its ``uuid``, ``source`` and ``target`` (entity names),
+    ``name`` (the relation), ``fact`` (the sentence), ``valid_at``, ``invalid_at``,
+    ``expired_at`` and ``score``: the cosine similarity of the question and the sentence, 0 to
+    1, or null for a fact without an embedding.
+
+    Facts that are no longer true are included unless ``current_only`` is set. ``min_score``
+    leaves out facts below it and facts without a score. No LLM is called; the optional
+    reranker is, except with ``current_only``.
+    """
     _check_scope(req.project_id, req.agent_id)
     try:
         search_filter = _build_search_filter(req.start_date, req.end_date)
+        if req.current_only:
+            search_filter = _only_current(search_filter)
         # Same resolution as the list endpoints: one agent's subgroup, or the whole
         # project (all subgroups + legacy) when no agent_id is given.
         group_ids = await resolve_group_ids(req.project_id, req.agent_id)
 
-        if req.search_type == "hybrid":
-            search_config = copy.deepcopy(COMBINED_HYBRID_SEARCH_RRF)
-            search_config.limit = req.num_results
-            results = await graphiti.search_(
-                query=req.query,
-                group_ids=group_ids,
-                search_filter=search_filter,
-                config=search_config,
-            )
+        hybrid = req.search_type == "hybrid"
+        search_config = copy.deepcopy(
+            COMBINED_HYBRID_SEARCH_RRF if hybrid else EDGE_HYBRID_SEARCH_RRF
+        )
+        search_config.limit = req.num_results
+        # Embedded here and handed to graphiti, whose own methods would embed it once more: the
+        # scores need the vector as well.
+        query = req.query.replace("\n", " ")[:code_index.MAX_EMBED_INPUT_CHARS]
+        vector = await graphiti.embedder.create(input_data=[query]) if query.strip() else None
+        results = await graphiti_search(
+            graphiti.clients,
+            req.query,
+            group_ids,
+            search_config,
+            search_filter or SearchFilters(),
+            query_vector=vector,
+        )
+        scope = lambda items, kind: enforce_scope(  # noqa: E731
+            items, req.project_id, f"/memory/search {kind}"
+        )
+        scoped_edges = scope(results.edges, "edges")
+        details = await _edge_details(graphiti, scoped_edges, vector)
+        # An edge without details was deleted between the two queries.
+        scoped_edges = [e for e in scoped_edges if e.uuid in details]
+        if req.min_score is not None:
+            scoped_edges = [
+                e for e in scoped_edges
+                if (score := details[e.uuid]["score"]) is not None and score >= req.min_score
+            ]
+        if not req.current_only:
+            scoped_edges = await reranker.rerank_memory_edges(req.query, scoped_edges)
+
+        if hybrid:
             date_scoped = _apply_date_scope(results, req.start_date, req.end_date)
-            scope = lambda items, kind: enforce_scope(  # noqa: E731
-                items, req.project_id, f"/memory/search {kind}"
-            )
-            scoped_edges = await reranker.rerank_memory_edges(
-                req.query, scope(results.edges, "edges")
-            )
             authors = await _fact_authors(graphiti, scoped_edges, req.project_id)
             return {
                 "status": "success",
@@ -516,7 +594,10 @@ async def search_memory(
                 # Edge uuid -> the teammates whose messages each fact came from.
                 "contributors": authors,
                 "edges": [
-                    {**e.model_dump(), "contributed_by": authors.get(e.uuid, [])}
+                    {
+                        **e.model_dump(), **details[e.uuid],
+                        "contributed_by": authors.get(e.uuid, []),
+                    }
                     for e in scoped_edges
                 ],
                 "nodes": [n.model_dump() for n in scope(results.nodes, "nodes")],
@@ -526,22 +607,11 @@ async def search_memory(
                 ],
             }
         else:
-            results = await graphiti.search(
-                query=req.query,
-                group_ids=group_ids,
-                num_results=req.num_results,
-                search_filter=search_filter,
-            )
-
-            results = await reranker.rerank_memory_edges(
-                req.query, enforce_scope(results, req.project_id, "/memory/search edges")
-            )
-            context_items = [edge.fact for edge in results]
             return {
                 "status": "success",
                 "search_type": "edges",
-                "context": context_items,
-                "raw_edges": [e.model_dump() for e in results],
+                "context": [e.fact for e in scoped_edges],
+                "raw_edges": [{**e.model_dump(), **details[e.uuid]} for e in scoped_edges],
             }
     except Exception:
         logger.exception("Memory search failed")

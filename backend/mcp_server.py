@@ -1,5 +1,7 @@
 """MCP Server for Zep Context Lake — uses centralised app.config for settings."""
 
+from datetime import datetime, timezone
+
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -168,12 +170,27 @@ async def add_memory(
         return f"Failed: {e}"
 
 
+def _dated(edge: dict) -> str:
+    """The sentence of a fact, with its dates when it is no longer true."""
+    fact = edge.get("fact") or ""
+    now = datetime.now(timezone.utc)
+    ends = [
+        d for d in (edge.get("invalid_at"), edge.get("expired_at"))
+        if d and datetime.fromisoformat(d) <= now
+    ]
+    if not ends:
+        return fact
+    since = f"true since {edge['valid_at'][:10]}, " if edge.get("valid_at") else ""
+    return f"{fact} ({since}no longer true since {ends[0][:10]})"
+
+
 @mcp.tool()
 async def search_memory(
     query: str,
     agent_id: str | None = None,
     search_type: str = "hybrid",
     num_results: int = 10,
+    include_expired: bool = False,
     project_id: str | None = None,
 ) -> str:
     """
@@ -182,6 +199,10 @@ async def search_memory(
     Use 'edges' to retrieve plain relational facts only.
     Hybrid results show each row's uuid in brackets — that is what delete_entity and
     delete_fact take.
+
+    Facts that are no longer true are left out. Pass `include_expired=True` to see the history
+    as well, for example to learn what something was before it changed; such a fact is shown
+    with the dates between which it was true.
     """
     _reject_project_id(project_id)
     payload = {
@@ -190,6 +211,7 @@ async def search_memory(
         "query": query,
         "num_results": num_results,
         "search_type": search_type,
+        "current_only": not include_expired,
     }
     headers = get_headers()
     try:
@@ -209,17 +231,15 @@ async def search_memory(
                 if edges:
                     result.append("\nEdges (Relationships):")
                     for e in edges:
-                        result.append(f"  - [{e.get('uuid')}] {e.get('name')}: {e.get('fact')}")
+                        result.append(f"  - [{e.get('uuid')}] {e.get('name')}: {_dated(e)}")
                 if not nodes and not edges:
                     result.append("  No relevant entities or relationships found.")
                 return "\n".join(result)
             else:
-                context = data.get("context", [])
-                if not context:
+                edges = data.get("raw_edges", [])
+                if not edges:
                     return f"No relevant facts found for '{query}'."
-                return "Retrieved facts:\n" + "\n".join(
-                    f"- {fact}" for fact in context
-                )
+                return "Retrieved facts:\n" + "\n".join(f"- {_dated(e)}" for e in edges)
         return f"Error [{r.status_code}]: {r.text}"
     except Exception as e:
         return f"Failed to query Zep API server: {e}"

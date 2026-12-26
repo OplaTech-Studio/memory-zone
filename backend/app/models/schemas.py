@@ -47,6 +47,14 @@ class RetrieveContextRequest(BaseModel):
     code_limit: int = Field(default=4, ge=1, le=10)
 
 
+class SearchRequest(RetrieveContextRequest):
+    # Leave out facts that are no longer true, and skip the reranker, which is a model call: an
+    # agent asks this at the start of a turn and cannot wait for one.
+    current_only: bool = False
+    # Leave out facts whose score is below this. A search by meaning always finds something.
+    min_score: float | None = Field(default=None, ge=0, le=1)
+
+
 class CreateKeyRequest(BaseModel):
     name: str
 
