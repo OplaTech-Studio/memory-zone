@@ -14,7 +14,7 @@ One application container, one Neo4j instance.
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-18181b?style=flat-square&labelColor=09090b&color=27272a)](docker-compose.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181b?style=flat-square&labelColor=09090b&color=27272a)](LICENSE)
 
-[Features](#features) · [Code Index](#code-index--ast-graph) · [kode](#better-together-memory-zone--kode) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [Auto-hooks](#auto-hooks) · [MCP Tools](#mcp-tools) · [How It Works](#how-it-works) · [Configuration](#configuration)
+[Features](#features) · [Code Index](#code-index--ast-graph) · [kode](#better-together-memory-zone--kode) · [Tour](#a-tour-of-the-dashboard) · [Quickstart](#quickstart) · [Docker Compose](#running-with-docker-compose) · [Connect an Agent](#connect-an-agent) · [Auto-hooks](#auto-hooks) · [MCP Tools](#mcp-tools) · [Client API](#client-api) · [How It Works](#how-it-works) · [Configuration](#configuration)
 
 </div>
 
@@ -305,7 +305,7 @@ For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionSta
 | Tool | What the agent can do |
 |---|---|
 | `get_context` | Get the relevant facts, entities, episodes, and matching AST code chunks + call-graph signatures for a task, sized to a token budget |
-| `search_memory` | Search the project's memory |
+| `search_memory` | Search the project's memory. Facts that are no longer true are left out unless `include_expired` is set, and then show their dates. |
 | `add_memory` | Save a fact, decision or conversation turn |
 | `delete_entity` | Remove a wrongly extracted entity |
 | `delete_fact` | Remove a wrong fact. A fact that changed should be added again instead, to keep its history. |
@@ -398,6 +398,47 @@ Related Memory Facts (2):
   - [active] kode's sandbox.Wrap runs shell commands under macOS Seatbelt on darwin
   ...
 ```
+
+## Client API
+
+For a program that keeps its own memory and shares it through this server, the way kode does. Every request carries `Authorization: Bearer <api_key>`; the full reference is at `/docs` after sign-in.
+
+**Create the project.** `POST /projects` with `{"id": "my-project"}` creates it, or returns the one that exists. The answer also has:
+
+- `instance`: a random id of the server's database, returned by the fact snapshot and feed as well. A feed position is only good for the database it came from. When the id changes, the data was recreated: drop your copy and read `GET /projects/{id}/facts/snapshot` again.
+- `features`: what the server can do beyond its first version. `"facts"` means that `POST /facts` exists.
+
+**Store facts you already have.** `POST /memory/add` hands a text to the LLM, which decides what facts are in it. `POST /facts` takes 1 to 100 facts as they are. It needs the embedder but no LLM, so it works while the LLM quota is used up.
+
+```jsonc
+// POST /facts
+{
+  "project_id": "my-project",
+  "facts": [{
+    "id": "0197f3a2-6c1e-7b44-9a51-2f0d8c3e4b5a",   // your uuid; it becomes the fact's id here
+    "subject": "checkout", "relation": "uses", "object": "Adyen",
+    "fact": "Checkout charges cards through Adyen",
+    "valid_at": "2026-03-01T00:00:00Z",
+    "invalid_at": null,                              // set it to end the fact
+    "supersedes": ["0197a1b0-1111-7222-8333-444455556666"],
+    "session_id": "session-42", "source": "my-client" // both optional
+  }]
+}
+// 200
+{ "facts": [{ "id": "0197f3a2-6c1e-7b44-9a51-2f0d8c3e4b5a", "state": "stored" }], "instance": "..." }
+```
+
+- `state` is `stored`, `updated` or `unchanged`. Sending a batch again is safe.
+- A fact ends when you send it again with `invalid_at`, or when another one lists it in `supersedes`. Sending it without `invalid_at` never brings it back; store a new fact for that.
+- A batch is stored as a whole or not at all: `404` unknown project, `409` an id belongs to another project, `422` bad input, `503` the embedder is out of reach or refuses, so send the batch again later.
+
+**Search.** `POST /memory/search` with `{"project_id": "my-project", "query": "how do customers pay"}` returns facts in `raw_edges`, best first. Each has `uuid`, `source`, `name` (the relation), `target`, `fact`, `valid_at`, `invalid_at`, `expired_at` and `score`, the cosine similarity of the question and the sentence from 0 to 1 (null for a fact without an embedding).
+
+| Field | Default | Effect |
+|---|---|---|
+| `num_results` | `10` | Most facts to return |
+| `current_only` | `false` | Leaves out facts that are no longer true. Also skips the optional reranker, so the only model call is one embedding of the question. |
+| `min_score` | none | Leaves out facts below this score. Without it a search always returns the nearest facts, related or not. |
 
 ## How It Works
 
