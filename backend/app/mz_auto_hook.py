@@ -7,7 +7,7 @@ Automates:
   2. Claude Code ``SessionStart`` / ``UserPromptSubmit`` context injection (fetches unified
      ``/memory/context`` and injects ``additionalContext``; fails open silently if offline).
   3. Claude Code ``Stop`` durable session capture (redacts secrets, skips trivial turns,
-     deduplicates by SHA-256, and posts to ``/memories``).
+     deduplicates by SHA-256, and posts to ``/memory/add``).
 
 Configuration (environment variables override ``~/.config/memory-zone/env``):
   MZ_URL         Memory Zone base URL (e.g. https://memory.example.com or http://127.0.0.1:8080)
@@ -353,6 +353,18 @@ def sync_code_worktree(
     }
 
 
+def _add_memory(
+    cfg: dict[str, str], message: dict[str, Any], transport: TransportFn, timeout: float
+) -> tuple[int, Any]:
+    """Queue one message, creating the project first when the server does not know it yet."""
+    headers = {"Authorization": f"Bearer {cfg['api_key']}"}
+    st_code, res = transport("POST", f"{cfg['url']}/memory/add", headers, message, timeout)
+    if st_code == 404:
+        transport("POST", f"{cfg['url']}/projects", headers, {"id": cfg["project_id"]}, timeout)
+        st_code, res = transport("POST", f"{cfg['url']}/memory/add", headers, message, timeout)
+    return st_code, res
+
+
 def record_git_commit_episode(
     cfg: dict[str, str],
     transport: TransportFn = default_transport,
@@ -391,19 +403,18 @@ def record_git_commit_episode(
         + ("\n\nChanged files:\n" + "\n".join(safe_stat_lines) if safe_stat_lines else "")
     )
 
-    st_code, res = transport(
-        "POST",
-        f"{cfg['url']}/memories",
-        {"Authorization": f"Bearer {cfg['api_key']}"},
+    st_code, res = _add_memory(
+        cfg,
         {
             "project_id": cfg["project_id"],
             "message": episode,
             "role": "developer",
             "saga": "git-commits",
         },
+        transport,
         timeout,
     )
-    if st_code in (200, 202):
+    if st_code == 200:
         try:
             marker.write_text(head_sha + "\n", encoding="utf-8")
         except OSError:
@@ -498,7 +509,7 @@ def handle_claude_stop(
     cache_dir: Path | None = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    """Capture non-trivial final assistant summary from Claude Code Stop hook into /memories."""
+    """Capture non-trivial final assistant summary from Claude Code Stop hook into memory."""
     try:
         payload = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
@@ -529,10 +540,8 @@ def handle_claude_stop(
     if not cfg["url"] or not cfg["api_key"]:
         return {"status": "skipped", "reason": "missing config"}
 
-    st_code, res = transport(
-        "POST",
-        f"{cfg['url']}/memories",
-        {"Authorization": f"Bearer {cfg['api_key']}"},
+    st_code, res = _add_memory(
+        cfg,
         {
             "project_id": cfg["project_id"],
             "agent_id": "claude-code",
@@ -540,9 +549,10 @@ def handle_claude_stop(
             "role": "assistant",
             "saga": "claude-sessions",
         },
+        transport,
         timeout,
     )
-    if st_code in (200, 202):
+    if st_code == 200:
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
             marker.write_text(digest + "\n", encoding="utf-8")

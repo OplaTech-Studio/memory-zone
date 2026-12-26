@@ -1,5 +1,8 @@
 """Self-check for zero-effort Git & Claude Code auto-hooks (app/mz_auto_hook.py + /hooks route).
 Run with: python -m app.test_hooks
+
+Projects and messages go to the real app in process, so an address that does not exist fails
+here. Only what needs Neo4j or a model (/code/*, /memory/context) is answered by the test.
 """
 
 import json
@@ -12,19 +15,45 @@ os.environ.setdefault("NEO4J_PASSWORD", "x")
 os.environ.setdefault("ADMIN_PASSWORD", "x")
 os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
 os.environ.setdefault("RERANKER_MODEL", "")
+os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'hooks.db')}"
 
-from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import mz_auto_hook as hook  # noqa: E402
-from app.routes import hooks as hooks_route  # noqa: E402
+from app.auth import hash_api_key  # noqa: E402
+from app.main import api, seed_defaults  # noqa: E402
+from app.models.database import DBAPIKey, DBProject, DBQueueItem, SessionLocal, init_db  # noqa: E402
+from app.services.queue import decode  # noqa: E402
+
+client = TestClient(api)
+BASE = "http://127.0.0.1:18080"
+
+
+def setup_app() -> None:
+    init_db()
+    db = SessionLocal()
+    seed_defaults(db)
+    db.add(DBAPIKey(hashed_key=hash_api_key("test-key"), prefix="t", name="t", user_id=1))
+    db.commit()
+    db.close()
+
+
+def app_transport(method: str, url: str, headers: dict, payload: dict | None, _timeout: float):
+    """What default_transport does over the network, against the app in this process."""
+    resp = client.request(method, url.removeprefix(BASE), headers=headers, json=payload)
+    return resp.status_code, resp.json()
+
+
+def queued(project_id: str) -> list[dict]:
+    db = SessionLocal()
+    try:
+        rows = db.query(DBQueueItem).filter(DBQueueItem.project_id == project_id).all()
+        return [decode(r.payload) for r in rows]
+    finally:
+        db.close()
 
 
 def check_route_and_redaction() -> None:
-    app = FastAPI()
-    app.include_router(hooks_route.router)
-    client = TestClient(app)
-
     resp = client.get("/hooks/mz_auto_hook.py")
     assert resp.status_code == 200, resp.text
     assert "def sync_code_worktree" in resp.text
@@ -80,14 +109,10 @@ def check_git_hooks_and_incremental_sync() -> None:
             check=True,
         )
 
-        calls: list[tuple[str, str, dict | None]] = []
         server_shas: dict[str, str] = {}
 
-        def fake_transport(method: str, url: str, headers: dict, payload: dict | None, _timeout: float):
-            calls.append((method, url, payload))
+        def fake_transport(method: str, url: str, headers: dict, payload: dict | None, timeout: float):
             assert headers.get("Authorization") == "Bearer test-key"
-            if url.endswith("/projects"):
-                return 200, {"id": payload["id"]}
             if url.endswith("/code/diff"):
                 client_map = {f["rel_path"]: f["sha256"] for f in payload["files"]}
                 assert ".env" not in client_map, "secret file leaked into diff manifest"
@@ -100,12 +125,10 @@ def check_git_hooks_and_incremental_sync() -> None:
                 for d in payload.get("deleted_paths") or []:
                     server_shas.pop(d, None)
                 return 200, {"indexed_files": len(server_shas), "in_sync": True}
-            if url.endswith("/memories"):
-                return 202, {"status": "queued"}
-            raise AssertionError(f"unexpected URL {url}")
+            return app_transport(method, url, headers, payload, timeout)
 
         cfg = {
-            "url": "http://127.0.0.1:18080",
+            "url": BASE,
             "api_key": "test-key",
             "project_id": "proj-hook-test",
             "root": str(repo.resolve()),
@@ -123,21 +146,21 @@ def check_git_hooks_and_incremental_sync() -> None:
         # Commit episode redacts inline TOKEN=supersecretvalue and deduplicates on repeat calls.
         ep1 = hook.record_git_commit_episode(cfg, transport=fake_transport)
         assert ep1["status"] == "queued", ep1
-        mem_calls = [p for _, u, p in calls if u.endswith("/memories")]
-        assert len(mem_calls) == 1
-        assert "supersecretvalue" not in mem_calls[0]["message"]
-        assert "TOKEN=[REDACTED]" in mem_calls[0]["message"], mem_calls[0]["message"]
+        jobs = queued("proj-hook-test")
+        assert len(jobs) == 1 and jobs[0]["saga"] == "git-commits", jobs
+        assert "supersecretvalue" not in jobs[0]["message"]
+        assert "TOKEN=[REDACTED]" in jobs[0]["message"], jobs[0]["message"]
 
         ep2 = hook.record_git_commit_episode(cfg, transport=fake_transport)
-        assert ep2["status"] == "duplicate", ep2
+        assert ep2["status"] == "duplicate" and len(queued("proj-hook-test")) == 1, ep2
     print("ok: git hook installer preserves existing hooks, syncs incrementally, and deduplicates commits")
 
 
 def check_claude_code_hooks() -> None:
     def fake_cfg(cwd: Path, _proj: str):
         return {
-            "url": "http://127.0.0.1:18080",
-            "api_key": "k",
+            "url": BASE,
+            "api_key": "test-key",
             "project_id": "acme-kode",
             "root": str(cwd),
             "git_dir": "",
@@ -151,8 +174,6 @@ def check_claude_code_hooks() -> None:
                 "context": "<FACTS>[{\"fact\": \"Use ~/.kode/.env\"}]</FACTS>",
                 "budget": {"assembled_items": 1},
             }
-        if url.endswith("/memories"):
-            return 202, {"status": "queued", "payload": payload}
         return 500, {}
 
     out_json = hook.handle_claude_session_start(
@@ -176,12 +197,10 @@ def check_claude_code_hooks() -> None:
         transport=ok_transport,
     )["status"] == "skipped"
 
-    captured: list[dict] = []
-
-    def cap_transport(_m: str, _url: str, _h: dict, payload: dict | None, _t: float):
-        captured.append(payload or {})
-        return 202, {"status": "queued"}
-
+    # Nobody created the project before the first session ended.
+    db = SessionLocal()
+    assert db.get(DBProject, "acme-kode") is None
+    db.close()
     with tempfile.TemporaryDirectory() as tmp:
         transcript = Path(tmp) / "session.jsonl"
         transcript.write_text(
@@ -203,25 +222,27 @@ def check_claude_code_hooks() -> None:
         r1 = hook.handle_claude_stop(
             json.dumps({"cwd": tmp, "transcript_path": str(transcript)}),
             cfg_loader=fake_cfg,
-            transport=cap_transport,
+            transport=app_transport,
             cache_dir=cache_dir,
         )
         assert r1["status"] == "queued", r1
-        assert len(captured) == 1
-        assert "sk-live-" not in captured[0]["message"], captured[0]["message"]
-        assert "SaveOnboarding" in captured[0]["message"]
+        jobs = queued("acme-kode")
+        assert len(jobs) == 1 and jobs[0]["agent_id"] == "claude-code", jobs
+        assert "sk-live-" not in jobs[0]["message"], jobs[0]["message"]
+        assert "SaveOnboarding" in jobs[0]["message"]
 
         r2 = hook.handle_claude_stop(
             json.dumps({"cwd": tmp, "transcript_path": str(transcript)}),
             cfg_loader=fake_cfg,
-            transport=cap_transport,
+            transport=app_transport,
             cache_dir=cache_dir,
         )
-        assert r2["status"] == "duplicate" and len(captured) == 1
+        assert r2["status"] == "duplicate" and len(queued("acme-kode")) == 1
     print("ok: Claude SessionStart & Stop hooks inject context, redact secrets, and fail open")
 
 
 def main() -> None:
+    setup_app()
     check_route_and_redaction()
     check_git_hooks_and_incremental_sync()
     check_claude_code_hooks()
