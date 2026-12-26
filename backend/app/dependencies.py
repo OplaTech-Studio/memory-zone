@@ -7,7 +7,7 @@ from fastapi import HTTPException, Request
 from graphiti_core import Graphiti
 from sqlalchemy.orm import Session
 
-from app.models.database import SessionLocal
+from app.models.database import DBProject, SessionLocal
 
 
 def get_graphiti(request: Request) -> Graphiti:
@@ -19,6 +19,18 @@ def get_graphiti(request: Request) -> Graphiti:
             detail="Graphiti engine is not initialized yet.",
         )
     return graphiti
+
+
+def require_project(project_id: str) -> None:
+    """404 unless the project exists. Sync; async callers go through ``asyncio.to_thread``."""
+    db = SessionLocal()
+    try:
+        if db.get(DBProject, project_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Project with ID '{project_id}' not found"
+            )
+    finally:
+        db.close()
 
 
 def get_db() -> Generator[Session, Any, None]:

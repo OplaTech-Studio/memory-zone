@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import verify_caller
 from app.config import settings
-from app.dependencies import get_db, get_graphiti
+from app.dependencies import get_db, get_graphiti, require_project
 from app.groups import enforce_scope, memory_group_id, resolve_group_ids, scope_error
 from app.models.database import (
     DBIngestionJob,
@@ -385,9 +385,11 @@ async def add_memory(
     """Queue an episode for ingestion. Returns immediately with a job id to poll.
 
     Writes only the queue row; the worker writes the job's ledger row when it starts, so
-    ``GET /memory/jobs/{id}`` reads "queued, but no row" as "not started yet".
+    ``GET /memory/jobs/{id}`` reads "queued, but no row" as "not started yet". 404 for a
+    project that does not exist: the worker would drop the job, and nobody would hear of it.
     """
     _check_scope(req.project_id, req.agent_id)
+    await asyncio.to_thread(require_project, req.project_id)
 
     reference_time = None
     if req.timestamp:
