@@ -260,6 +260,13 @@ def check_mirror(instance: str, facts: dict) -> None:
     assert old["expired_at"]
     print("ok: snapshot and feed carry the database id, and a superseded fact arrives as ended")
 
+    at = feed["next_after"]
+    same = call("GET", f"/projects/p1/facts/feed?after={at}", 200)
+    assert same["next_after"] == at and not same["changes"], same
+    ahead = call("GET", f"/projects/p1/facts/feed?after={at + 500}", 200)
+    assert ahead["next_after"] == at and not ahead["changes"], ahead
+    print("ok: a position beyond the log, as after a restored backup, is answered with a lower one")
+
 
 def check_edges() -> None:
     call("POST", "/edges/nope/invalidate", 404)

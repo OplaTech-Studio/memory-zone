@@ -351,7 +351,9 @@ async def get_fact_feed(
     Continue with ``after=next_after`` while ``has_more`` is true. No change is ever skipped:
     ``seq`` is assigned after the graph write commits. Start from ``/facts/snapshot``, not
     from ``after=0``, because changes made before this log existed are not in it. A position is
-    only good for the database it came from: start over when ``instance`` changes.
+    only good for the database it came from: start over when ``instance`` changes, and when
+    ``next_after`` is below the ``after`` you sent. That is a database restored from a backup,
+    which has the same ``instance`` and a shorter log.
     """
     try:
         rows = await asyncio.to_thread(read_changes, project_id, after, limit)
@@ -373,7 +375,9 @@ async def get_fact_feed(
         return {
             "status": "success",
             "instance": await asyncio.to_thread(instance_id),
-            "next_after": rows[-1][0] if rows else after,
+            "next_after": (
+                rows[-1][0] if rows else min(after, await asyncio.to_thread(latest_seq, project_id))
+            ),
             "has_more": len(rows) == limit,
             "changes": changes,
         }

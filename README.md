@@ -405,7 +405,7 @@ For a program that keeps its own memory and shares it through this server, the w
 
 **Create the project.** `POST /projects` with `{"id": "my-project"}` creates it, or returns the one that exists. The answer also has:
 
-- `instance`: a random id of the server's database, returned by the fact snapshot and feed as well. A feed position is only good for the database it came from. When the id changes, the data was recreated: drop your copy and read `GET /projects/{id}/facts/snapshot` again.
+- `instance`: a random id of the server's database, returned by the fact snapshot and feed as well. A feed position is only good for the database it came from. When the id changes, the data was recreated: drop your copy and read `GET /projects/{id}/facts/snapshot` again. Do the same when the feed answers a `next_after` below the position you sent: the database was restored from a backup.
 - `features`: what the server can do beyond its first version. `"facts"` means that `POST /facts` exists.
 
 **Store facts you already have.** `POST /memory/add` hands a text to the LLM, which decides what facts are in it. `POST /facts` takes 1 to 100 facts as they are. It needs the embedder but no LLM, so it works while the LLM quota is used up.
