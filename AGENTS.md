@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -48,6 +48,8 @@ export MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=...
 .venv/bin/python -m app.test_code_neo4j
 .venv/bin/python -m app.test_facts_neo4j
 ```
+
+`app.test_contract` asks the real app, over HTTP, for the status codes and fields that clients such as `kode` act on. A change that breaks it breaks them.
 
 Each suite is a plain module with a docstring that states what it pins. Add new checks the same way (`backend/app/test_<topic>.py`, `frontend/src/lib/<name>.check.ts`) and add the suite name to the loop above.
 
