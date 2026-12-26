@@ -20,9 +20,10 @@ from app.models.database import (
     DBProjectTokenUsage,
     DBRetrievalStats,
     DBUser,
+    instance_id,
     utcnow,
 )
-from app.models.schemas import ProjectCreate, ProjectResponse, ProjectUpdate
+from app.models.schemas import ProjectCreate, ProjectCreated, ProjectResponse, ProjectUpdate
 from app.services import code_index
 from app.services.fact_log import hydrate_edges, latest_seq, log_reset, read_changes
 from app.services.queue import COMMUNITIES, publish
@@ -36,7 +37,11 @@ def _project_response(p: DBProject) -> ProjectResponse:
     return ProjectResponse(id=p.id, name=p.name, created_at=p.created_at.isoformat())
 
 
-@router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+def _created_response(p: DBProject) -> ProjectCreated:
+    return ProjectCreated(**_project_response(p).model_dump(), instance=instance_id())
+
+
+@router.post("", response_model=ProjectCreated, status_code=status.HTTP_201_CREATED)
 def create_project(
     req: ProjectCreate,
     response: Response,
@@ -44,7 +49,9 @@ def create_project(
     _: DBUser = Depends(verify_caller),
 ):
     """Create a project, or return the one already there (200) — so an agent provisioning its
-    own project can retry safely. Accepts an API key as well as the session JWT."""
+    own project can retry safely. Accepts an API key as well as the session JWT.
+
+    ``instance`` is a random id of this server's database, made once."""
     # The id becomes a Graphiti group_id and the primary key, so reject anything Graphiti will
     # refuse later: a bad id cannot be renamed afterwards.
     if problem := scope_error(req.id, "project_id"):
@@ -52,13 +59,13 @@ def create_project(
     existing = db.query(DBProject).filter(DBProject.id == req.id).first()
     if existing:
         response.status_code = status.HTTP_200_OK
-        return _project_response(existing)
+        return _created_response(existing)
 
     project = DBProject(id=req.id, name=req.name or req.id)
     db.add(project)
     db.commit()
     db.refresh(project)
-    return _project_response(project)
+    return _created_response(project)
 
 
 @router.get("", response_model=list[ProjectResponse])
@@ -301,6 +308,9 @@ async def get_fact_snapshot(
     *before* reading. A client pages the snapshot to the end, then follows
     ``/facts/feed?after=<feed_after>``. Changes made while it was paging show up in the feed
     as well, which is harmless because applying a fact twice changes nothing.
+
+    ``instance`` names the database. When it differs from the one a mirror was built from, the
+    data behind this address was recreated: drop the mirror and page the snapshot again.
     """
     try:
         feed_after = await asyncio.to_thread(latest_seq, project_id) if cursor is None else None
@@ -309,6 +319,7 @@ async def get_fact_snapshot(
         facts = await hydrate_edges(graphiti, project_id, [e.uuid for e in raw])
         return {
             "status": "success",
+            "instance": await asyncio.to_thread(instance_id),
             "feed_after": feed_after,
             "next_cursor": raw[-1].uuid if len(raw) == limit else None,
             "facts": [facts[e.uuid] for e in raw if e.uuid in facts],
@@ -338,7 +349,8 @@ async def get_fact_feed(
 
     Continue with ``after=next_after`` while ``has_more`` is true. No change is ever skipped:
     ``seq`` is assigned after the graph write commits. Start from ``/facts/snapshot``, not
-    from ``after=0``, because changes made before this log existed are not in it.
+    from ``after=0``, because changes made before this log existed are not in it. A position is
+    only good for the database it came from: start over when ``instance`` changes.
     """
     try:
         rows = await asyncio.to_thread(read_changes, project_id, after, limit)
@@ -359,6 +371,7 @@ async def get_fact_feed(
                 )
         return {
             "status": "success",
+            "instance": await asyncio.to_thread(instance_id),
             "next_after": rows[-1][0] if rows else after,
             "has_more": len(rows) == limit,
             "changes": changes,

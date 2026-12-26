@@ -12,6 +12,8 @@ Pins what a mirroring client (kode) relies on:
 4. Project-wide reads see every registered agent subgroup without scanning the graph, and
    the one-time backfill registers groups written before the registry existed.
 5. Token estimates do not undercount non-ASCII text.
+6. Snapshot and feed name the database they come from, the same one every time, and a new
+   database has another name.
 
 Stubs graphiti; needs no Neo4j or LLM.
 """
@@ -29,7 +31,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'feed
 
 from app import groups  # noqa: E402
 from app.models.database import (  # noqa: E402
-    Base, DBProject, DBSchemaMark, DBUser, SessionLocal, engine,
+    Base, DBProject, DBSchemaMark, DBUser, SessionLocal, engine, instance_id,
 )
 from app.routes import projects as proj  # noqa: E402
 from app.routes.memory import _estimate_tokens  # noqa: E402
@@ -222,6 +224,16 @@ def check_registry() -> None:
     print("8 OK  the one-time backfill registers pre-existing groups and never runs again")
 
 
+def check_instance() -> None:
+    user = _fresh()
+    g = _FakeGraphiti([], [])
+    first = asyncio.run(proj.get_fact_snapshot(PID, None, 2, g, user))["instance"]
+    assert first and _feed(g, user)["instance"] == first == instance_id()
+    _fresh()  # the database is recreated behind the same address
+    assert _feed(g, user)["instance"] not in ("", None, first)
+    print("10 OK  snapshot and feed carry the id of the database, and a new database has a new one")
+
+
 def check_token_estimate() -> None:
     english = "The quick brown fox jumps over the lazy dog " * 10
     assert _estimate_tokens(english) == (len(english) + 3) // 4
@@ -237,4 +249,5 @@ if __name__ == "__main__":
     check_snapshot()
     check_registry()
     check_token_estimate()
+    check_instance()
     print("\ntest_feed OK")

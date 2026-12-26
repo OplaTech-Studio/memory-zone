@@ -310,6 +310,37 @@ class DBSchemaMark(Base):
     done_at = Column(DateTime, default=utcnow, nullable=False)
 
 
+class DBInstance(Base):
+    """Which database this is: one row with a random id, made once. A client that mirrors facts
+    keeps a position in this database's change log; when the id behind an address changes, the
+    position means nothing any more and the client reads the snapshot again."""
+
+    __tablename__ = "instance"
+
+    key = Column(Integer, primary_key=True)  # always 1
+    id = Column(String, nullable=False)
+
+
+def instance_id() -> str:
+    from uuid import uuid4
+
+    from sqlalchemy.exc import IntegrityError
+
+    db = SessionLocal()
+    try:
+        row = db.get(DBInstance, 1)
+        if row is None:
+            db.add(DBInstance(key=1, id=str(uuid4())))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()  # another request made it first
+            row = db.get(DBInstance, 1)
+        return row.id
+    finally:
+        db.close()
+
+
 class DBLoginAttempt(Base):
     """One failed /auth/login, for the rate limiter. Only failures are stored, and a
     successful login deletes the caller's rows."""

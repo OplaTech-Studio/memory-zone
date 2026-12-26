@@ -81,6 +81,12 @@ class ProjectResponse(BaseModel):
     created_at: str
 
 
+class ProjectCreated(ProjectResponse):
+    # Random id of the server's database. A mirror that sees another one starts over from
+    # /facts/snapshot.
+    instance: str
+
+
 class ProjectUpdate(BaseModel):
     name: str
 
