@@ -183,6 +183,10 @@ def check_projects() -> str:
 
 def check_messages_and_jobs() -> None:
     call("POST", "/memory/add", 404, json={"project_id": "gone", "message": "x"})
+    document = {"file": ("notes.md", b"# Notes\n\nCheckout uses Stripe.")}
+    call("POST", "/kb/documents", 404, data={"project_id": "gone"}, files=document)
+    assert call("GET", "/kb/documents?project_id=gone", 200)["documents"] == []
+    assert call("POST", "/kb/documents", 200, data={"project_id": "p1"}, files=document)["job_ids"]
     job_id = str(uuid.uuid4())
     call("GET", f"/memory/jobs/{job_id}", 404)
     call("POST", "/memory/add", 200, json={"project_id": "p1", "message": "x", "job_id": job_id})

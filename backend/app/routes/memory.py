@@ -1000,8 +1000,12 @@ async def upload_document(
     nothing anywhere reports a contradiction. The removal is queued *before* the new chunks,
     so it runs first — and it carries a cutoff so it is
     still correct if a retry reorders them.
+
+    404 for a project that does not exist, as in ``/memory/add``: the worker would drop every
+    chunk.
     """
     _check_scope(project_id, None)
+    await asyncio.to_thread(require_project, project_id)
 
     filename = file.filename or "document"
     doc_id = (doc_id or "").strip() or slugify(filename)
