@@ -10,11 +10,17 @@ from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.nodes import EntityNode
 
 from app.auth import verify_caller
-from app.dependencies import get_graphiti
+from app.dependencies import get_graphiti, require_project
 from app.groups import enforce_scope, memory_group_id, project_of, register_group
-from app.models.database import DBUser
-from app.models.schemas import InjectEdgeRequest, InjectEntityRequest, InvalidateEdgeRequest
+from app.models.database import DBUser, instance_id
+from app.models.schemas import (
+    InjectEdgeRequest,
+    InjectEntityRequest,
+    InvalidateEdgeRequest,
+    StoreFactsRequest,
+)
 from app.services.fact_log import alog_edges, entity_edge_uuids, episode_edge_candidates
+from app.services.facts import EmbedderUnavailable, ForeignFact, store_facts
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +118,40 @@ async def inject_edge(
         # cross-project attempt both looked like a server fault, and the endpoint's whole
         # contract was invisible from outside. Same guard as get_edge_lineage below.
         raise
+    except Exception:
+        logger.exception("Graph operation failed")
+        raise HTTPException(status_code=500, detail="internal error")
+
+
+@router.post("/facts")
+async def add_facts(
+    req: StoreFactsRequest,
+    graphiti: Graphiti = Depends(get_graphiti),
+    api_user: DBUser = Depends(verify_caller),
+):
+    """Store 1 to 100 facts that are clean triples already (API key or signed-in session).
+
+    No LLM is called; only the embedder is. Each fact becomes an edge whose uuid is the
+    client's ``id``, between the entities named ``subject`` and ``object``, which are reused
+    when the project has them (case and surrounding spaces do not matter).
+
+    ``state`` is ``stored`` for a new fact, ``updated`` when something differed, ``unchanged``
+    otherwise, so a batch can be sent again safely. ``invalid_at`` ends a fact; leaving it out
+    never revives one. ``supersedes`` ends other facts of the project at this one's
+    ``valid_at``.
+
+    The batch is stored as a whole or not at all. 404: no such project. 409: an id belongs to
+    another project. 503: the embedder cannot be reached or refuses; send the batch again later.
+    """
+    await asyncio.to_thread(require_project, req.project_id)
+    try:
+        states = await store_facts(graphiti, req.project_id, req.facts, api_user.username)
+        return {"facts": states, "instance": await asyncio.to_thread(instance_id)}
+    except ForeignFact as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except EmbedderUnavailable as e:
+        logger.warning("Facts not stored, the embedder is unavailable: %s", e)
+        raise HTTPException(status_code=503, detail=f"embedder unavailable: {e}")
     except Exception:
         logger.exception("Graph operation failed")
         raise HTTPException(status_code=500, detail="internal error")

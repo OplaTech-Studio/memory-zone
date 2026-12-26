@@ -1,8 +1,10 @@
 """Pydantic request / response schemas."""
 
+from datetime import timezone
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, StringConstraints
 
 
 class AddMessageRequest(BaseModel):
@@ -64,6 +66,48 @@ class InjectEdgeRequest(BaseModel):
     target_node_uuid: str
     name: str
     fact: str
+
+
+def _canonical_uuid(v: str) -> str:
+    if str(UUID(v)) != v:
+        raise ValueError("must be a lower-case uuid with hyphens")
+    return v
+
+
+# Entity names and relations are keys of Neo4j range indexes, which hold up to 8 KB.
+_Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+_Time = Annotated[AwareDatetime, AfterValidator(lambda v: v.astimezone(timezone.utc))]
+
+
+class Fact(BaseModel):
+    """One fact as a clean triple, with the sentence that says it."""
+
+    # Chosen by the client and used as the uuid of the edge, letter for letter.
+    id: Annotated[str, AfterValidator(_canonical_uuid)]
+    subject: _Name
+    relation: _Name
+    object: _Name
+    fact: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536)]
+    valid_at: _Time
+    # When it stopped being true. None says nothing: it does not revive a fact that has ended.
+    invalid_at: _Time | None = None
+    # Edges this fact replaces. They end at once; an id the project does not have is ignored.
+    supersedes: list[str] = Field(default_factory=list, max_length=100)
+    session_id: _Name | None = None
+    source: _Name | None = None  # the client, such as "kode"
+
+
+def _distinct_ids(facts: list[Fact]) -> list[Fact]:
+    if len({f.id for f in facts}) != len(facts):
+        raise ValueError("the same id twice in one request")
+    return facts
+
+
+class StoreFactsRequest(BaseModel):
+    project_id: str
+    facts: Annotated[
+        list[Fact], Field(min_length=1, max_length=100), AfterValidator(_distinct_ids)
+    ]
 
 
 class InvalidateEdgeRequest(BaseModel):

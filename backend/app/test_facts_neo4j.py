@@ -1,0 +1,210 @@
+"""POST /facts and the search over its facts against a real Neo4j 5.26+. Skipped unless
+MZ_NEO4J_TEST_URI is set.
+
+    MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=... python -m app.test_facts_neo4j
+
+Runs the app in process with graphiti's real driver, an embedder that hashes words, and an LLM
+client that fails the test when it is called. Everything it writes belongs to projects with a
+random id, and is removed at the end.
+"""
+
+import asyncio
+import hashlib
+import math
+import os
+import sys
+import tempfile
+import uuid
+
+URI = os.environ.get("MZ_NEO4J_TEST_URI", "")
+if not URI:
+    print("test_facts_neo4j: skipped (set MZ_NEO4J_TEST_URI to run against a disposable Neo4j)")
+    sys.exit(0)
+
+os.environ.setdefault("NEO4J_PASSWORD", "x")
+os.environ.setdefault("ADMIN_PASSWORD", "x")
+os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
+os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'facts.db')}"
+# graphiti reports to its makers from the constructor unless told not to.
+os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
+
+import httpx  # noqa: E402
+from graphiti_core import Graphiti  # noqa: E402
+from graphiti_core.cross_encoder.client import CrossEncoderClient  # noqa: E402
+from graphiti_core.embedder.client import EmbedderClient  # noqa: E402
+from graphiti_core.llm_client.client import LLMClient  # noqa: E402
+
+from app.auth import hash_api_key  # noqa: E402
+from app.main import api, seed_defaults  # noqa: E402
+from app.models.database import DBAPIKey, DBProject, SessionLocal, init_db  # noqa: E402
+from app.services import code_graph  # noqa: E402
+
+P1, P2 = (f"facts-{uuid.uuid4().hex[:12]}" for _ in range(2))
+DIM = 64
+T1 = "2026-01-01T00:00:00+00:00"
+T2 = "2026-03-01T10:00:00.123456+00:00"
+T3 = "2026-05-01T00:00:00+00:00"
+
+
+class Embedder(EmbedderClient):
+    down = False
+
+    def __init__(self) -> None:
+        self.requests: list[list[str]] = []
+
+    def vector(self, text):
+        v = [0.0] * DIM
+        for word in text.lower().split():
+            v[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIM] += 1.0
+        norm = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / norm for x in v]
+
+    async def create(self, input_data):
+        return (await self.create_batch(input_data))[0]
+
+    async def create_batch(self, input_data_list):
+        if self.down:
+            raise ConnectionError("embedder is away")
+        self.requests.append(list(input_data_list))
+        return [self.vector(t) for t in input_data_list]
+
+
+class NoLLM(LLMClient):
+    async def _generate_response(self, *a, **k):
+        raise AssertionError("the LLM was called")
+
+
+class NoReranker(CrossEncoderClient):
+    async def rank(self, *a, **k):
+        raise AssertionError("the reranker was called")
+
+
+def fact(subject, relation, obj, sentence, valid_at=T1, **kw):
+    return {"id": str(uuid.uuid4()), "subject": subject, "relation": relation, "object": obj,
+            "fact": sentence, "valid_at": valid_at, "invalid_at": None, **kw}
+
+
+async def main() -> None:
+    init_db()
+    db = SessionLocal()
+    seed_defaults(db)
+    db.add_all([DBProject(id=P1, name=P1), DBProject(id=P2, name=P2),
+                DBAPIKey(hashed_key=hash_api_key("k"), prefix="k", name="k", user_id=1)])
+    db.commit()
+    db.close()
+
+    emb = Embedder()
+    g = Graphiti(URI, os.environ.get("MZ_NEO4J_TEST_USER", "neo4j"),
+                 os.environ.get("MZ_NEO4J_TEST_PASSWORD", ""),
+                 llm_client=NoLLM(None), embedder=emb, cross_encoder=NoReranker())
+    await g.build_indices_and_constraints()
+    await g.driver.execute_query("CALL db.awaitIndexes(120)")
+    api.state.graphiti = g
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://t",
+                               headers={"Authorization": "Bearer k"})
+
+    async def store(*facts, project=P1, status=200):
+        r = await client.post("/facts", json={"project_id": project, "facts": list(facts)})
+        assert r.status_code == status, (r.status_code, r.text)
+        return [f["state"] for f in r.json()["facts"]] if status == 200 else r.json()
+
+    async def snapshot(project=P1):
+        r = await client.get(f"/projects/{project}/facts/snapshot")
+        return {f["uuid"]: f for f in r.json()["facts"]}
+
+    async def feed(after=0):
+        return (await client.get(f"/projects/{P1}/facts/feed?after={after}")).json()
+
+    async def count(query, **kw):
+        return (await g.driver.execute_query(query, **kw)).records[0][0]
+
+    try:
+        stripe = fact("Checkout", "uses", "Stripe", "Checkout charges cards through Stripe",
+                      session_id="session-1", source="kode")
+        retry = fact(" checkout ", "retries", "Payment calls", "checkout retries payment calls twice")
+        assert await store(stripe, retry) == ["stored", "stored"]
+        assert len(emb.requests) == 1, "the batch was embedded in more than one request"
+        snap = await snapshot()
+        assert set(snap) == {stripe["id"], retry["id"]}, "the edge does not carry the client's id"
+        got = snap[stripe["id"]]
+        assert (got["source"], got["name"], got["target"], got["fact"], got["valid_at"]) == (
+            "Checkout", "uses", "Stripe", stripe["fact"], T1), got
+        assert got["invalid_at"] is None and got["expired_at"] is None
+        assert snap[retry["id"]]["source_uuid"] == got["source_uuid"], "entity made twice"
+        assert await count("MATCH (n:Entity {group_id: $g}) WHERE n.name_embedding IS NOT NULL "
+                           "RETURN count(n)", g=P1) == 3
+        print("1 OK  triples become edges with the client's ids, one entity per name, one request")
+
+        lineage = (await client.get(f"/edges/{stripe['id']}/lineage")).json()
+        assert [e["content"] for e in lineage["episodes"]] == [stripe["fact"]], lineage
+        assert "kode" in lineage["episodes"][0]["name"]
+        sagas = (await client.get(f"/projects/{P1}/sagas")).json()["sagas"]
+        assert [(s["name"], s["episodes_linked"]) for s in sagas] == [("session-1", 1)], sagas
+        print("2 OK  each fact has an episode, and its session is a thread")
+
+        body = await feed()
+        assert {(c["op"], c["uuid"]) for c in body["changes"]} == {
+            ("upsert", stripe["id"]), ("upsert", retry["id"])}
+        emb.requests.clear()
+        assert await store(stripe, retry) == ["unchanged", "unchanged"]
+        assert not emb.requests and not (await feed(body["next_after"]))["changes"]
+        print("3 OK  the same batch again changes nothing, embeds nothing and logs nothing")
+
+        reworded = {**stripe, "fact": "Checkout charges every card through Stripe"}
+        assert await store(reworded) == ["updated"]
+        ended = {**reworded, "invalid_at": T2}
+        emb.requests.clear()
+        assert await store(ended) == ["updated"] and not emb.requests
+        got = (await snapshot())[stripe["id"]]
+        assert got["fact"] == reworded["fact"] and got["invalid_at"] == T2 and got["expired_at"]
+        assert await store(reworded) == ["unchanged"], "a missing end date revived the fact"
+        assert (await snapshot())[stripe["id"]]["invalid_at"] == T2
+        moved = {**retry, "object": "Refunds"}
+        assert await store(moved) == ["updated"]
+        assert (await snapshot())[retry["id"]]["target"] == "Refunds"
+        assert await count("MATCH ()-[e:RELATES_TO {uuid: $u}]->() RETURN count(e)",
+                           u=retry["id"]) == 1
+        assert await count("MATCH (:Episodic)-[m:MENTIONS]->"
+                           "(n {name: 'Payment calls', group_id: $g}) RETURN count(m)", g=P1) == 0
+        print("4 OK  text, end date and endpoints can be updated; no end date revives nothing")
+
+        adyen = fact("checkout", "uses", "Adyen", "Checkout charges cards through Adyen", T3)
+        paypal = fact("checkout", "offers", "PayPal", "Checkout offers PayPal", T1)
+        await store(paypal)
+        await store(fact("other", "is", "elsewhere", "Another project's fact"), project=P2)
+        foreign = next(iter(await snapshot(P2)))
+        before = (await feed())["next_after"]
+        adyen["supersedes"] = [paypal["id"], stripe["id"], foreign, "no-such-id"]
+        assert await store(adyen) == ["stored"]
+        snap = await snapshot()
+        assert snap[paypal["id"]]["invalid_at"] == T3 and snap[paypal["id"]]["expired_at"]
+        assert snap[stripe["id"]]["invalid_at"] == T2, "a fact that had ended was ended again"
+        assert (await snapshot(P2))[foreign]["expired_at"] is None, "reached into another project"
+        assert {c["uuid"] for c in (await feed(before))["changes"]} == {adyen["id"], paypal["id"]}
+        print("5 OK  supersedes ends facts of this project only, and the feed says so")
+
+        await store({**adyen, "id": foreign}, project=P1, status=409)
+        emb.down = True
+        lost = fact("a", "b", "c", "never stored")
+        body = await store(lost, {**adyen, "fact": "changed"}, status=503)
+        assert "embedder is away" in body["detail"], body
+        snap = await snapshot()
+        assert lost["id"] not in snap and snap[adyen["id"]]["fact"] == adyen["fact"]
+        assert await store({**adyen, "invalid_at": "2199-01-01T00:00:00Z"}) == ["updated"]
+        assert (await snapshot())[adyen["id"]]["expired_at"] is None, "a future end is not the end"
+        emb.down = False
+        print("6 OK  409 for another project's id; 503 stores nothing; ending needs no embedder")
+
+        related = await code_graph.find_related_facts(g, P1, ["Adyen"])
+        assert adyen["id"] in {f["uuid"] for f in related}, related
+        print("7 OK  the facts linked to a code symbol include them")
+    finally:
+        await g.driver.execute_query(
+            "MATCH (n) WHERE n.group_id IN $g DETACH DELETE n", g=[P1, P2])
+        await client.aclose()
+        await g.close()
+    print("test_facts_neo4j: OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

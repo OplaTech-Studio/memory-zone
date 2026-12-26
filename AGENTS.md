@@ -41,10 +41,12 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 for f in src/lib/*.check.ts; do node --experimental-strip-types "$f" || exit 1; done
 ```
 
-`app.test_code_neo4j` is the one integration test. It skips itself unless `MZ_NEO4J_TEST_URI` is set. Point it only at a disposable Neo4j 5.26+: it recreates the server-wide `code_chunk_vec` index with its own dimension.
+`app.test_code_neo4j` and `app.test_facts_neo4j` are the integration tests. They skip themselves unless `MZ_NEO4J_TEST_URI` is set. Point them only at a disposable Neo4j 5.26+: the first one recreates the server-wide `code_chunk_vec` index with its own dimension.
 
 ```sh
-MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=... .venv/bin/python -m app.test_code_neo4j
+export MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=...
+.venv/bin/python -m app.test_code_neo4j
+.venv/bin/python -m app.test_facts_neo4j
 ```
 
 Each suite is a plain module with a docstring that states what it pins. Add new checks the same way (`backend/app/test_<topic>.py`, `frontend/src/lib/<name>.check.ts`) and add the suite name to the loop above.
@@ -89,6 +91,7 @@ frontend/src/
 - Memory is partitioned by `group_id`; code by `(repo_key, tree_id)`. Never write a mutation query that crosses them: flushing a project's memory must leave its code chunks alone, and deleting a checkout must leave facts alone. Cross-links between facts and code symbols/files are resolved dynamically at read time (`repo_key == project_id`).
 - Jobs of one project run one at a time, in order; different projects run in parallel up to `INGEST_CONCURRENCY`. `app.test_concurrency` pins this.
 - A failed job stays queued and is tried again after a pause, three attempts in all; the jobs behind it go ahead meanwhile. A provider answering 429 or 402 costs no attempt: the job reads `waiting for quota`, one probe at a time is sent with pauses growing to an hour, and the job is given up after 14 days. Only the worker may write a terminal state, because it refuses to run a job that has one. `app.test_queue` pins this.
+- `POST /facts` must never call the LLM, and calls the embedder before its first write, so a refused batch leaves nothing behind. The edge's uuid is the client's id. A fact sent without an end date never revives one that has ended.
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change.
 - `get_context` must never shorten its answer silently. When it drops items to fit `max_tokens` it appends `[Shortened to fit max_tokens=...: N facts withheld]` so the agent can ask again with a larger budget.
