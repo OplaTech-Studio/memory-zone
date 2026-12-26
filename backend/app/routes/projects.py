@@ -51,7 +51,8 @@ def create_project(
     """Create a project, or return the one already there (200) — so an agent provisioning its
     own project can retry safely. Accepts an API key as well as the session JWT.
 
-    ``instance`` is a random id of this server's database, made once."""
+    ``instance`` is a random id of this server's database, made once. ``features`` names what
+    the server can do beyond its first version, so a client need not probe for it."""
     # The id becomes a Graphiti group_id and the primary key, so reject anything Graphiti will
     # refuse later: a bad id cannot be renamed afterwards.
     if problem := scope_error(req.id, "project_id"):
