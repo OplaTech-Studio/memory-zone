@@ -20,7 +20,6 @@ from app.models.database import (
     DBProjectTokenUsage,
     DBRetrievalStats,
     DBUser,
-    DBWorkItem,
     instance_id,
     utcnow,
 )
@@ -28,7 +27,7 @@ from app.models.schemas import ProjectCreate, ProjectCreated, ProjectResponse, P
 from app.services import code_index
 from app.services.fact_log import hydrate_edges, latest_seq, log_reset, read_changes
 from app.services.queue import COMMUNITIES, publish
-from app.services.work import forget_summaries
+from app.services.work import forget_items
 
 logger = logging.getLogger(__name__)
 
@@ -446,7 +445,7 @@ async def _flush_project_graph(
             "kb_documents": db.query(DBKbDocument)
             .filter(DBKbDocument.project_id == project_id)
             .delete(synchronize_session=False),
-            "summaries": forget_summaries(db, project_id),
+            "summaries": forget_items(db, project_id, ("summary",)),  # they are memory
         }
         db.query(DBKbDocumentChunk).filter(
             DBKbDocumentChunk.project_id == project_id
@@ -581,9 +580,8 @@ async def delete_project(
             "retrieval_stats": db.query(DBRetrievalStats)
             .filter(DBRetrievalStats.project_id == project_id)
             .delete(synchronize_session=False),
-            "work_items": db.query(DBWorkItem)
-            .filter(DBWorkItem.project_id == project_id)
-            .delete(synchronize_session=False),
+            # Someone may make a project of this name again; the machines then hear of it.
+            "work_items": forget_items(db, project_id),
         }
         db.delete(project)
         counts["projects"] = 1

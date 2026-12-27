@@ -146,9 +146,14 @@ def check_feed() -> None:
         after = page["next_after"]
         if not page["has_more"]:
             break
-    all_rows = [seq for seq, _ in fact_log.read_changes(PID, 0, 1000)]
+    rows = fact_log.read_changes(PID, 0, 1000)
+    all_rows = [seq for seq, _ in rows]
+    assert sorted(u for _, u in rows if u) == ["e1", "e2", "e3"], "the log keeps one row for each fact"
     assert after == all_rows[-1], (after, all_rows)
     assert len(seen) == len(set(seen)), "a change was returned twice across pages"
+    fact_log.log_edges(PID, ["e1"])  # sent again: a mirror that has read all hears of it
+    assert [c["uuid"] for c in _feed(g, user, after=after)["changes"]] == ["e1"]
+    after = fact_log.latest_seq(PID)
     print("4 OK  paging with next_after ends at the last row and repeats nothing")
 
     # An edge whose endpoint is outside the project reads as deleted, never as a leak.

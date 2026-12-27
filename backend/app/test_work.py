@@ -105,7 +105,8 @@ def main() -> None:
     assert [i["id"] for i in changes()["items"] if i["kind"] == "plan"] == ["plan-2", "plan-3"]
     work.KEEP["plan"] = keep
 
-    # A flush takes the summaries, which are memory, and says so; a deleted project keeps nothing.
+    # A flush takes the summaries, which are memory, and says so; a deleted project keeps no
+    # content, but tells a machine that comes back after a project of that name was made again.
     seen = changes()["next_after"]
     graph = _FakeGraphiti()
     asyncio.run(flush_project_memory("p", confirm="p", graphiti=graph, caller=user, db=db))
@@ -115,9 +116,11 @@ def main() -> None:
     assert api.get("/projects/p/work").status_code == 404
     db.add(DBProject(id="p", name="p"))
     db.commit()
-    page = changes(after=seen)
-    assert page["items"] == [] and page["next_after"] < seen, page
-    assert put("p", "plan", "new") > seen, "a number was given twice"
+    put("p", "plan", "new", "content")
+    page = changes(after=seen, inline=100)
+    left = {(i["id"], i["deleted"], i["content"]) for i in page["items"]}
+    assert ("new", False, "content") in left and len(left) > 2, left
+    assert all(d and not c for i, d, c in left if i != "new"), left
 
     db.close()
     print("test_work: OK")

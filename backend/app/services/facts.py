@@ -68,11 +68,13 @@ MERGE (s)-[h:HAS_EPISODE]->(ep)
 ON CREATE SET h.uuid = randomUUID(), h.group_id = ep.group_id, h.created_at = $now
 """
 
+# Also returns those that had ended before, see the end of store_facts.
 _EXPIRE_SUPERSEDED = """
 UNWIND $rows AS row
 MATCH ()-[e:RELATES_TO {uuid: row.uuid}]->()
-WHERE e.group_id IN $gids AND e.expired_at IS NULL
-SET e.invalid_at = row.at, e.expired_at = $now
+WHERE e.group_id IN $gids
+SET e.invalid_at = CASE WHEN e.expired_at IS NULL THEN row.at ELSE e.invalid_at END,
+    e.expired_at = coalesce(e.expired_at, $now)
 RETURN e.uuid AS uuid
 """
 

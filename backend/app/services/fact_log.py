@@ -20,14 +20,23 @@ logger = logging.getLogger(__name__)
 
 
 def log_edges(project_id: str, edge_uuids: Iterable[str]) -> None:
-    """Append one row per distinct edge uuid. Never raises: losing a log row must not fail a
+    """Append one row per distinct edge uuid, in the place of its row before. Never raises: losing a log row must not fail a
     graph write that already committed, so a failure is logged loudly instead."""
     uuids = sorted({u for u in edge_uuids if u})
     if not uuids:
         return
     db = SessionLocal()
     try:
-        db.add_all(DBFactChange(project_id=project_id, edge_uuid=u) for u in uuids)
+        rows = [DBFactChange(project_id=project_id, edge_uuid=u) for u in uuids]
+        db.add_all(rows)
+        db.flush()
+        # After the new rows, as SQLite would give the seq of a last row again that is gone.
+        first = min(r.seq for r in rows)
+        for i in range(0, len(uuids), 500):
+            db.query(DBFactChange).filter(
+                DBFactChange.project_id == project_id, DBFactChange.seq < first,
+                DBFactChange.edge_uuid.in_(uuids[i:i + 500]),
+            ).delete(synchronize_session=False)
         db.commit()
     except Exception:
         db.rollback()

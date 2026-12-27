@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from datetime import datetime
 from types import SimpleNamespace
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
@@ -224,6 +225,16 @@ def check_queue_migration() -> None:
     with sqlite3.connect(backups[0]) as conn:
         old_cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
     assert "project_id" not in old_cols, "the backup must be the pre-migration file"
+    # Two changes of one start, within a second: the file from before the first one stays.
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("CREATE TABLE before_the_second (x)")
+    size = os.path.getsize(backups[0])
+    stamp, database.utcnow = database.utcnow, lambda: datetime.strptime(backups[0].rsplit("-", 1)[1], "%Y%m%d%H%M%S")
+    database._backup_sqlite("a second change")
+    database.utcnow = stamp
+    assert glob.glob(f"{DB_PATH}.bak-*") == backups and os.path.getsize(backups[0]) == size
+    with sqlite3.connect(backups[0]) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'before_the_second'").fetchone()
     print("4 OK  old queue and ledger rows gain the new columns, after one backup of the file")
 
 

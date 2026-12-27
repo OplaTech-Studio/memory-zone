@@ -280,7 +280,8 @@ class DBProjectGroup(Base):
 
 
 class DBFactChange(Base):
-    """Append-only log of facts (RELATES_TO edges) that may have changed, in commit order.
+    """Log of facts (RELATES_TO edges) that may have changed, in commit order, with the last
+    change of each.
 
     ``seq`` is assigned when the row is inserted, which happens after the graph write
     committed, so a client that has read every row up to ``seq`` N and asks for ``> N`` never
@@ -289,7 +290,7 @@ class DBFactChange(Base):
     later stamps were already read.
 
     A row says "re-read this edge", not what happened to it. The feed reads the edge's current
-    state, so a row for a deleted edge reports a deletion and duplicate rows are harmless.
+    state, so a row for a deleted edge reports a deletion, and the row before it says nothing more.
     ``edge_uuid`` NULL means the whole project was reset (flushed or deleted).
     """
 
@@ -463,6 +464,8 @@ def _backup_sqlite(reason: str) -> None:
 
     stamp = utcnow().strftime("%Y%m%d%H%M%S")
     target = f"{path}.bak-{stamp}"
+    if os.path.exists(target):  # from before an earlier change of this start
+        return
     # The online backup API copies a consistent snapshot even with WAL and open connections,
     # unlike copying the file, which can capture a half-written page.
     src = sqlite3.connect(path)

@@ -147,8 +147,10 @@ async def main() -> None:
             ("upsert", stripe["id"]), ("upsert", retry["id"])}
         emb.requests.clear()
         assert await store(stripe, retry) == ["unchanged", "unchanged"]
-        assert not emb.requests and not (await feed(body["next_after"]))["changes"]
-        print("3 OK  the same batch again changes nothing, embeds nothing and logs nothing")
+        # The client sends again what it got no answer for, so the machines are told again too.
+        again = (await feed(body["next_after"]))["changes"]
+        assert not emb.requests and {c["uuid"] for c in again} == {stripe["id"], retry["id"]}
+        print("3 OK  the same batch again changes nothing and embeds nothing, and is told again")
 
         reworded = {**stripe, "fact": "Checkout charges every card through Stripe"}
         assert await store(reworded) == ["updated"]
@@ -180,7 +182,13 @@ async def main() -> None:
         assert snap[paypal["id"]]["invalid_at"] == T3 and snap[paypal["id"]]["expired_at"]
         assert snap[stripe["id"]]["invalid_at"] == T2, "a fact that had ended was ended again"
         assert (await snapshot(P2))[foreign]["expired_at"] is None, "reached into another project"
-        assert {c["uuid"] for c in (await feed(before))["changes"]} == {adyen["id"], paypal["id"]}
+        ended = {adyen["id"], paypal["id"], stripe["id"]}
+        assert {c["uuid"] for c in (await feed(before))["changes"]} == ended
+        # The server died before it wrote that down, so the client sends the fact again.
+        before = (await feed())["next_after"]
+        assert await store(adyen) == ["unchanged"]
+        assert {c["uuid"] for c in (await feed(before))["changes"]} == ended
+        assert (await snapshot())[paypal["id"]]["invalid_at"] == T3
         print("5 OK  supersedes ends facts of this project only, and the feed says so")
 
         await store({**adyen, "id": foreign}, project=P1, status=409)

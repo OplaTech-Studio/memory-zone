@@ -23,11 +23,11 @@ def replace_item(db, project_id: str, kind: str, item_id: str, **values) -> int:
     return row.seq
 
 
-def forget_summaries(db, project_id: str) -> int:
-    """Summaries are memory, so they go with it. Their rows stay, to tell the machines."""
-    rows = db.query(DBWorkItem.item_id).filter_by(
-        project_id=project_id, kind="summary", deleted=False
+def forget_items(db, project_id: str, kinds=tuple(KEEP)) -> int:
+    """Delete the items of these kinds. Their rows stay without content, to tell the machines."""
+    rows = db.query(DBWorkItem.kind, DBWorkItem.item_id).filter(
+        DBWorkItem.project_id == project_id, DBWorkItem.kind.in_(kinds), DBWorkItem.deleted.is_(False)
     ).all()
-    for (item_id,) in rows:
-        replace_item(db, project_id, "summary", item_id, deleted=True)
+    for kind, item_id in rows:
+        replace_item(db, project_id, kind, item_id, deleted=True)
     return len(rows)
