@@ -406,7 +406,7 @@ For a program that keeps its own memory and shares it through this server, the w
 **Create the project.** `POST /projects` with `{"id": "my-project"}` creates it, or returns the one that exists. The answer also has:
 
 - `instance`: a random id of the server's database, returned by the fact snapshot and feed as well. A feed position is only good for the database it came from. When the id changes, the data was recreated: drop your copy and read `GET /projects/{id}/facts/snapshot` again. Do the same when the feed answers a `next_after` below the position you sent: the database was restored from a backup.
-- `features`: what the server can do beyond its first version. `"facts"` means that `POST /facts` exists.
+- `features`: what the server can do beyond its first version. `"facts"` means that `POST /facts` exists, and `"work"` that `/projects/{id}/work` does.
 
 **Store facts you already have.** `POST /memory/add` hands a text to the LLM, which decides what facts are in it. `POST /facts` takes 1 to 100 facts as they are. It needs the embedder but no LLM, so it works while the LLM quota is used up.
 
@@ -439,6 +439,8 @@ For a program that keeps its own memory and shares it through this server, the w
 | `num_results` | `10` | Most facts to return |
 | `current_only` | `false` | Leaves out facts that are no longer true. Also skips the optional reranker, so the only model call is one embedding of the question. |
 | `min_score` | none | Leaves out facts below this score. Without it a search always returns the nearest facts, related or not. |
+
+**Share work between machines.** `PUT /projects/{id}/work/{kind}/{item_id}` keeps a conversation (`session`), a plan (`plan`) or the summary of a conversation (`summary`) as it is: `{"title": "...", "meta": {...}, "content": "..."}`, up to 8 MB. The server reads none of it, so it needs no LLM and no embedder. `GET /projects/{id}/work?after=<seq>` lists what is new since then, `GET .../work/{kind}/{item_id}` returns one with its content, and `DELETE` removes it, which the list tells the other machines. A project keeps its newest 200 conversations, 500 plans and 2000 summaries. Clearing the memory of a project deletes its summaries, and deleting the project deletes all of it.
 
 ## How It Works
 

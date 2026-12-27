@@ -5,6 +5,7 @@ import logging
 import os
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     ForeignKey,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
 )
@@ -299,6 +301,34 @@ class DBFactChange(Base):
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
     __table_args__ = (Index("ix_fact_changes_project_seq", "project_id", "seq"),)
+
+
+class DBWorkItem(Base):
+    """Work that the machines of one user share: a conversation, a plan, the summary of a
+    conversation. The server keeps it as it came and reads none of it.
+
+    A change replaces the row, so the item gets a new ``seq`` and a client that asks for what is
+    after the last ``seq`` it saw misses nothing. A deleted item stays as a row without content.
+    """
+
+    __tablename__ = "work_items"
+
+    seq = Column(Integer, primary_key=True)
+    project_id = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    item_id = Column(String, nullable=False)
+    title = Column(String, nullable=False, default="")
+    meta = Column(Text, nullable=False, default="{}")  # JSON of the client
+    content = Column(Text, nullable=False, default="")
+    deleted = Column(Boolean, nullable=False, default=False)
+    updated_at = Column(DateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "kind", "item_id"),
+        Index("ix_work_items_project_seq", "project_id", "seq"),
+        # Without it SQLite gives the number of a deleted last row to the next one.
+        {"sqlite_autoincrement": True},
+    )
 
 
 class DBSchemaMark(Base):

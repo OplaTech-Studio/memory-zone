@@ -20,6 +20,7 @@ from app.models.database import (
     DBProjectTokenUsage,
     DBRetrievalStats,
     DBUser,
+    DBWorkItem,
     instance_id,
     utcnow,
 )
@@ -27,6 +28,7 @@ from app.models.schemas import ProjectCreate, ProjectCreated, ProjectResponse, P
 from app.services import code_index
 from app.services.fact_log import hydrate_edges, latest_seq, log_reset, read_changes
 from app.services.queue import COMMUNITIES, publish
+from app.services.work import forget_summaries
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +446,7 @@ async def _flush_project_graph(
             "kb_documents": db.query(DBKbDocument)
             .filter(DBKbDocument.project_id == project_id)
             .delete(synchronize_session=False),
+            "summaries": forget_summaries(db, project_id),
         }
         db.query(DBKbDocumentChunk).filter(
             DBKbDocumentChunk.project_id == project_id
@@ -488,7 +491,8 @@ async def flush_project_memory(
     recreate it.
 
     ``project_token_usage`` and ``retrieval_stats`` are deliberately kept: they record money
-    already spent and reads already served, and that history stays true after a flush.
+    already spent and reads already served, and that history stays true after a flush. Shared
+    conversations and plans (``/work``) are kept too; the summaries of conversations are memory.
 
     ``confirm`` has to repeat the id, for the same reason it does on delete: the destructive
     parameter is in the path, and there is no undo and no backup.
@@ -576,6 +580,9 @@ async def delete_project(
             .delete(synchronize_session=False),
             "retrieval_stats": db.query(DBRetrievalStats)
             .filter(DBRetrievalStats.project_id == project_id)
+            .delete(synchronize_session=False),
+            "work_items": db.query(DBWorkItem)
+            .filter(DBWorkItem.project_id == project_id)
             .delete(synchronize_session=False),
         }
         db.delete(project)

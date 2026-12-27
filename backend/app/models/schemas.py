@@ -137,8 +137,9 @@ class ProjectCreated(ProjectResponse):
     # Random id of the server's database. A mirror that sees another one starts over from
     # /facts/snapshot.
     instance: str
-    # What this server can do beyond its first version: "facts" is POST /facts.
-    features: list[str] = ["facts"]
+    # What this server can do beyond its first version: "facts" is POST /facts,
+    # "work" is /projects/{id}/work.
+    features: list[str] = ["facts", "work"]
 
 
 class ProjectUpdate(BaseModel):

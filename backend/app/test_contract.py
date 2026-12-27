@@ -174,7 +174,7 @@ def check_projects() -> str:
     assert client.get("/projects", headers={"Authorization": "Bearer wrong"}).status_code == 401
     new = call("POST", "/projects", 201, json={"id": "p2"})
     assert new.keys() == {"id", "name", "created_at", "instance", "features"}, new
-    assert new["features"] == ["facts"] and new["instance"]
+    assert new["features"] == ["facts", "work"] and new["instance"]
     again = call("POST", "/projects", 200, json={"id": "p2"})
     assert again == new
     print("ok: POST /projects names the database and the features, new project or not")

@@ -25,7 +25,7 @@ MAX_CHUNK_CONTENT_BYTES = 64 * 1024
 TREE_ID_PATTERN = r"^[a-f0-9]{32}$"
 
 
-class _BodyLimitRoute(APIRoute):
+class BodyLimitRoute(APIRoute):
     """Answer 413 for a body over MAX_BODY_BYTES, counting the stream itself so a chunked
     request without Content-Length is capped too, before anything is parsed."""
 
@@ -48,7 +48,7 @@ class _BodyLimitRoute(APIRoute):
         return limited
 
 
-router = APIRouter(prefix="/code", tags=["Code Index"], route_class=_BodyLimitRoute)
+router = APIRouter(prefix="/code", tags=["Code Index"], route_class=BodyLimitRoute)
 
 
 # Paths are deliberately unconstrained here: an invalid or secret path is skipped and reported
