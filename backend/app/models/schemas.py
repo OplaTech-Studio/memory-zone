@@ -138,8 +138,8 @@ class ProjectCreated(ProjectResponse):
     # /facts/snapshot.
     instance: str
     # What this server can do beyond its first version: "facts" is POST /facts,
-    # "work" is /projects/{id}/work.
-    features: list[str] = ["facts", "work"]
+    # "work" is /projects/{id}/work, and "notes" its items of the kind "note".
+    features: list[str] = ["facts", "work", "notes"]
 
 
 class ProjectUpdate(BaseModel):

@@ -91,6 +91,13 @@ def main() -> None:
         got = api.put(path, json=body).status_code
         assert got == want or isinstance(want, tuple) and got in want, (path, got)
 
+    # A note is a line; taken back, the other machines hear of it.
+    seen = put("q", "note", "n1", "- short answers")
+    page = changes("q", after=seen - 1, inline=100)
+    assert [i["content"] for i in page["items"]] == ["- short answers"], page
+    api.delete("/projects/q/work/note/n1")
+    assert [i["deleted"] for i in changes("q", after=seen)["items"]] == [True]
+
     # The oldest are let go.
     keep, work.KEEP["plan"] = work.KEEP["plan"], 2
     for n in range(4):

@@ -4,7 +4,7 @@ from app.models.database import DBWorkItem
 
 # How many items of a kind a project keeps; the oldest are let go. The machine that made one
 # still has it.
-KEEP = {"session": 200, "plan": 500, "summary": 2000}
+KEEP = {"session": 200, "plan": 500, "summary": 2000, "note": 500}
 
 
 def replace_item(db, project_id: str, kind: str, item_id: str, **values) -> int:

@@ -13,7 +13,8 @@ from app.models.database import DBUser, DBWorkItem, SessionLocal, instance_id
 from app.routes.code import BodyLimitRoute
 from app.services.work import replace_item
 
-Kind = Literal["session", "plan", "summary"]
+# A note is one line of what a user wants in all of their projects, under a project of its own.
+Kind = Literal["session", "plan", "summary", "note"]
 ItemID = Path(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 MAX_META_BYTES = 16 * 1024
 
