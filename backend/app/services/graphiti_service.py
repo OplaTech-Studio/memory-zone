@@ -199,6 +199,13 @@ async def verify_structured_output(llm_client, model: str) -> dict:
     return result
 
 
+async def _embeds(client: AsyncOpenAI, model: str) -> bool:
+    try:
+        return bool((await client.embeddings.create(model=model, input=["ready?"])).data)
+    except Exception:
+        return False
+
+
 async def preflight(kind: str, base_url: str | None, api_key: str, model: str) -> dict:
     """Log what an endpoint actually serves, and shout if the configured model isn't there.
 
@@ -223,6 +230,9 @@ async def preflight(kind: str, base_url: str | None, api_key: str, model: str) -
     client = AsyncOpenAI(api_key=api_key, base_url=base_url)
     try:
         served = [m.id for m in (await client.models.list()).data]
+        # Some providers list only their chat models, so an embedder is asked to embed.
+        if kind == "Embedder" and model not in served and await _embeds(client, model):
+            served.append(model)
     except Exception as e:
         logger.error(
             "%s PREFLIGHT FAILED: cannot reach %s/models (%s: %s). Ingestion will fail.",
