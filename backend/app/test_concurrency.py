@@ -144,6 +144,26 @@ def check_token_attribution() -> None:
     print("2 OK  concurrent jobs are billed their own tokens, and their edges reach the feed")
 
 
+def check_a_restarted_note_announces_all_of_it() -> None:
+    """The process that did the first parts was killed and has logged none of their facts."""
+    _fresh("p1")
+    db = SessionLocal()
+    db.add(DBIngestionJob(id="j1", status="processing", attempts=1, parts_done=1, edges='["first"]'))
+    db.commit()
+    db.close()
+
+    class _FakeGraphiti:
+        async def add_episode(self, **kwargs):
+            return SimpleNamespace(edges=[SimpleNamespace(uuid=kwargs["name"].split("(")[-1])])
+
+    note = "\n\n".join(["A paragraph of a long note. " * 40] * (settings.max_episode_chars // 500))
+    asyncio.run(memory_service.ingest_and_auto_process(
+        _FakeGraphiti(), "p1", None, note, None, "u", job_id="j1"))
+    told = [u for _, u in fact_log.read_changes("p1", 0, 100)]
+    assert told[0] == "first" and told[1].startswith("part 2/"), told
+    print("5 OK  a long note that a restart cut in two announces the facts of both halves")
+
+
 def check_job_id_idempotency() -> None:
     _fresh("p1")
     user = DBUser(username="admin", role="admin")
@@ -212,4 +232,5 @@ if __name__ == "__main__":
     check_token_attribution()
     check_job_id_idempotency()
     check_queue_migration()
+    check_a_restarted_note_announces_all_of_it()
     print("\ntest_concurrency OK")

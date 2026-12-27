@@ -208,8 +208,9 @@ async def ingest_and_auto_process(
                 )
         finally:
             job_token_usage.reset(usage_token)
-            # Logged even when a later part failed: the parts before it are in the graph.
-            await alog_edges(project_id, touched)
+            # Logged even when a later part failed: the parts before it are in the graph. So are
+            # those of a process that was restarted in the middle, which logged none of them.
+            await alog_edges(project_id, list(dict.fromkeys(edges + touched)))
         _add_project_tokens(project_id, usage[0], usage[1])
         _set_job_status(job_id, "done")
         logger.info("Ingestion done", extra={"job_id": job_id, "group_id": group_id})

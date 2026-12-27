@@ -264,7 +264,13 @@ def check_mirror(instance: str, facts: dict) -> None:
     assert old["expired_at"]
     print("ok: snapshot and feed carry the database id, and a superseded fact arrives as ended")
 
-    at = feed["next_after"]
+    # As after a server that died before it told anybody: the client sends the fact again.
+    assert store(new)["facts"][0]["state"] == "unchanged"
+    again = call("GET", f"/projects/p1/facts/feed?after={feed['next_after']}", 200)
+    assert new["id"] in {c["uuid"] for c in again["changes"]}, again
+    print("ok: a fact that is sent again is announced again")
+
+    at = again["next_after"]
     same = call("GET", f"/projects/p1/facts/feed?after={at}", 200)
     assert same["next_after"] == at and not same["changes"], same
     ahead = call("GET", f"/projects/p1/facts/feed?after={at + 500}", 200)

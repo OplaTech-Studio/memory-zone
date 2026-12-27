@@ -257,5 +257,7 @@ async def _store(
                     {"uuid": u, "at": at} for u, at in superseded.items()
                 ])
                 expired = [r["uuid"] for r in await res.data()]
-        await alog_edges(project_id, [*(f.id for f in changed), *expired])
+    # Also those that did not change: a server that died between the commit above and this
+    # line has told nobody, and the client sends the same facts again until it gets an answer.
+    await alog_edges(project_id, [*(f.id for f in facts), *expired])
     return [{"id": f.id, "state": states[f.id]} for f in facts]
