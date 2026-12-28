@@ -29,7 +29,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_BATCH_FILES = 80
@@ -144,13 +144,17 @@ def derive_tree_id(root: Path, git_dir: Path | None) -> str:
     return hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:32]
 
 
+def saved_project_id(git_dir: Path | None) -> str:
+    """The project that `install --project-id` wrote down for this repository, or nothing."""
+    proj_file = git_dir / "mz-project" if git_dir is not None else None
+    if proj_file is None or not proj_file.is_file():
+        return ""
+    return proj_file.read_text(encoding="utf-8", errors="replace").strip()
+
+
 def derive_default_project_id(root: Path, git_dir: Path | None) -> str:
-    if git_dir is not None:
-        proj_file = git_dir / "mz-project"
-        if proj_file.is_file():
-            saved = proj_file.read_text(encoding="utf-8", errors="replace").strip()
-            if saved:
-                return saved
+    if saved := saved_project_id(git_dir):
+        return saved
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", root.name).strip("-") or "repo"
     suffix = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
     return f"{slug}-{suffix}"[:64]
@@ -163,19 +167,24 @@ def load_config(repo_dir: Path, explicit_project: str = "") -> dict[str, str]:
         **_parse_env_file(home / ".config" / "memory-zone" / "env"),
     }
 
-    def pick(*keys: str) -> str:
+    def pick(*keys: str, sources: tuple[Mapping[str, str], ...] = (os.environ, file_env)) -> str:
         for k in keys:
-            val = (os.environ.get(k) or file_env.get(k) or "").strip()
-            if val:
-                return val
+            for source in sources:
+                if val := (source.get(k) or "").strip():
+                    return val
         return ""
 
     root, git_dir = resolve_git_root_and_dir(repo_dir)
     url = pick("MZ_URL", "MEMORY_ZONE_URL").rstrip("/")
     api_key = pick("MZ_API_KEY", "MEMORY_ZONE_API_KEY", "KODE_REMOTE_API_KEY")
+    # What a repository has written down goes before the file of the home directory, which is
+    # one for all repositories: the commits of the first went to the project of the second.
+    project_keys = ("MZ_PROJECT_ID", "MEMORY_ZONE_PROJECT_ID")
     project_id = (
         explicit_project.strip()
-        or pick("MZ_PROJECT_ID", "MEMORY_ZONE_PROJECT_ID")
+        or pick(*project_keys, sources=(os.environ,))
+        or saved_project_id(git_dir)
+        or pick(*project_keys, sources=(file_env,))
         or derive_default_project_id(root, git_dir)
     )
     return {

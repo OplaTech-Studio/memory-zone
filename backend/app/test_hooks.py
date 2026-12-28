@@ -241,11 +241,35 @@ def check_claude_code_hooks() -> None:
     print("ok: Claude SessionStart & Stop hooks inject context, redact secrets, and fail open")
 
 
+def check_each_repository_keeps_its_project() -> None:
+    """The file in the home directory is one for all repositories; what one was installed with is its own."""
+    home = Path(tempfile.mkdtemp())
+    (home / ".config" / "memory-zone").mkdir(parents=True)
+    (home / ".config" / "memory-zone" / "env").write_text("MZ_PROJECT_ID=second\n", encoding="utf-8")
+    first, plain = home / "first", home / "plain"
+    for repo in (first, plain):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    hook.install_git_hooks(first, project_id="first")
+    before = {k: os.environ.pop(k, None) for k in ("HOME", "MZ_PROJECT_ID", "MEMORY_ZONE_PROJECT_ID")}
+    os.environ["HOME"] = str(home)
+    try:
+        assert hook.load_config(first)["project_id"] == "first"
+        assert hook.load_config(plain)["project_id"] == "second"
+        assert hook.load_config(first, "given")["project_id"] == "given"
+        os.environ["MZ_PROJECT_ID"] = "for this run"
+        assert hook.load_config(first)["project_id"] == "for this run"
+    finally:
+        os.environ.pop("MZ_PROJECT_ID", None)
+        os.environ.update({k: v for k, v in before.items() if v is not None})
+    print("ok: a repository keeps the project it was installed with")
+
+
 def main() -> None:
     setup_app()
     check_route_and_redaction()
     check_git_hooks_and_incremental_sync()
     check_claude_code_hooks()
+    check_each_repository_keeps_its_project()
     print("test_hooks: OK")
 
 
