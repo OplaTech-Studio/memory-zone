@@ -10,6 +10,7 @@ project with an agent's group beside its own finds nothing in its own.
 the look-ups that graphiti makes while it takes in a message.
 """
 
+import logging
 import re
 import unicodedata
 from collections.abc import Callable
@@ -35,6 +36,8 @@ from graphiti_core.search.search_filters import (
     node_search_filter_query_constructor,
 )
 
+logger = logging.getLogger(__name__)
+
 NEO4J = GraphProvider.NEO4J
 
 # Lucene refuses a query of more than 1,024 clauses.
@@ -42,8 +45,9 @@ MAX_CLAUSES = 1_000
 # How many hits are taken from an index for one that is wanted. It cannot leave out facts that
 # have ended, and those of a fact that changed often look just like the one that holds now.
 POOL = 10
-# How much more a fact counts whose subject the question names, all of it, than one that
-# mentions the same words somewhere: "python is_pinned_to 3.13" for "python phiên bản mấy".
+# How much more a fact counts whose whole subject the question names than one that mentions the
+# same words somewhere: "python is_pinned_to 3.13" for "python phiên bản mấy". Half the subject
+# counts half.
 SUBJECT_WEIGHT = 1.0
 
 # Words that a question is made of and that say nothing about what it asks for, longer phrases
@@ -230,7 +234,7 @@ async def _find(
     said = {_fold(p) for w in words for p in _parts(w)}
 
     def weight(record) -> float:
-        subject = {_fold(p) for w in _words(record["subject"]) for p in _parts(w)}
+        subject = {_fold(p) for w in _words(record["subject"] or "") for p in _parts(w)}
         named = len(subject & said) / len(subject) if subject else 0
         return record["score"] * (1 + SUBJECT_WEIGHT * named)
 
@@ -273,7 +277,8 @@ async def create_folded_indexes(driver) -> None:
     """A second index beside each full-text index of graphiti, which takes "đợi" and "doi" for the
     same word. Neo4j fills them from the texts it has, about 20,000 a second, and the start waits
     for that. A version that does not know them is not disturbed by them."""
-    for kind in (_FACTS, _ENTITIES, _EPISODES, _COMMUNITIES):
+    kinds = (_FACTS, _ENTITIES, _EPISODES, _COMMUNITIES)
+    for kind in kinds:
         # The group id first: over the same properties in graphiti's order, Neo4j takes it for
         # the index that is there already and makes none.
         fields = ", ".join(f"{kind.var}.{f}" for f in ("group_id", *kind.fields))
@@ -282,4 +287,9 @@ async def create_folded_indexes(driver) -> None:
             f"ON EACH [{fields}] OPTIONS {{indexConfig: "
             "{`fulltext.analyzer`: 'standard-folding'}}"
         )
-    await driver.execute_query("CALL db.awaitIndexes(300)")
+    for kind in kinds:
+        try:
+            await driver.execute_query("CALL db.awaitIndex($name, 300)", name=f"{kind.index}_folded")
+        except Exception:
+            logger.exception("Full-text index %s_folded is not ready. Until it is, searches "
+                             "without tone marks fail", kind.index)
