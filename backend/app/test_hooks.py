@@ -120,6 +120,7 @@ def check_git_hooks_and_incremental_sync() -> None:
                 extra = [p for p in server_shas if p not in client_map]
                 return 200, {"missing_or_changed": missing, "extra_on_server": extra, "rejected_paths": []}
             if url.endswith("/code/index-files"):
+                assert timeout >= 60, f"a batch of a large repository gets only {timeout} seconds"
                 for f in payload["files"]:
                     server_shas[f["rel_path"]] = hook.hashlib.sha256(f["content"].encode()).hexdigest()
                 for d in payload.get("deleted_paths") or []:

@@ -37,6 +37,10 @@ MAX_BATCH_BYTES = 3_500_000
 HOOK_MARKER_BEGIN = "# --- BEGIN memory-zone auto-hook ---"
 HOOK_MARKER_END = "# --- END memory-zone auto-hook ---"
 
+# The server parses a whole batch before it answers. The git hooks run in the background,
+# so nobody waits, and a first upload of a large repository must not stop half way.
+INDEX_TIMEOUT = 120.0
+
 SKIP_DIRS = frozenset({
     ".git", "node_modules", ".next", "dist", "build", "out", "target", "vendor",
     ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -344,7 +348,7 @@ def sync_code_worktree(
                 "deleted_paths": dels,
                 "replace_all": False,
             },
-            timeout,
+            max(timeout, INDEX_TIMEOUT),
         )
         if st_code != 200:
             return {"status": "error", "code": st_code, "detail": res}
