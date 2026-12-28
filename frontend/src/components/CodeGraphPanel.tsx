@@ -42,6 +42,12 @@ interface GraphNode {
   y?: number;
 }
 
+/** What is used of the methods of the graph. */
+interface GraphHandle {
+  zoomToFit: (ms?: number, padding?: number) => void;
+  d3Force: (name: "charge") => { strength: (v: number) => { distanceMax: (v: number) => unknown } };
+}
+
 interface GraphLink {
   // force-graph replaces the ids with the nodes themselves.
   source: string | GraphNode;
@@ -251,7 +257,7 @@ export default function CodeGraphPanel({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inspectorRef = useRef<HTMLElement | null>(null);
-  const fgRef = useRef<{ zoomToFit: (ms?: number, padding?: number) => void } | undefined>(undefined);
+  const fgRef = useRef<GraphHandle | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 640, height: 560 });
   const [expanded, setExpanded] = useState(false);
   // One in-flight request per kind: a newer click aborts the older one (lib/latestRequest.ts).
@@ -260,6 +266,13 @@ export default function CodeGraphPanel({
   // Fit once per loaded graph, when its layout has settled. A fixed timer fired before the
   // nodes had spread out, and fitting on every engine stop would undo the user's zoom after a drag.
   const fitPending = useRef(false);
+
+  // By default the nodes are so close that their names cover each other. The reach is limited, or
+  // parts without a connection would push each other out of sight.
+  const attachGraph = useCallback((graph: GraphHandle | null) => {
+    fgRef.current = graph;
+    graph?.d3Force("charge").strength(-120).distanceMax(200);
+  }, []);
 
   useEffect(() => {
     const inspect = inspectReq.current;
@@ -503,7 +516,7 @@ export default function CodeGraphPanel({
             {simData.nodes.length > 0 ? (
               <Suspense fallback={null}>
                 <ForceGraph2D
-                  ref={fgRef as never}
+                  ref={attachGraph as never}
                   width={canvasSize.width}
                   height={canvasSize.height}
                   backgroundColor="#09090b"
