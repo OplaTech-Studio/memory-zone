@@ -66,7 +66,6 @@ SETTINGS_SUFFIXES = (
     ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".json", ".tfvars", ".envrc",
 )
 
-# The last one goes by the name in front of the value, see redact_file.
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (  # with the key behind it: code and documentation name the first line alone
         re.compile(
@@ -82,15 +81,24 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']*):[^\s/@\"']+@"), r"\1:[REDACTED]@"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED_BEARER]"),
-    (
-        re.compile(
-            r"""(?i)\b([A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE)["']?)"""
-            # On one line, and no list, reference, switch or small number.
-            r"""([ \t]*[:=][ \t]*)(?!(?:true|false|null|none|\d{1,5})\b)(?:(["'])[^"'\n]+\3|[^\s"'{}\[\]|>&*$,][^\s,}\]]*)"""
-        ),
-        r"\1\2\3[REDACTED]\3",
-    ),
 )
+
+# What stands behind a name such as DB_PASSWORD.
+_SECRET_NAME = r"""(?i)\b([A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE)["']?)"""
+_QUOTED = r""""[^"\n]+"|'[^'\n]+'"""
+# In a message all of it goes. In a file with settings it stays on its line, and what is a list, a
+# reference, a switch or a small number stays, so that the file can still be read.
+_IN_MESSAGE = re.compile(_SECRET_NAME + r"(\s*[:=]\s*)(" + _QUOTED + r"|\S+)")
+_IN_SETTINGS = re.compile(
+    _SECRET_NAME + r"([ \t]*[:=][ \t]*)(?!(?:true|false|null|none|\d{1,5})(?:[\s,}\]]|$))("
+    + _QUOTED + r"""|[^\s"'{}\[\]|>&*$,][^\s,}\]]*)"""
+)
+
+
+def _hide(match: re.Match[str]) -> str:
+    quote = match[3][0] if match[3][0] in "\"'" else ""
+    return f"{match[1]}{match[2]}{quote}[REDACTED]{quote}"
+
 
 TransportFn = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, Any]]
 
@@ -99,16 +107,15 @@ def redact_secrets(text: str) -> str:
     out = text or ""
     for pat, repl in _REDACT_RULES:
         out = pat.sub(repl, out)
-    return out
+    return _IN_MESSAGE.sub(_hide, out)
 
 
 def redact_file(rel_path: str, text: str) -> str:
     """The text of a file without secrets. In a program "password: str" and "token = read()" are
     no secrets, so what stands behind such a name goes only from files with settings."""
-    settings = rel_path.lower().endswith(SETTINGS_SUFFIXES)
-    for pattern, repl in _REDACT_RULES if settings else _REDACT_RULES[:-1]:
+    for pattern, repl in _REDACT_RULES:
         text = pattern.sub(repl, text)
-    return text
+    return _IN_SETTINGS.sub(_hide, text) if rel_path.lower().endswith(SETTINGS_SUFFIXES) else text
 
 
 def is_secret_or_ignored(rel_path: str) -> bool:
@@ -673,17 +680,20 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
     # Where git looks for them: not in the folder of a linked worktree, and elsewhere with
     # core.hooksPath. A hook runs in the checkout of the commit, which is $PWD.
     common = common_git_dir(git_dir).resolve()
+    # Written down also when it was not given: a linked worktree would get a project of its own,
+    # or give its name to all.
+    main_checkout = common.parent if common.name == ".git" else root
+    project = load_config(main_checkout, project_id)["project_id"]
+    (common / "mz-project").write_text(project + "\n", encoding="utf-8")
     hooks_dir = (root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")).resolve()
     if ".husky" in hooks_dir.parts or not any(hooks_dir.is_relative_to(d) for d in (root.resolve(), common)):
         raise RuntimeError(
             f"git reads the hooks of this repository from {hooks_dir}, which is shared with others or belongs to "
-            f"husky. Nothing was installed; add this line to your post-commit hook yourself:\n"
+            f"husky. No hook was installed. This line in your post-commit hook does the same, and only for "
+            f"repositories that install-git was run in:\n"
+            f'[ ! -f "$(git rev-parse --git-common-dir)/mz-project" ] || '
             f'python3 "{(script_path or Path(__file__)).resolve()}" git-post-commit --repo-dir "$PWD" --background || true'
         )
-
-    # Written down also when it was not given: a linked worktree would get a project of its own.
-    project = load_config(root, project_id)["project_id"]
-    (common / "mz-project").write_text(project + "\n", encoding="utf-8")
 
     self_path = (script_path or Path(__file__)).resolve()
     py = sys.executable or "python3"
@@ -764,9 +774,9 @@ def main(argv: list[str] | None = None) -> int:
                 _spawn_detached(fwd)
                 return 0
             cfg = load_config(Path(args.repo_dir), args.project_id)
-            if any((Path(cfg["git_dir"]) / d).exists() for d in ("rebase-merge", "rebase-apply")):
-                return 0  # each commit of a rebase has been told before
-            if not args.no_commit_memory:  # first: it is short, and the code may not get through
+            # Each commit of a rebase has been told before.
+            rebase = any((Path(cfg["git_dir"]) / d).exists() for d in ("rebase-merge", "rebase-apply"))
+            if not args.no_commit_memory and not rebase:  # first: it is short, and the code may not get through
                 record_git_commit_episode(cfg)
             sync_code_worktree(cfg)
             return 0

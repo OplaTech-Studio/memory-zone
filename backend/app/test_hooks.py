@@ -86,6 +86,12 @@ def check_route_and_redaction() -> None:
     ):
         clean = hook.redact_secrets(text)
         assert secret not in clean and "[REDACTED" in clean, clean
+    for secret, text in (
+        ("$ecret", "DB_PASSWORD=$ecret1"), ("it's", 'password: "it\'s mine"'), ("12345-abc", "token: 12345-abc"),
+        ("none-of", "secret=none-of-yours"), ("8231", "PASSWORD=8231"), ("*star", "password = *star"),
+    ):
+        assert secret not in hook.redact_secrets(text), hook.redact_secrets(text)
+    assert "it's" not in hook.redact_file("a.yaml", 'password: "it\'s mine"') and "12345" not in hook.redact_file("a.yaml", "token: 12345-abc")
     assert hook.redact_secrets("go on") == "go on" and "and go on" in hook.redact_secrets('"password": "x y", and go on')
 
     # A file with settings loses them too; a program keeps its types and calls.
@@ -285,6 +291,34 @@ def check_linked_worktree_and_missed_commits() -> None:
             raise AssertionError("installed for every repository on the machine")
         except RuntimeError as e:
             assert str(shared) in str(e) and not list(shared.iterdir()), e
+            line = str(e).splitlines()[-1]
+
+        # Its line does the same where install-git was run, and nothing elsewhere.
+        (shared / "post-commit").write_text("#!/bin/sh\n" + line.replace("--background", "") + "\n", encoding="utf-8")
+        (shared / "post-commit").chmod(0o755)
+        other = home / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other, env=env, check=True)
+        subprocess.run(["git", "config", "core.hooksPath", str(shared)], cwd=other, env=env, check=True)
+        sent.clear()
+        git("commit", "-q", "--allow-empty", "-m", "not yours", cwd=other)
+        assert not sent, sent
+        git("commit", "-q", "--allow-empty", "-m", "by the line", cwd=main_dir)
+        assert [p for p, _ in commits()] == ["shop-project"], commits()
+
+        # Without a name of its own the repository is called like the main checkout.
+        named = home / "plain"
+        named.mkdir()
+        git("init", "-q", cwd=named)
+        git("commit", "-q", "--allow-empty", "-m", "one", cwd=named)
+        git("worktree", "add", "-q", str(home / "plain-fix"), cwd=named)
+        before = {k: os.environ.pop(k) for k in ("MZ_PROJECT_ID", "MEMORY_ZONE_PROJECT_ID") if k in os.environ}
+        saved_home, os.environ["HOME"] = os.environ.get("HOME", ""), str(home)
+        try:
+            called = hook.install_git_hooks(home / "plain-fix")["project_id"]
+        finally:
+            os.environ.update(before, HOME=saved_home)
+        assert called.startswith("plain-") and not called.startswith("plain-fix"), called
 
         # What git ignores stays here, also when git does not answer.
         real, hook._git_output = hook._git_output, lambda *a, **kw: None
