@@ -10,9 +10,14 @@ six projects against a real Neo4j 5.26+. Skipped unless MZ_NEO4J_TEST_URI is set
 An older version is measured by copying this file and search_quality_data.py into its app/ and
 running it there with --output. The run fails when the search finds less than FLOORS.
 
-No model takes part. The embedder here gives every text a direction of its own, so no two are
-alike and only the words of a question can find a fact: the least that the search does when
-embeddings add nothing. The app is started the way the server starts it, and asked over HTTP as
+With MZ_QUALITY_EMBEDDER_URL (an OpenAI-compatible address that ends in /v1) and
+MZ_QUALITY_EMBEDDER_MODEL, and EMBEDDER_API_KEY where one is needed, the facts and questions are
+embedded by a real model, asked as the server asks it. EMBEDDING_DIM has to be its vector size.
+There are no floors then, as each model finds something else.
+
+Without them no model takes part. The embedder here gives every text a direction of its own, so
+no two are alike and only the words of a question can find a fact: the least that the search does
+when embeddings add nothing. The app is started the way the server starts it, and asked over HTTP as
 an agent asks (ten facts, only those that are true now).
 
 "found first" and "found in 5" are the share of questions with an answer at the top and among
@@ -47,6 +52,10 @@ os.environ["NEO4J_PASSWORD"] = os.environ.get("MZ_NEO4J_TEST_PASSWORD", "") or "
 # Without an address nothing is asked of a model at the start.
 for name in ("OPENAI_BASE_URL", "LLM_BASE_URL", "EMBEDDER_BASE_URL", "RERANKER_MODEL"):
     os.environ[name] = ""
+MODEL_URL = os.environ.get("MZ_QUALITY_EMBEDDER_URL", "")
+if MODEL_URL:
+    os.environ["EMBEDDER_BASE_URL"] = MODEL_URL
+    os.environ["EMBEDDER_MODEL"] = os.environ["MZ_QUALITY_EMBEDDER_MODEL"]
 os.environ["STRUCTURED_OUTPUT_PROBE_ENABLED"] = "false"
 
 import httpx  # noqa: E402
@@ -73,6 +82,19 @@ class NothingAlike(Embedder):
         seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big")
         v = np.random.default_rng(seed).standard_normal(DIM)
         return (v / np.linalg.norm(v)).tolist()
+
+
+class Switched(Embedder):
+    """The embedder of the server, which can be away."""
+
+    def __init__(self, real) -> None:
+        super().__init__()
+        self.real = real
+
+    async def create_batch(self, input_data_list):
+        if self.down:
+            raise ConnectionError("embedder is away")
+        return await self.real.create_batch(input_data_list)
 
 
 def project_id(alias: str) -> str:
@@ -148,8 +170,8 @@ FLOORS = {
 
 
 class Bench:
-    def __init__(self, graphiti, client) -> None:
-        self.graphiti, self.client = graphiti, client
+    def __init__(self, graphiti, client, ask_for: int = ASKED_FOR) -> None:
+        self.graphiti, self.client, self.ask_for = graphiti, client, ask_for
         self.times: list[float] = []
         self.errors = 0
 
@@ -159,16 +181,18 @@ class Bench:
                 "/facts", json={"project_id": project, "facts": facts[i:i + 100]})
             assert r.status_code == 200, (r.status_code, r.text)
 
-    async def search(self, project: str, query: str) -> list[str]:
-        """The ids of the facts found, best first. A search that fails finds nothing, and counts."""
+    async def search(self, project: str, query: str) -> dict[str, float | None]:
+        """The ids of the facts found, best first, with their scores. A search that fails finds
+        nothing, and counts."""
         began = time.perf_counter()
         r = await self.client.post("/memory/search", json={
-            "project_id": project, "query": query, "num_results": ASKED_FOR, "current_only": True})
+            "project_id": project, "query": query, "num_results": self.ask_for,
+            "current_only": True})
         self.times.append((time.perf_counter() - began) * 1000)
         if r.status_code != 200:
             self.errors += 1
-            return []
-        return [e["uuid"] for e in r.json()["raw_edges"]]
+            return {}
+        return {e["uuid"]: e["score"] for e in r.json()["raw_edges"]}
 
     async def ask(
         self, questions: dict[str, str], place: str = "", before: str = ""
@@ -185,7 +209,9 @@ class Bench:
                 rank = next((n for n, u in enumerate(found, 1) if u in answers), 0)
                 out[f"{alias}: {query}"] = {
                     "kind": kind, "rank": rank, "extra": 0 if answers else len(found),
-                    "failed": self.errors - errors}
+                    "failed": self.errors - errors,
+                    # For whoever wants to try another order: is it an answer, and its score.
+                    "found": [[u in answers, score] for u, score in found.items()]}
         return out
 
 
@@ -249,7 +275,7 @@ async def forget_words() -> None:
             await driver.execute_query(f"DROP INDEX `{record['name']}`")
 
 
-async def run(speed: bool) -> dict:
+async def run(speed: bool, ask_for: int) -> dict:
     init_db()
     db = SessionLocal()
     seed_defaults(db)
@@ -261,14 +287,14 @@ async def run(speed: bool) -> dict:
 
     await forget_words()
     graphiti = await init_graphiti()
-    embedder = NothingAlike()
+    embedder = Switched(graphiti.embedder) if MODEL_URL else NothingAlike()
     graphiti.embedder = graphiti.clients.embedder = embedder
     graphiti.llm_client = graphiti.clients.llm_client = NoLLM(None)
     await graphiti.driver.execute_query("CALL db.awaitIndexes(120)")
     api.state.graphiti = graphiti
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://t",
                                headers={"Authorization": "Bearer k"}, timeout=120)
-    bench = Bench(graphiti, client)
+    bench = Bench(graphiti, client, ask_for)
     try:
         for alias in FACTS:
             await bench.store(project_id(alias), wire_facts(alias))
@@ -368,18 +394,19 @@ def main() -> None:
     parser.add_argument("--output")
     parser.add_argument("--compare")
     parser.add_argument("--speed", action="store_true")
+    parser.add_argument("--ask-for", type=int, default=ASKED_FOR, metavar="FACTS")
     args = parser.parse_args()
     before = None
     if args.compare:
         with open(args.compare) as f:
             before = json.load(f)
-    report = asyncio.run(run(args.speed))
+    report = asyncio.run(run(args.speed, args.ask_for))
     if args.output:
         with open(args.output, "w") as f:
             json.dump(report, f, ensure_ascii=False, indent=1)
     show(report, before)
     worse = []
-    for part, (first, in_five) in FLOORS.items():
+    for part, (first, in_five) in FLOORS.items() if not MODEL_URL else ():
         now = summary(report[part])
         if now["found first"] < first or now["found in 5"] < in_five or "searches that failed" in now:
             worse.append(f"{part}: {now}, wanted at least {first} and {in_five}")

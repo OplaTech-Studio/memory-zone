@@ -49,7 +49,7 @@ export MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=...
 .venv/bin/python -m app.test_facts_neo4j
 ```
 
-`app.test_search_quality` measures how often a search finds the fact that answers a question, on invented facts and without a model. Run it before and after a change to the search (`--output before.json`, then `--compare before.json`). Do not look at single results of its held-out questions while you work on the search, and do not tune to them.
+`app.test_search_quality` measures how often a search finds the fact that answers a question, on invented facts and without a model, or with a real embedder when `MZ_QUALITY_EMBEDDER_URL` and `MZ_QUALITY_EMBEDDER_MODEL` are set. Run it before and after a change to the search (`--output before.json`, then `--compare before.json`). Do not look at single results of its held-out questions while you work on the search, and do not tune to them.
 
 `app.test_contract` asks the real app, over HTTP, for the status codes and fields that clients such as `kode` act on. A change that breaks it breaks them.
 
