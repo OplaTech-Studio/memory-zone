@@ -10,6 +10,10 @@ stored is ``subject relation object: detail``, as kode words it.
 QUESTIONS and HELD_OUT: per kind one question a line, ``project | question | keys that answer it``.
 HELD_OUT was written together with QUESTIONS, before the search was changed, and is for measuring
 only: the benchmark prints no single result of it, so that nobody tunes the search to it.
+
+INSTRUCTIONS and HELD_OUT_INSTRUCTIONS are what people type to a coding agent when they ask
+nothing, with every fact that would help with it. Written before the rule for ``sure`` facts, and
+dealt out in turn.
 """
 
 FACTS: dict[str, str] = {
@@ -503,5 +507,53 @@ ferry | Zalo mini app | -
 lab | kính hiển vi điện tử đặt lịch | -
 meter | LoRaWAN gateway firmware key | -
 editor | WebSocket reconnect jitter | -
+""",
+}
+
+INSTRUCTIONS: dict[str, str] = {
+    "instruction": """
+bakery | sửa lỗi in phiếu bếp ra toàn ô vuông | b08 b09
+bakery | viết migration thêm cột ghi chú cho bảng đơn hàng | b33
+ferry | thêm test cho đặt vé | f27 f28 f04 f03
+ferry | doi sang tai khoan thanh toan moi | f06 f41 f07
+ferry | thêm cột ghi chú cho khách vào database | f14 f15 f13 f12
+lab | fix the crash when importing a pH file | l08 l07
+lab | thêm thư viện vẽ biểu đồ 3D | l13 l24 l04
+meter | viết hàm tính điện tiêu thụ giữa hai lần đọc | m38 m37 m36
+clips | update ffmpeg to 8.0 | c01 c34
+editor | thêm phím tắt để cắt đoạn phim | e13 e14
+editor | refactor component timeline cho gọn | e24 e02
+editor | tao nhanh moi cho phan sua loi | e42
+""",
+    "not there": """
+bakery | giải thích đoạn code này giúp mình | -
+lab | viết README cho repo | -
+meter | chạy lại lệnh vừa rồi | -
+clips | explain what this regex does | -
+""",
+}
+
+HELD_OUT_INSTRUCTIONS: dict[str, str] = {
+    "instruction": """
+bakery | thêm trạng thái hủy vào đơn hàng | b42 b43
+bakery | commit giúp mình phần vừa sửa | b23
+bakery | lam man hinh doanh thu theo ngay | b26 b25 b49
+ferry | add a Korean translation for the refund page | f42 f08
+ferry | cài thêm thư viện gửi email | f21 f26
+lab | tang toc trang danh sach ket qua do | l41 l42
+lab | explain this function to me | l30
+lab | deploy bản mới lên server | l25 l39 l24
+meter | refactor error handling in the parser | m25 m24 m07
+meter | đẩy firmware mới ra toàn bộ đồng hồ | m19 m20 m17 m18
+clips | video dài bị treo giữa chừng, tìm nguyên nhân | c14 c04 c03 c37
+clips | xóa các file tạm cũ | c14 c15
+editor | sửa cái timeline bị giật khi kéo | e02 e15
+editor | merge giúp mình pull request này | e43 e26
+""",
+    "not there": """
+ferry | đổi tên biến cho dễ đọc | -
+editor | tìm chỗ nào gọi hàm này | -
+bakery | cảm ơn, làm tiếp đi | -
+meter | in ra nội dung file vừa tạo | -
 """,
 }
