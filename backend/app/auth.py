@@ -97,7 +97,7 @@ def get_current_user(
     if payload.get("pw") != password_mark(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="The password has changed, sign in again",
+            detail="This session has ended, sign in again",
         )
     # End the read transaction here rather than letting it run to the end of the request. A
     # Session holds its pooled connection from the first SELECT until commit or close, and

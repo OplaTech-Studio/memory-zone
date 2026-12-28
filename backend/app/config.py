@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     jwt_secret_key: str
     # Failed sign-ins per (client ip, username) per window before 429. 0 disables the limiter.
     login_max_attempts: int = 10
+    # Whose X-Forwarded-For and -Proto count: by default a proxy on this machine or in a private
+    # network. With "*" a client writes its own address there.
+    forwarded_allow_ips: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
     login_window_seconds: int = 300
 
     @field_validator("jwt_secret_key")

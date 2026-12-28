@@ -32,7 +32,6 @@ from graphiti_core.search.search_config import SearchResults  # noqa: E402
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware  # noqa: E402
 
 import mcp_server  # noqa: E402
-from run import PROXIES  # noqa: E402
 from app.auth import hash_api_key  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
@@ -414,13 +413,18 @@ def check_sign_in() -> None:
     print("ok: a new login or password ends the old one, and keeps the API keys")
 
     # Behind a proxy, which adds the address it sees to what the client has written.
-    proxied = TestClient(ProxyHeadersMiddleware(api, trusted_hosts=PROXIES), client=("10.0.0.7", 1))
+    proxied = TestClient(ProxyHeadersMiddleware(api, trusted_hosts=settings.forwarded_allow_ips), client=("10.0.0.7", 1))
     answers = [
         sign_in("other", "guess", proxied, **{"X-Forwarded-For": f"203.0.113.{n}, 198.51.100.9"}).status_code
         for n in range(settings.login_max_attempts + 1)
     ]
     assert answers[-1] == 429 and answers[0] == 401, answers
     assert sign_in("other", "third-password", proxied, **{"X-Forwarded-For": "198.51.100.10"}).status_code == 200
+    behind_nat = [
+        sign_in("other", "guess", proxied, **{"X-Forwarded-For": f"203.0.{n}.9"}).status_code
+        for n in range(settings.login_max_attempts * 10)
+    ]
+    assert 429 in behind_nat, "a client behind a gateway makes up an address for each guess"
     print("ok: an address that the client makes up does not get round the limit")
     restart(*before)
 

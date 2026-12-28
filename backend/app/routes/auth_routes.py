@@ -20,6 +20,10 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 # restart. Only failures are stored; a success clears the caller's rows.
 
 
+# How many addresses together may use up their failures for one name.
+ADDRESSES = 10
+
+
 def _client_ip(request: Request) -> str:
     """Best-effort client address.
 
@@ -62,6 +66,16 @@ def _check_rate_limit(db: Session, ip: str, username: str) -> None:
         .order_by(DBLoginAttempt.created_at)
         .all()
     )
+    # Who comes from ever new addresses, or writes them itself behind a gateway, is stopped later.
+    if len(recent) < settings.login_max_attempts:
+        everywhere = (
+            db.query(DBLoginAttempt)
+            .filter(DBLoginAttempt.username == username, DBLoginAttempt.created_at >= cutoff)
+            .order_by(DBLoginAttempt.created_at)
+            .all()
+        )
+        if len(everywhere) >= settings.login_max_attempts * ADDRESSES:
+            recent = everywhere
     # Commit the prune whether or not this request is throttled: raising below would otherwise
     # roll it back, and the pruning would never stick on a bucket that keeps failing.
     db.commit()
