@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 

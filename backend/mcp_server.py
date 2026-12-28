@@ -1,11 +1,14 @@
 """MCP Server for Zep Context Lake — uses centralised app.config for settings."""
 
 from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers, get_http_request
+from fastmcp.skills.provider import SkillsDirectoryProvider
 
 from app.config import settings
 
@@ -31,7 +34,36 @@ TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 # 5 of 45 calls succeeding and unrelated user requests timing out, async tools gave 45 of 45
 # with none. An async tool awaits on the event loop and holds no thread at all.
 
-mcp = FastMCP("Agent Memory")
+# Clients put this in front of the model (Claude Code and Codex both do), and it is the only place
+# that says when to reach for which tool. Claude Code cuts it at 2 KB.
+INSTRUCTIONS = """\
+Long-term memory and code index of this project, shared by every agent and machine that works on it.
+
+- Before a task, call get_context with what you are about to do. It returns the known facts, \
+decisions and matching code in one bounded block.
+- When you learn something a later session would have to find out again (a decision and its reason, \
+a constraint, a gotcha, what the user wants), call remember_fact, one fact per call. It can be \
+found at once.
+- add_memory is for prose that holds several facts. An LLM takes it apart later, which can take \
+minutes, or days when the server's LLM quota is used up.
+- When a fact has changed, call remember_fact with replaces=[its uuid]; search_memory shows uuids. \
+Delete only what was never true.
+- To find code, call list_code_repos once for the repo_key, then search_code or \
+inspect_code_symbol. The index holds the last sync, so read a file before you change it.
+- Never store passwords, keys or tokens.
+- run_sagas and build_communities are maintenance: only when the user asks.
+"""
+
+mcp = FastMCP("Agent Memory", instructions=INSTRUCTIONS)
+# Workflows over several tools, served by the MCP Skills extension. Claude Code offers them as
+# /<server>:<skill>. A client without it still has the tools and the instructions above.
+mcp.add_provider(SkillsDirectoryProvider(Path(__file__).parent / "skills"))
+
+# What a tool does to the data. Clients ask the user before a call that is not marked as reading,
+# and plan modes allow only calls that are.
+READS = {"readOnlyHint": True, "openWorldHint": False}
+WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+DELETES = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
 
 
 def _in_http_context() -> bool:
@@ -115,7 +147,7 @@ def _reject_project_id(project_id: str | None) -> None:
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITES)
 async def add_memory(
     message: str,
     agent_id: str | None = None,
@@ -125,7 +157,10 @@ async def add_memory(
     project_id: str | None = None,
 ) -> str:
     """
-    Record a durable fact in the project's long-term memory graph.
+    Queue prose that holds several facts for the project's long-term memory graph.
+
+    An LLM takes it apart in the background, so it cannot be found right away. For a single
+    fact use remember_fact, which stores it at once and costs no LLM call.
 
     Use this for knowledge that outlives the current session and that a future session — or
     a teammate's agent — would otherwise have to rediscover:
@@ -170,6 +205,58 @@ async def add_memory(
         return f"Failed: {e}"
 
 
+@mcp.tool(annotations=WRITES)
+async def remember_fact(
+    subject: str,
+    relation: str,
+    object: str,
+    fact: str | None = None,
+    replaces: list[str] | None = None,
+    project_id: str | None = None,
+) -> str:
+    """
+    Store one fact in the project's long-term memory. It can be found at once; no LLM is called.
+
+    Use it for what outlives this session and would otherwise be found out again: decisions and
+    their reasons, conventions, constraints, gotchas, causes of incidents, what the user wants.
+    Not for the current diff, a test run, or what the code says plainly.
+
+    `subject` and `object` name things ("payments service", "PostgreSQL 16"); a name used before
+    joins the same entity. `relation` is a short verb ("uses", "must_start_before"). `fact` is the
+    whole sentence with the reason, which is what a search reads and shows; without it the three
+    parts are put together.
+
+    When this fact takes the place of older ones, pass their uuids from search_memory in
+    `replaces`: they end now and stay as history.
+    """
+    _reject_project_id(project_id)
+    fact_id = str(uuid4())
+    payload = {
+        "project_id": _resolve_project_id(),
+        "facts": [{
+            "id": fact_id,
+            "subject": subject,
+            "relation": relation,
+            "object": object,
+            "fact": (fact or "").strip() or f"{subject} {relation.replace('_', ' ')} {object}",
+            "valid_at": datetime.now(timezone.utc).isoformat(),
+            "supersedes": replaces or [],
+            "source": "mcp",
+        }],
+    }
+    headers = get_headers()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(f"{ZEP_API_URL}/facts", json=payload, headers=headers)
+        if r.status_code == 200:
+            return f"Stored as [{fact_id}]. It can be found now."
+        if r.status_code == 503:
+            return "Not stored: the server's embedder does not answer. Try again later."
+        return f"Not stored. Error [{r.status_code}]: {r.text}"
+    except Exception as e:
+        return f"Not stored: {e}"
+
+
 def _dated(edge: dict) -> str:
     """The sentence of a fact, with its dates when it is no longer true."""
     fact = edge.get("fact") or ""
@@ -184,7 +271,7 @@ def _dated(edge: dict) -> str:
     return f"{fact} ({since}no longer true since {ends[0][:10]})"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 async def search_memory(
     query: str,
     agent_id: str | None = None,
@@ -245,7 +332,7 @@ async def search_memory(
         return f"Failed to query Zep API server: {e}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 async def get_context(
     query: str,
     agent_id: str | None = None,
@@ -353,7 +440,7 @@ async def _delete(path: str, what: str) -> str:
         return f"Failed to delete {what}: {e}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=DELETES)
 async def delete_entity(entity_uuid: str) -> str:
     """
     Permanently delete one entity (graph node) and every fact attached to it.
@@ -365,20 +452,20 @@ async def delete_entity(entity_uuid: str) -> str:
     return await _delete(f"/entities/{entity_uuid}", "entity")
 
 
-@mcp.tool()
+@mcp.tool(annotations=DELETES)
 async def delete_fact(fact_uuid: str) -> str:
     """
     Permanently delete one fact (relationship edge between two entities).
 
     Use this for facts that are junk or were never true. If a fact WAS true but has since
-    changed, do not delete it — record the new state with add_memory instead, which keeps the
-    old fact as history. Irreversible. Get the uuid from search_memory with
+    changed, do not delete it — store the new one with remember_fact and this uuid in
+    `replaces`, which keeps the old fact as history. Irreversible. Get the uuid from search_memory with
     search_type='hybrid' (the bracketed uuid under "Edges").
     """
     return await _delete(f"/edges/{fact_uuid}", "fact")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITES)
 async def run_sagas() -> str:
     """
     Trigger saga summarization to compact multi-turn episodes into high-density state summaries.
@@ -402,7 +489,7 @@ async def run_sagas() -> str:
         return f"Failed to trigger sagas: {e}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITES)
 async def build_communities() -> str:
     """
     Cluster knowledge nodes and relationships into hierarchical communities to group macro topics.
@@ -422,7 +509,7 @@ async def build_communities() -> str:
 MAX_CODE_HIT_CHARS = 6000
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 async def list_code_repos(repo_key: str | None = None) -> str:
     """
     List synced code repositories and checkout manifests available in the remote code index.
@@ -476,7 +563,7 @@ async def list_code_repos(repo_key: str | None = None) -> str:
         return f"Failed to list code repositories: {e}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 async def search_code(
     query: str,
     repo_key: str,
@@ -574,7 +661,7 @@ async def search_code(
         return f"Failed to search code: {e}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 async def inspect_code_symbol(
     symbol: str,
     repo_key: str,

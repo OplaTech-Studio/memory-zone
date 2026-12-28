@@ -11,8 +11,8 @@ httpx==0.28.1
 pyjwt==2.10.1
 passlib[bcrypt]==1.7.4
 bcrypt==4.2.0
-mcp==1.28.1
-fastmcp==3.4.4
+mcp==2.4.1
+fastmcp==4.2.11
 
 
 # Knowledge-base document parsing. All pure Python — no system libraries, so the image

@@ -226,7 +226,26 @@ Every MCP request carries an API key and the project it works on:
 | `Authorization` | `Bearer <api_key>` |
 | `X-Zep-Project-Id` | The project for memory tools. Code search tools can query any synced repository. |
 
-**Cursor, Antigravity, Codex CLI** (Streamable HTTP):
+One connection serves one project, so connect in each repository. Agents that send the same project id share one memory, kode included: the dashboard shows the id of each project.
+
+**Claude Code**, in the repository:
+
+```sh
+claude mcp add --transport http memory-zone http://localhost:8080/mcp \
+  --header "Authorization: Bearer zp_live_YOUR_API_KEY" \
+  --header "X-Zep-Project-Id: my-project"
+```
+
+**Codex CLI**, in `.codex/config.toml` of a trusted repository (or `~/.codex/config.toml` for all of them), with the key in the environment as `MZ_API_KEY`:
+
+```toml
+[mcp_servers.memory-zone]
+url = "http://localhost:8080/mcp"
+bearer_token_env_var = "MZ_API_KEY"
+http_headers = { "X-Zep-Project-Id" = "my-project" }
+```
+
+**Cursor, Antigravity** (Streamable HTTP):
 
 ```json
 {
@@ -242,7 +261,7 @@ Every MCP request carries an API key and the project it works on:
 }
 ```
 
-**Claude Desktop, Claude Code** (through `mcp-remote`):
+**Claude Desktop** (through `mcp-remote`):
 
 ```json
 {
@@ -306,14 +325,24 @@ For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionSta
 |---|---|
 | `get_context` | Get the relevant facts, entities, episodes, and matching AST code chunks + call-graph signatures for a task, sized to a token budget |
 | `search_memory` | Search the project's memory. Facts that are no longer true are left out unless `include_expired` is set, and then show their dates. |
-| `add_memory` | Save a fact, decision or conversation turn |
+| `remember_fact` | Save one fact or decision. It can be found at once and costs no LLM call; `replaces` ends the facts it takes the place of. |
+| `add_memory` | Queue prose or a conversation turn, which the LLM takes apart into facts later |
 | `delete_entity` | Remove a wrongly extracted entity |
-| `delete_fact` | Remove a wrong fact. A fact that changed should be added again instead, to keep its history. |
+| `delete_fact` | Remove a wrong fact. For a fact that changed, use `remember_fact` with `replaces` instead, to keep its history. |
 | `run_sagas` | Compact long conversations into short summaries |
 | `build_communities` | Group related entities into topics |
 | `list_code_repos` | List synced repositories and checkouts |
 | `search_code` | Search a synced checkout by keyword, scoped vector similarity, AST boost, and optional cross-encoder reranking |
 | `inspect_code_symbol` | Inspect a symbol or file's definitions, 1-hop callers/callees, interface `:IMPLEMENTS` relations, file imports, and related temporal memory facts |
+
+### Skills
+
+The server also offers two workflows over these tools through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview). In Claude Code they are commands; which plans and versions have them is in [its documentation](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). A client without the extension still gets the tools and the server's instructions.
+
+| Skill | What it does |
+|---|---|
+| `/memory-zone:save-session` | Goes over the session and stores what a later one would have to find out again |
+| `/memory-zone:trace-code` | Finds out what a change to a function, type or file would touch |
 
 ### Code tools by example
 

@@ -6,7 +6,7 @@ import { Terminal, Code, Copy, Check, ShieldAlert } from "lucide-react";
 import { API_BASE, mcpUrl as getMcpUrl } from "@/lib/api";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 
-type ClientKey = "kode" | "claude" | "cursor" | "codex" | "antigravity" | "hooks";
+type ClientKey = "kode" | "claudeCode" | "claude" | "cursor" | "codex" | "antigravity" | "hooks";
 
 interface McpGuideProps {
   dashboardApiKey: string;
@@ -40,10 +40,19 @@ remote:
 # ~/.kode/.env
 KODE_REMOTE_API_KEY=${keyForConfig}`,
     },
-    claude: {
-      title: "Claude (Desktop / Code)",
+    claudeCode: {
+      title: "Claude Code",
       description:
-        "Claude speaks MCP over stdio, so mcp-remote bridges the HTTP endpoint. Your key and project travel as headers.",
+        "Run this in the repository. It connects that repository only, because one connection serves one project.",
+      fileLocation: "Terminal, in the repository",
+      code: `claude mcp add --transport http memory-zone "${mcpUrl}" \\
+  --header "Authorization: Bearer ${keyForConfig}" \\
+  --header "X-Zep-Project-Id: ${projectId}"`,
+    },
+    claude: {
+      title: "Claude Desktop",
+      description:
+        "Claude Desktop starts MCP servers over stdio, so mcp-remote bridges the HTTP endpoint. Your key and project travel as headers.",
       fileLocation: "~/Library/Application Support/Claude/claude_desktop_config.json",
       code: `{
   "mcpServers": {
@@ -76,15 +85,16 @@ KODE_REMOTE_API_KEY=${keyForConfig}`,
     },
     codex: {
       title: "Codex CLI",
-      description: "Add an MCP server to Codex's config, bridged to stdio via mcp-remote.",
-      fileLocation: "~/.codex/config.toml",
+      description:
+        "Add this to the config of a trusted repository, or to ~/.codex/config.toml for all of them, and export the key as MZ_API_KEY.",
+      fileLocation: ".codex/config.toml",
       code: `[mcp_servers.memory-zone]
-command = "npx"
-args = [
-  "-y", "mcp-remote", "${mcpUrl}",
-  "--header", "Authorization: Bearer ${keyForConfig}",
-  "--header", "X-Zep-Project-Id: ${projectId}"
-]`,
+url = "${mcpUrl}"
+bearer_token_env_var = "MZ_API_KEY"
+http_headers = { "X-Zep-Project-Id" = "${projectId}" }
+
+# In the shell that starts codex:
+# export MZ_API_KEY=${keyForConfig}`,
     },
     antigravity: {
       title: "Antigravity",
@@ -161,7 +171,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
                   : "text-muted hover:text-ink"
               }`}
             >
-              {configs[key].title.split(" ")[0]}
+              {configs[key].title.split(" (")[0].replace(" CLI", "")}
             </button>
           ))}
         </div>
@@ -200,7 +210,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
                     ? "yaml"
                     : activeClient === "codex"
                       ? "toml"
-                      : activeClient === "hooks"
+                      : activeClient === "hooks" || activeClient === "claudeCode"
                         ? "sh"
                         : "json";
                 const tokens = tokenizeCodeLine(line, lang);
