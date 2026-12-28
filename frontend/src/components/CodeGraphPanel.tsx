@@ -454,7 +454,7 @@ export default function CodeGraphPanel({
                 if (!e.target.value) setFolder("");
               }}
               placeholder="Folder (optional)"
-              className="h-8 w-40 bg-panel-2 border border-line rounded-lg px-2.5 text-xs text-ink focus:border-line-strong"
+              className="h-8 w-40 sm:w-56 bg-panel-2 border border-line rounded-lg px-2.5 text-xs text-ink focus:border-line-strong"
             />
             <button type="submit" className="btn-second h-8 px-2.5 text-xs cursor-pointer">
               Show
