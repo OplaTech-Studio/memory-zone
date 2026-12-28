@@ -49,31 +49,31 @@ Install kode with `go install github.com/OplaTech-Studio/kode/cmd/kode@latest`, 
 
 ## A Tour of the Dashboard
 
-The memory screenshots below come from a demo project, `github.com/acme/storefront`: two months of an agent working on a Go checkout service and four team documents. The Code Index screenshots come from a real repository, the public [kode](https://github.com/OplaTech-Studio/kode) source.
+The memory screenshots below come from a demo project, `github.com/acme/storefront`: seven weeks of an agent working on a Go checkout service and twelve team documents. The Code Index screenshots come from a real repository, the public [kode](https://github.com/OplaTech-Studio/kode) source.
 
 ### Graph
 
-Every entity the agents have learned about and how they connect, in 2D or 3D. Search for an entity to focus it: the side panel shows its summary and every relation, each with a link to the conversation it came from.
+Every entity the agents have learned about and how they connect, in 2D or 3D. Search for an entity to focus it: the side panel shows its summary and every fact about it, each with a link to where it comes from.
 
 ![Graph explorer in 3D showing the whole project](assets/screenshots/graph-3d.png)
 
 ### Facts
 
-The fact ledger lists every extracted relationship as subject, relation and object. Filter it, open a fact's source lineage, mark a fact as no longer true, or delete one that was never true. The metrics above it say how each number was obtained: `counted` rows, `measured` tokens from the model API, or `estimated` sizes.
+Every fact as a sentence, with the two entities it connects and the day it was saved. Filter the list, open a fact's source, mark a fact as no longer true, or delete one that was never true. The metrics above it say how each number was obtained: `counted` rows, `measured` tokens from the model API, or `estimated` sizes.
 
-![Fact ledger with extracted relationships](assets/screenshots/facts.png)
+![List of facts, two of them marked as no longer true](assets/screenshots/facts.png)
 
-Source lineage traces a fact back to the exact episode it was extracted from and who sent it.
+**Source** shows the exact episode a fact was taken from and who sent it.
 
-![Fact lineage showing the episode a fact came from](assets/screenshots/fact-lineage.png)
+![A fact and the episode it was taken from](assets/screenshots/fact-lineage.png)
 
 ### Search
 
-Press `⌘K` to search the project's memory. **Facts** returns matching relationships, **Hybrid** adds entities, and **Context** shows the exact block an agent receives from `get_context`, with each fact's `valid_at` and `invalid_at` dates.
+Press `⌘K` to search the project's memory. **Facts** returns the facts that fit best, **Everything** adds entities, episodes and communities, and **For the agent** shows the exact block an agent receives from `get_context`, with each fact's `valid_at` and `invalid_at` dates.
 
 ![Memory search returning facts](assets/screenshots/search.png)
 
-![Context mode showing the compiled block an agent receives](assets/screenshots/search-context.png)
+![The same question under For the agent, with the block an agent receives](assets/screenshots/search-context.png)
 
 ### Episodes
 
@@ -83,9 +83,9 @@ The raw messages and document chunks memory was built from, newest first. Deleti
 
 ### Knowledge Base
 
-Upload files or a whole folder. Each document shows its size, chunk count and whether it has reached memory.
+Upload files or a whole folder. Each document shows whether it has reached memory, when it was updated and who uploaded it.
 
-![Knowledge base with four uploaded documents](assets/screenshots/knowledge-base.png)
+![Knowledge base with two folders and seven documents](assets/screenshots/knowledge-base.png)
 
 Open a document to see its summary and every fact memory took from it, so a misread document is caught before an agent repeats it.
 
@@ -99,39 +99,39 @@ Rolling summaries of each conversation thread or document, rebuilt on demand. An
 
 ### Communities
 
-Related entities clustered into topics, each with a generated summary: incidents, payments, team ownership and so on.
+Related entities clustered into topics, each with a generated summary: payments, stock, deploys and so on.
 
 ![Communities of related entities](assets/screenshots/communities.png)
 
 ### Code Index & AST Graph
 
-Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed separately under its own tree id. The page says how current each checkout is, how many files it has, and which of them are not found by meaning yet. The embedding model, the root hash a client compares against and the ids are under **Details**. The views below use the kode repository: 300 files, 6,553 chunks.
+Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed separately under its own tree id. The page says how current each checkout is, how many files it has, and which of them are not found by meaning yet. The embedding model, the root hash a client compares against and the ids are under **Details**. The views below use the kode repository: 1,185 files, 23,448 chunks.
 
-![Code Index overview for the kode repository with a search for where shell commands are sandboxed](assets/screenshots/code-overview.png)
+![Code Index of the kode repository with two checkouts and a search for code that cuts text without breaking a character](assets/screenshots/code-overview.png)
 
-**Search by meaning.** Ask a question in plain words. Each hit is ranked by full-text (BM25) and vector similarity fused together, and its tag says which channels matched. grep needs the identifier you are looking for; a semantic search works when you only know what the code does. Asking "how does the permission authorizer decide" puts the `Authorizer` struct and `NewAuthorizer` at the top, then the doc comment that explains the deny, ask, allow order.
+**Search by meaning.** Ask a question in plain words. Each hit is ranked by full-text (BM25) and vector similarity fused together, and the tooltip of its title says which of the two found it. grep needs the identifier you are looking for; a semantic search works when you only know what the code does. Asking "how does the permission authorizer decide" puts the `Authorizer` struct at the top, followed by the adapter that wraps it and the options it is created with.
 
-![Semantic code search returning the Authorizer struct and NewAuthorizer for a natural-language question](assets/screenshots/code-search.png)
+![Semantic code search returning the Authorizer struct for a natural-language question](assets/screenshots/code-search.png)
 
-**File dependencies.** `:IMPORTS_FILE` edges between files, filtered by a path prefix so a package stays legible. Use it to see what a package leans on before moving or splitting files, and which files sit at the centre of it.
+**File dependencies.** `:IMPORTS_FILE` and `:CALLS` edges between files, filtered by a path prefix so a package stays legible. Use it to see what a package leans on before moving or splitting files, and which files sit at the centre of it.
 
-![File dependency graph of internal/tools](assets/screenshots/code-graph-files.png)
+![File dependency graph of internal/fleet](assets/screenshots/code-graph-files.png)
 
-**Symbol call graph.** `:CALLS` edges between functions and methods, with `:IMPLEMENTS` edges from types to the interfaces they implement. Calls resolve through the caller's imports (Go, Python, TypeScript, JavaScript): `sandbox.Wrap(...)` links only to `Wrap` in the package imported as `sandbox`, and `errors.New` links to nothing in the repository. Go types implement an interface when their methods cover its method set. Following the call paths out of an entry point is a quick way into unfamiliar code: here, `*Authorizer.EvaluateShell` fans out to the parsing, rule-matching and verdict helpers in `internal/agent/evaluate.go`.
+**Symbol call graph.** `:CALLS` edges between functions and methods, with `:IMPLEMENTS` edges from types to the interfaces they implement. Calls resolve through the caller's imports (Go, Python, TypeScript, JavaScript): `sandbox.Wrap(...)` links only to `Wrap` in the package imported as `sandbox`, and `errors.New` links to nothing in the repository. Go types implement an interface when their methods cover its method set. Following the call paths out of an entry point is a quick way into unfamiliar code: here, `syncDisk` in `internal/lsp/disksync.go` finds the files of a language with `languageFiles` and sends the open ones that changed again with `resyncOpen`.
 
-![Symbol call graph of internal/agent/evaluate.go centred on Authorizer.EvaluateShell](assets/screenshots/code-graph-symbols.png)
+![Symbol call graph of internal/lsp/disksync.go with syncDisk, resyncOpen and languageFiles](assets/screenshots/code-graph-symbols.png)
 
-**Look up a name.** Click any node, or type a symbol or file name. The panel lists every definition (kode's `sandbox.Wrap` has three, one per platform), its 1-hop callers and callees, the interfaces it implements or is implemented by, and the files it imports. Callers are the impact analysis: before changing `Wrap`'s signature you see its callers in the debug adapter, the MCP stdio launcher, the background-process starter and the sandbox tests. Below them stand the facts from the project's memory that name the symbol or its file as a whole identifier ("privilege wrappers" does not name `Wrap`), with facts naming it qualified (`sandbox.Wrap`) or by file first, looked up when you inspect, so a decision recorded in an earlier session appears next to the code it is about.
+**Look up a name.** Click any node, or type a symbol or file name. The panel lists every definition (kode's `sandbox.Wrap` has three, one per platform), its 1-hop callers and callees, the interfaces it implements or is implemented by, and the files it imports. Callers are the impact analysis: before changing `Wrap`'s signature you see its callers in the debug adapter, the MCP stdio launcher, the command runner, the background-process starter and the sandbox tests. Above them stand the facts from the project's memory that name the symbol or its file as a whole identifier ("privilege wrappers" does not name `Wrap`), with facts naming it qualified (`sandbox.Wrap`) or by file first, looked up when you inspect, so a decision recorded in an earlier session appears next to the code it is about.
 
-![Symbol and Memory Inspector for Wrap showing linked memory facts, callers and callees](assets/screenshots/code-inspector.png)
+![Details of Wrap: the facts that mention it and its callers, beside the call graph of internal/sandbox](assets/screenshots/code-inspector.png)
 
-**Indexed files.** Every file in the checkout with its language, chunk count, embedding status, content hash and sync time, filterable by path or language. Use it to confirm a file reached the index and that its vectors are current.
+**Files.** Every file in the checkout with its language and the time it was updated, filterable by path or language. A file that is not found by meaning yet says so, and the tooltip of its path has the content hash and the chunk count. Use it to confirm a file reached the index and that its vectors are current.
 
-![Indexed files of internal/agent with chunk counts and embedding status](assets/screenshots/code-files.png)
+![Files of internal/agent with their language and date](assets/screenshots/code-files.png)
 
 ### API Keys & Connect
 
-Create a key per machine or client, then copy a ready-made configuration for kode, Claude, Cursor, Codex or Antigravity.
+Create a key per machine or client, then copy a ready-made configuration for kode, Claude Code, Claude Desktop, Cursor, Codex, Antigravity or the Git hook.
 
 ![API keys and client configuration](assets/screenshots/api-keys.png)
 
