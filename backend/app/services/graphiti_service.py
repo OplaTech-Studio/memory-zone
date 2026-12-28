@@ -409,18 +409,21 @@ def patch_facts_that_return() -> None:
     ):
         said = ensure_utc(episode.valid_at) if episode is not None else None
 
-        def over(edge) -> bool:
+        def over(edge, before=said) -> bool:
             end = ensure_utc(edge.invalid_at or edge.expired_at)
-            return end is not None and said is not None and end < said
+            return end is not None and before is not None and end < before
 
         open_edges = [e for e in related_edges if not over(e)]
         result = await resolve(
             llm_client, extracted_edge, open_edges, existing_edges, episode, *args, **kwargs
         )
         if len(open_edges) < len(related_edges) and result[0] is extracted_edge and over(extracted_edge):
-            # "Until March it ran on Hetzner" tells of the old fact after all.
+            # "Until March it ran on Hetzner" tells of the old fact after all. "It was down in
+            # June" does not, when the old one was over in March.
+            began = ensure_utc(extracted_edge.valid_at)
             return await resolve(
-                llm_client, extracted_edge, related_edges, existing_edges, episode, *args, **kwargs
+                llm_client, extracted_edge, [e for e in related_edges if not over(e, began)],
+                existing_edges, episode, *args, **kwargs,
             )
         return result
 

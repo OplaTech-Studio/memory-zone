@@ -32,12 +32,12 @@ def edge(uuid: str, fact: str, valid: int, ended: int | None = None, target: str
 
 
 class Model:
-    until = None
+    since = until = None
 
     async def generate_response(self, messages, **kw):
         if kw["prompt_name"] == "dedupe_edges.resolve_edge":
             return {"duplicate_facts": [0], "contradicted_facts": [1]}
-        return {"valid_at": None, "invalid_at": self.until}
+        return {"valid_at": self.since, "invalid_at": self.until}
 
 
 async def said(month: int, old: EntityEdge, fact: str) -> tuple[EntityEdge, list[EntityEdge]]:
@@ -69,6 +69,11 @@ async def main() -> None:
     result, _ = await said(6, edge("old", "The shop deploys on Hetzner", 1, ended=3), "Until March the shop ran on Hetzner")
     assert result.uuid == "old", "each document that tells of the past adds a copy of it"
     print("ok: a late message, a fact that holds and a tale of the past find the old one")
+
+    Model.since, Model.until = "2026-06-01T00:00:00Z", "2026-06-02T00:00:00Z"
+    result, _ = await said(7, edge("old", "Payments were down", 3, ended=4), "Payments were down")
+    assert result.uuid == "new", "what happened a second time is taken for the first"
+    print("ok: a second event in the same words is one of its own")
     print("test_returning: OK")
 
 

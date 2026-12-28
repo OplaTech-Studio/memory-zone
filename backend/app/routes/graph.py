@@ -259,8 +259,10 @@ async def delete_episode(
 
         # Read before deleting: afterwards nothing says which edges went with the episode.
         touched = await episode_edge_candidates(graphiti, episode_uuid)
-        await remove_episode(graphiti, episode_uuid, touched)
-        await alog_edges(project_of(episodes[0].group_id), touched)
+        try:
+            await remove_episode(graphiti, episode_uuid, touched)
+        finally:  # a mirror asks for each and sees what is left, also after half of it
+            await alog_edges(project_of(episodes[0].group_id), touched)
         return {
             "status": "success",
             "message": f"Episode {episode_uuid} deleted successfully",

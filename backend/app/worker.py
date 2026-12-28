@@ -482,7 +482,8 @@ async def handle_message(graphiti, payload: dict) -> str:
         # Written here, not left to the handler: idempotency rests on the row being terminal.
         await asyncio.to_thread(_finish, job_id, "done")
         outcome = "ok"
-        if kind != KB_DELETE:
+        # A message without a fact in it never asked the embedder.
+        if kind == COMMUNITIES or (await asyncio.to_thread(load_progress, job_id))[1]:
             _worked_at = utcnow()
     except asyncio.TimeoutError:
         logger.error("Job exceeded its deadline", extra={"job_id": job_id, "kind": kind})

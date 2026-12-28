@@ -230,8 +230,28 @@ def check_away():
         assert _drain(INGEST, g)[-1] == f"good{tries}" and _status(f"good{tries}")[0] == "done"
         _set_clock(now := now + datetime.timedelta(hours=1))
     assert "flagged" in _error("flagged")
-    queue.release_waiting()
     print("ok: a message that alone is refused fails after a few attempts")
+
+    # The embedder is away: what holds no fact never needs it, and says nothing about it.
+    _fresh()
+
+    class NoEmbedder(_Graphiti):
+        async def add_episode(self, **kw):
+            if "fact" in kw["episode_body"]:
+                raise openai.APIConnectionError(request=request)
+            return SimpleNamespace(edges=[])
+
+    asyncio.run(publish(_job("needs", message="a fact", produced_at=now.isoformat())))
+    for n in range(6):
+        _drain(INGEST, NoEmbedder())
+        asyncio.run(publish(_job(f"empty{n}", produced_at=now.isoformat())))
+        _set_clock(now := now + datetime.timedelta(minutes=1))
+        _drain(INGEST, NoEmbedder())
+        _set_clock(now := now + datetime.timedelta(hours=1))
+    assert _status("needs") == (worker.WAITING_FOR_MODEL, 0), _status("needs")
+    queue.release_waiting()
+    assert _drain(INGEST, _Graphiti()) == ["needs"] and _status("needs")[0] == "done"
+    print("ok: messages without facts do not tell that the embedder is back")
 
 
 def check_deadline():
