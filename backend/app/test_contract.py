@@ -322,7 +322,7 @@ def check_search(facts: dict) -> None:
     embedded = G.embedded
     body = search()
     assert G.embedded == embedded + 1, "the question was embedded more than once"
-    assert body.keys() == {"status", "search_type", "context", "raw_edges"}, body.keys()
+    assert body.keys() == {"status", "best_first", "search_type", "context", "raw_edges"}, body.keys()
     assert facts["stripe"]["id"] in {e["uuid"] for e in body["raw_edges"]}, "the default changed"
     assert reranked == [len(body["raw_edges"])]
     hit = next(e for e in body["raw_edges"] if e["uuid"] == live["id"])

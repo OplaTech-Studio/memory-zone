@@ -579,6 +579,9 @@ async def search_memory(
     leaves out facts below it and facts without a score. No LLM is called; the optional
     reranker is, except with ``current_only``.
 
+    The facts come best first, by words and meaning together (``best_first: true``): the order
+    says more than ``score``, which knows the meaning only.
+
     While the embedder is away, the words of the question alone find facts, their ``score`` is
     null and the answer has ``words_only: true``; with ``min_score`` it is a 503.
     """
@@ -647,6 +650,8 @@ async def search_memory(
             return {
                 "status": "success",
                 **words_only,
+                # Before this was here, the order was worth less than the scores.
+                "best_first": True,
                 "search_type": "edges",
                 "context": [e.fact for e in scoped_edges],
                 "raw_edges": [{**e.model_dump(), **details[e.uuid]} for e in scoped_edges],
