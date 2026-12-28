@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.auth import create_access_token, verify_password
+from app.auth import create_access_token, password_mark, verify_password
 from app.config import settings
 from app.dependencies import get_db
 from app.models.database import DBLoginAttempt, DBUser
@@ -24,8 +24,8 @@ def _client_ip(request: Request) -> str:
     """Best-effort client address.
 
     Behind the TLS proxy, request.client.host is the proxy unless uvicorn is started with
-    proxy_headers and a trusted forwarded-for list — run.py sets proxy_headers, so this is the
-    real client there. Falls back to the literal peer, which is still better than one global
+    proxy_headers and a trusted forwarded-for list — run.py sets both, so this is the last
+    address that no trusted proxy has, and not one that the client wrote itself. Falls back to the literal peer, which is still better than one global
     bucket: worst case the limit applies per-proxy rather than per-client, and the limiter
     degrades to coarse instead of absent.
     """
@@ -125,6 +125,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         "sub": user.username,
         "user_id": user.id,
         "role": user.role,
+        "pw": password_mark(user),
     }
     access_token = create_access_token(data=token_data)
 

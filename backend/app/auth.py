@@ -45,6 +45,11 @@ def hash_api_key(key: str) -> str:
 
 # ── JWT Token Utilities ────────────────────────────────────────────────
 
+def password_mark(user: DBUser) -> str:
+    """Stands in a session for the password it was opened with, so that a new password ends it."""
+    return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:16]
+
+
 def create_access_token(data: dict[str, Any], expires_delta: datetime.timedelta | None = None) -> str:
     """Generate a signed JWT access token."""
     to_encode = data.copy()
@@ -88,6 +93,11 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
+        )
+    if payload.get("pw") != password_mark(user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="The password has changed, sign in again",
         )
     # End the read transaction here rather than letting it run to the end of the request. A
     # Session holds its pooled connection from the first SELECT until commit or close, and

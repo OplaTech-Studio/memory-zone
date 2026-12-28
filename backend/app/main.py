@@ -60,6 +60,8 @@ def seed_defaults(db) -> None:
 
     # ADMIN_USERNAME changed: keys created under the old name move to the new one.
     db.query(DBAPIKey).filter(DBAPIKey.user_id != admin.id).update({"user_id": admin.id})
+    # The old name must not sign in any more: the login may have been changed because it leaked.
+    db.query(DBUser).filter(DBUser.id != admin.id).delete()
 
     if settings.default_admin_key:
         hashed = hash_api_key(settings.default_admin_key)

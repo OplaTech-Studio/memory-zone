@@ -29,15 +29,18 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from graphiti_core.errors import EdgeNotFoundError  # noqa: E402
 from graphiti_core.search.search_config import SearchResults  # noqa: E402
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware  # noqa: E402
 
 import mcp_server  # noqa: E402
+from run import PROXIES  # noqa: E402
 from app.auth import hash_api_key  # noqa: E402
+from app.config import settings  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import (  # noqa: E402
     DBAPIKey, DBIngestionJob, DBProject, SessionLocal, init_db,
 )
 from app.routes import memory as memory_routes  # noqa: E402
-from app.services import facts as facts_service  # noqa: E402
+from app.services import facts as facts_service, forgetting  # noqa: E402
 
 T1, T2 = "2026-01-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00"
 AUTH = {"Authorization": "Bearer good-key"}
@@ -120,6 +123,8 @@ class FakeGraph:
             self.edge_map[kw["uuid"]].invalid_at = self.edge_map[kw["uuid"]].expired_at = kw["t"]
             self.invalidated.append(kw["reason"])
             rows = []
+        elif query is forgetting._ENDS:
+            rows = []  # the entities here have no summaries
         else:
             raise AssertionError(f"unexpected query: {query}")
         return SimpleNamespace(records=rows)
@@ -379,6 +384,47 @@ def check_search(facts: dict) -> None:
     print("ok: without the embedder a search goes on by words, and says so")
 
 
+def check_sign_in() -> None:
+    """The login of the environment is the only one, and a guess costs an attempt."""
+    client = TestClient(api)
+
+    def restart(name: str, password: str) -> None:
+        settings.admin_username, settings.admin_password = name, password
+        db = SessionLocal()
+        seed_defaults(db)
+        db.close()
+
+    def sign_in(name: str, password: str, via: TestClient = client, **headers: str):
+        return via.post("/auth/login", json={"username": name, "password": password}, headers=headers)
+
+    def works(token: str) -> bool:
+        return client.get("/projects", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+    before = settings.admin_username, settings.admin_password
+    restart("owner", "first-password")
+    session = sign_in("owner", "first-password").json()["access_token"]
+    assert works(session)
+    restart("owner", "second-password")
+    assert not works(session), "a session outlives the password it was opened with"
+    session = sign_in("owner", "second-password").json()["access_token"]
+    restart("other", "third-password")
+    assert sign_in("owner", "second-password").status_code == 401, "the old login still works"
+    assert not works(session)
+    assert call("GET", "/projects", 200), "the keys of agents stay"
+    print("ok: a new login or password ends the old one, and keeps the API keys")
+
+    # Behind a proxy, which adds the address it sees to what the client has written.
+    proxied = TestClient(ProxyHeadersMiddleware(api, trusted_hosts=PROXIES), client=("10.0.0.7", 1))
+    answers = [
+        sign_in("other", "guess", proxied, **{"X-Forwarded-For": f"203.0.113.{n}, 198.51.100.9"}).status_code
+        for n in range(settings.login_max_attempts + 1)
+    ]
+    assert answers[-1] == 429 and answers[0] == 401, answers
+    assert sign_in("other", "third-password", proxied, **{"X-Forwarded-For": "198.51.100.10"}).status_code == 200
+    print("ok: an address that the client makes up does not get round the limit")
+    restart(*before)
+
+
 def main() -> None:
     init_db()
     db = SessionLocal()
@@ -395,6 +441,7 @@ def main() -> None:
     check_mirror(instance, facts)
     check_edges()
     check_search(facts)
+    check_sign_in()
     print("\ntest_contract OK")
 
 
