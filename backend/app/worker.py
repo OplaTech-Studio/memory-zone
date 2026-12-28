@@ -198,16 +198,16 @@ async def _report_while_working(job_id: str, job: asyncio.Task) -> None:
 
 
 async def _build_communities(graphiti, payload: dict) -> None:
-    """Rebuild a project's communities. graphiti removes the existing ones first, so a failure
-    leaves none — the recorded status is how a caller tells that from "found nothing"."""
+    """Rebuild a project's communities. The existing ones stay until the new ones are there."""
     from app.groups import resolve_group_ids
+    from app.services.communities import rebuild_communities
 
     job_id = payload["job_id"]
     gids = await resolve_group_ids(payload["project_id"], payload["agent_id"])
-    nodes, _edges = await graphiti.build_communities(gids)
-    if nodes:
+    count = await rebuild_communities(graphiti, gids)
+    if count:
         await asyncio.to_thread(_finish, job_id, "done")
-        logger.info("Built %d communities", len(nodes), extra={"job_id": job_id})
+        logger.info("Built %d communities", count, extra={"job_id": job_id})
     else:
         await asyncio.to_thread(
             _finish, job_id, "done",

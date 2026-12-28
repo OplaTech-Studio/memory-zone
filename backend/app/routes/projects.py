@@ -876,9 +876,8 @@ async def build_project_communities(
     caller saw a hang while the work carried on saturating the LLM endpoint, so every other
     memory operation stalled behind it too.
 
-    Note it is destructive-then-rebuild: graphiti removes the existing communities before
-    computing new ones, so an interrupted run leaves none at all. That is why repeated clicks
-    never improved matters — each one destroyed the previous result.
+    The existing communities stay until the new ones are complete, so a run that fails or is
+    interrupted changes nothing (see services/communities.py).
     """
     if problem := scope_error(project_id, "project_id"):
         raise HTTPException(status_code=400, detail=problem)
@@ -895,7 +894,7 @@ async def build_project_communities(
         )
 
     # Rebuilds run one at a time on their own worker, so asking twice costs a wasted rebuild
-    # rather than two rebuilds deleting each other's output.
+    # rather than two rebuilds at a time.
     job_id = str(uuid4())
     await publish(
         {
@@ -914,8 +913,8 @@ async def build_project_communities(
         "status": "success",
         "message": (
             "Community rebuild queued. Poll GET /memory/jobs/{job_id}, then read "
-            "GET /projects/{id}/communities. Existing communities are removed first, so the "
-            "project has none until the rebuild finishes."
+            "GET /projects/{id}/communities. Existing communities stay until the new ones are "
+            "complete."
         ),
         "job_id": job_id,
     }
