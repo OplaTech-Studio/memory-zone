@@ -385,6 +385,43 @@ def instrument_token_usage(llm_client) -> None:
     completions.create = create_and_count
 
 
+def patch_facts_that_return() -> None:
+    """Let a fact that has ended become true again when an episode says so.
+
+    graphiti compares a new fact with every one between the same two entities, also with those
+    that have ended, and takes the old one for the same: "deploys on Hetzner" in June was matched
+    to that of January, which stayed ended, so AWS from March went on being true. A fact that was
+    over before the episode is no candidate here, and the new one stands for itself. An episode
+    from before the end still finds the old one, so a message that is read late does not bring
+    back what is over.
+
+    Patched at the module level because ``resolve_extracted_edges`` resolves the name at call time.
+    """
+    from graphiti_core.utils.datetime_utils import ensure_utc
+    from graphiti_core.utils.maintenance import edge_operations
+
+    resolve = edge_operations.resolve_extracted_edge
+    if hasattr(resolve, "without_ended"):
+        return
+
+    async def resolve_extracted_edge(
+        llm_client, extracted_edge, related_edges, existing_edges, episode, *args, **kwargs
+    ):
+        said = ensure_utc(episode.valid_at) if episode is not None else None
+
+        def over(edge) -> bool:
+            end = ensure_utc(edge.invalid_at or edge.expired_at)
+            return end is not None and said is not None and end < said
+
+        return await resolve(
+            llm_client, extracted_edge, [e for e in related_edges if not over(e)],
+            existing_edges, episode, *args, **kwargs,
+        )
+
+    resolve_extracted_edge.without_ended = True
+    edge_operations.resolve_extracted_edge = resolve_extracted_edge
+
+
 async def init_graphiti(*, checks: bool = True) -> Graphiti:
     """Build and return a fully initialised Graphiti instance.
 
@@ -396,6 +433,7 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     os.environ["GRAPHITI_TELEMETRY_ENABLED"] = str(settings.graphiti_telemetry_enabled).lower()
     patch_label_propagation()
     patch_word_search()
+    patch_facts_that_return()
     # Each of the three gets its own endpoint — see Settings._endpoint. With one shared
     # gateway they all resolve to the same URL; with per-model vLLM URIs they don't.
     #

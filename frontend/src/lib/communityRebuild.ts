@@ -93,6 +93,8 @@ function workingText(state: string | undefined, waitedMs: number): string {
       return "The last attempt did not work. The server tries again by itself in a few minutes.";
     case "waiting for quota":
       return "The AI model of the server has reached its usage limit. The rebuild goes on by itself when the limit is lifted, which can take hours.";
+    case "waiting for the model":
+      return "The AI model or the graph database of the server cannot be reached. The rebuild goes on by itself when it is back.";
     default:
       return waitedMs < 10 * 60_000
         ? "Grouping what this project knows. This can take several minutes. You can leave this page."

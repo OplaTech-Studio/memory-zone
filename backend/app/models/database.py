@@ -184,7 +184,7 @@ class DBIngestionJob(Base):
     __tablename__ = "ingestion_jobs"
 
     id = Column(String, primary_key=True)  # uuid, minted by the API and carried in the message
-    # running | retrying | waiting for quota | done | failed
+    # running | retrying | waiting for quota | waiting for the model | done | failed
     status = Column(String, nullable=False, default="running")
     attempts = Column(Integer, nullable=False, default=0)
     error = Column(String, nullable=True)

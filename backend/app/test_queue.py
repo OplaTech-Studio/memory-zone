@@ -5,7 +5,8 @@ Pins: FIFO per topic, a failing job is tried again after a pause while the jobs 
 ahead, up to MAX_ATTEMPTS, a job already finished is not run twice, and a job queued before a
 flush, or for a document replaced since, is dropped. A provider that answers "quota used up"
 costs a job no attempt: it waits with growing pauses for up to 14 days, and the worker sends one
-probe instead of one request per waiting job.
+probe instead of one request per waiting job. So does one that is away. A long message that runs
+out of time goes on with its next part, and a database that refuses once does not end the worker.
 No Neo4j, no LLM; graphiti's add_episode is faked, the ingestion around it is real.
 """
 
@@ -22,6 +23,8 @@ os.environ.setdefault("ADMIN_PASSWORD", "x")
 os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
 os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'queue.db')}"
 
+import httpx  # noqa: E402
+import openai  # noqa: E402
 from graphiti_core.llm_client.errors import RateLimitError  # noqa: E402
 
 from app import worker  # noqa: E402
@@ -42,7 +45,7 @@ def _fresh():
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
-    db.add(DBProject(id="p", name="P"))
+    db.add(DBProject(id="p", name="P", created_at=datetime.datetime(2025, 1, 1)))
     db.commit()
     db.close()
 
@@ -89,7 +92,7 @@ def _drain(topic, graphiti=None):
         item_id, payload = item
         ran.append(payload["job_id"])
         outcome = asyncio.run(worker.handle_message(graphiti, payload))
-        if outcome in ("retrying", worker.WAITING_FOR_QUOTA):
+        if outcome in ("retrying", *worker.WAITING):
             postpone(item_id, payload)
         else:
             delete_item(item_id)
@@ -116,7 +119,7 @@ class _Graphiti:
         self.bodies.append(kw["episode_body"])
         self.times.append(kw["reference_time"])
         error = self.errors.pop(0) if self.errors else None
-        if isinstance(error, _ProviderRefusal):
+        if isinstance(error, _ProviderRefusal) and error.status_code in (402, 429):
             # The way graphiti's client wraps it: a fixed text, the original as the cause.
             raise RateLimitError from error
         if error:
@@ -135,9 +138,9 @@ def check_retry():
     _set_clock(start)
     sent = datetime.datetime(2025, 12, 31, tzinfo=datetime.timezone.utc)
     asyncio.run(publish(_job("hiccup", produced_at=sent.isoformat())))
-    g = _Graphiti(ConnectionError("no route to host"))
+    g = _Graphiti(ValueError("no JSON in the answer"))
     assert _drain(INGEST, g) == ["hiccup"]
-    assert _status("hiccup") == ("retrying", 1) and "no route to host" in _error("hiccup")
+    assert _status("hiccup") == ("retrying", 1) and "no JSON" in _error("hiccup")
     assert _drain(INGEST, g) == [], "tried again without a pause"
     _set_clock(start + datetime.timedelta(seconds=worker.RETRY_PAUSES[0]))
     assert _drain(INGEST, g) == ["hiccup"]
@@ -177,6 +180,121 @@ def check_quota():
     assert worker._quota_error(_ProviderRefusal("bad request", 400)) is None
     assert worker._quota_error(ValueError("429")) is None
     print("ok: 429 and 402 count as quota, other errors do not")
+
+
+def check_away():
+    """A model server that is off for hours costs no message."""
+    worker._run_job = REAL_RUN_JOB
+    start = datetime.datetime(2026, 1, 1)
+    _fresh()
+    _set_clock(start)
+    asyncio.run(publish(_job("w", produced_at=start.isoformat())))
+    request = httpx.Request("POST", "http://model")
+    refused = openai.APIConnectionError(request=request)
+    refused.__cause__ = httpx.ConnectError("Connection refused")
+    g = _Graphiti(*[refused] * 6, _ProviderRefusal("invalid api key", 401))
+    now = start
+    for _ in range(7):
+        assert _drain(INGEST, g) == ["w"]
+        assert _status("w") == (worker.WAITING_FOR_MODEL, 0), _status("w")
+        db = SessionLocal()
+        now = db.query(DBQueueItem.not_before).scalar()
+        db.close()
+        _set_clock(now)
+    assert now - start > datetime.timedelta(hours=1)
+    assert _drain(INGEST, g) == ["w"] and _status("w") == ("done", 1)
+    for away in (_ProviderRefusal("x", 503), _ProviderRefusal("x", 403), ConnectionRefusedError("x")):
+        assert worker._away_error(away) is away, away
+    for own in (_ProviderRefusal("x", 500), _ProviderRefusal("x", 400), openai.APITimeoutError(request), ValueError("503")):
+        assert worker._away_error(own) is None, own
+    print("ok: a model that is away costs no attempt, what may be the message's own fault does")
+
+
+def check_deadline():
+    """A long message goes on with the part that ran out of time, one that gets nowhere fails."""
+    worker._run_job = REAL_RUN_JOB
+    _fresh()
+    _set_clock()
+    body = "\n\n".join(f"Paragraph {i}. " + "x" * 3500 for i in range(4))
+    asyncio.run(publish(_job("slow", message=body)))
+    asyncio.run(publish(_job("stuck")))
+
+    class Slow(_Graphiti):
+        async def add_episode(self, **kw):
+            if "x" not in kw["episode_body"]:
+                await asyncio.sleep(60)
+            await asyncio.sleep(0.25)
+            return await super().add_episode(**kw)
+
+    saved, settings.job_timeout_seconds = settings.job_timeout_seconds, 0.6
+    try:
+        g = Slow()
+        ran = _drain(INGEST, g)
+    finally:
+        settings.job_timeout_seconds = saved
+    assert _status("slow")[0] == "done" and len(set(g.bodies)) == 4, (_status("slow"), len(g.bodies))
+    assert ran.count("stuck") == 1 and _status("stuck")[0] == "failed" and "timed out" in _error("stuck")
+    print("ok: a long message is stored in several goes")
+
+
+def check_recreated_project():
+    worker._run_job = REAL_RUN_JOB
+    _fresh()
+    _set_clock()
+    asyncio.run(publish(_job("ghost", produced_at=datetime.datetime(2024, 12, 31).isoformat())))
+    g = _Graphiti()
+    _drain(INGEST, g)
+    assert _status("ghost")[0] == "failed" and "deleted" in _error("ghost") and not g.bodies
+    print("ok: a message of a deleted project does not come back in a new one with its id")
+
+
+def check_database_hiccup():
+    """The worker survives a database that refuses once, on reading and on claiming."""
+    _fresh()
+    _set_clock()
+    ran, refuse = [], {"next": 1, "claim": 1}
+    real_next, real_claim = worker.next_item, worker._claim
+
+    def flaky_next(*args):
+        if refuse["next"]:
+            refuse["next"] -= 1
+            raise OSError("disk I/O error")
+        return real_next(*args)
+
+    def flaky_claim(payload):
+        if refuse["claim"]:
+            refuse["claim"] -= 1
+            return None, 0
+        return real_claim(payload)
+
+    async def fake_run(_graphiti, payload):
+        ran.append(payload["job_id"])
+
+    async def fake_init(**_kw):
+        return _Graphiti()
+
+    pauses = worker.RESTART_PAUSE_SECONDS, worker.RETRY_PAUSES
+    worker.next_item, worker._claim, worker._run_job, worker.init_graphiti = flaky_next, flaky_claim, fake_run, fake_init
+    worker.RESTART_PAUSE_SECONDS, worker.RETRY_PAUSES = 0.1, (0, 0)
+
+    async def run():
+        await publish(_job("kept"))
+        worker._shutdown.clear()
+        loop = asyncio.create_task(worker._run(INGEST))
+        deadline = time.monotonic() + 15
+        while not ran and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        worker._shutdown.set()
+        worker.wake[INGEST].set()
+        await loop
+
+    try:
+        asyncio.run(run())
+    finally:
+        worker.next_item, worker._claim = real_next, real_claim
+        worker.RESTART_PAUSE_SECONDS, worker.RETRY_PAUSES = pauses
+    assert ran == ["kept"] and _status("kept")[0] == "done", (ran, _status("kept"))
+    print("ok: a database that refuses once neither ends the worker nor loses the job")
 
 
 def check_split_message_resumes():
@@ -338,6 +456,10 @@ def main():
 
     check_retry()
     check_quota()
+    check_away()
+    check_deadline()
+    check_recreated_project()
+    check_database_hiccup()
     check_split_message_resumes()
     check_replaced_document()
     check_one_probe()

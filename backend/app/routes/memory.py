@@ -525,7 +525,8 @@ def get_ingestion_job(
     """Poll the status of a queued ingestion.
 
     ``state`` is ``pending``, ``running``, ``retrying`` (an attempt failed, the next one comes
-    after a pause), ``waiting for quota`` (the model provider refuses at the moment), ``done``
+    after a pause), ``waiting for quota`` (the model provider refuses at the moment),
+    ``waiting for the model`` (it, the embedder or Neo4j is away), ``done``
     or ``failed``. ``error`` says why in the three states after a failure. 404 when the server
     knows nothing of the job: it was never queued here, or its project was flushed.
 
@@ -1656,8 +1657,11 @@ async def delete_document(
     )
     if doc is None:
         raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
-    # No cutoff: a delete removes the document outright, so there is no newer version to spare.
-    job_id = await _kb_publish(project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE)
+    # The cutoff spares a version that is uploaded while a removal that failed waits for its retry.
+    job_id = await _kb_publish(
+        project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,
+        cutoff=datetime.now(timezone.utc),
+    )
     db.query(DBKbDocumentChunk).filter(
         DBKbDocumentChunk.project_id == project_id,
         DBKbDocumentChunk.doc_id == doc_id,

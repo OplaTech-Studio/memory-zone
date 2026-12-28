@@ -11,6 +11,7 @@ from graphiti_core.nodes import EpisodeType
 from app.config import settings
 from app.groups import project_of, register_group
 from app.services.fact_log import alog_edges
+from app.services.forgetting import forget_ended
 from app.services.graphiti_service import job_token_usage
 from app.services.kb import chunk, doc_id_of, is_doc_saga
 
@@ -40,7 +41,7 @@ def _add_project_tokens(project_id: str, input_delta: int, output_delta: int) ->
         db.close()
 
 
-def _load_progress(job_id: str | None) -> tuple[int, list[str]]:
+def load_progress(job_id: str | None) -> tuple[int, list[str]]:
     """How many parts of the job's message earlier attempts put into the graph, and the edges
     they created or changed."""
     from app.models.database import DBIngestionJob, SessionLocal
@@ -162,7 +163,7 @@ async def ingest_and_auto_process(
         usage = [0, 0]
         usage_token = job_token_usage.set(usage)
         touched: list[str] = []
-        already_done, edges = await asyncio.to_thread(_load_progress, job_id)
+        already_done, edges = await asyncio.to_thread(load_progress, job_id)
         try:
             for index, part in enumerate(parts, start=1):
                 if index <= already_done:
@@ -203,6 +204,9 @@ async def ingest_and_auto_process(
                 )
                 # resolved + invalidated edges: everything this episode added or retired.
                 touched.extend(e.uuid for e in result.edges)
+                await forget_ended(
+                    graphiti, [e.uuid for e in result.edges if getattr(e, "expired_at", None)]
+                )
                 await asyncio.to_thread(
                     _save_progress, job_id, index, list(dict.fromkeys(edges + touched))
                 )

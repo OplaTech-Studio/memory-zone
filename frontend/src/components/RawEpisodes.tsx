@@ -99,7 +99,7 @@ export default function RawEpisodes({
           setDeleting(null);
         }}
         title="Delete this episode for good?"
-        message={`The facts that were first taken from “${deleting?.name}” of ${formatDate(deleting?.created_at)} are deleted with it, even if a later episode says the same. You cannot take this back.`}
+        message={`The facts that come only from “${deleting?.name}” of ${formatDate(deleting?.created_at)} are deleted with it. Facts that another episode says too are kept. You cannot take this back.`}
         confirmLabel="Delete episode and its facts"
       />
     </div>

@@ -77,7 +77,7 @@ Press `⌘K` to search the project's memory. **Facts** returns the facts that fi
 
 ### Episodes
 
-The raw messages and document chunks memory was built from, newest first. Deleting an episode also removes the facts that were first taken from it, even if a later one repeats them.
+The raw messages and document chunks memory was built from, newest first. Deleting an episode also removes the facts that came only from it.
 
 ![Source episodes list](assets/screenshots/episodes.png)
 

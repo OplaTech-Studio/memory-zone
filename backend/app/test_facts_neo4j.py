@@ -291,6 +291,56 @@ async def main() -> None:
         ):
             await search(question, search_type="hybrid")
         print("10 OK  no question is an error, whatever was pasted into it")
+
+        # Two messages say the same, a third fact is only of the first. What the summaries of the
+        # entities say goes with the facts.
+        a, b, c = (str(uuid.uuid4()) for _ in range(3))
+        shared, alone, rewritten = (str(uuid.uuid4()) for _ in range(3))
+        first, second = (str(uuid.uuid4()) for _ in range(2))
+        await g.driver.execute_query(
+            "CREATE (a:Entity {uuid: $a, group_id: $g, name: 'Shop', labels: [], created_at: datetime(), "
+            "  name_embedding: $v, summary: 'Shop runs on Go\nShop deploys on AWS'}), "
+            "(b:Entity {uuid: $b, group_id: $g, name: 'Go', labels: [], created_at: datetime(), "
+            "  name_embedding: $v, summary: 'Shop runs on Go'}), "
+            "(c:Entity {uuid: $c, group_id: $g, name: 'AWS', labels: [], created_at: datetime(), "
+            "  name_embedding: $v, summary: 'What the model made of the deployment'}), "
+            "(e1:Episodic {uuid: $first, group_id: $g, name: '1', source: 'text', source_description: '', "
+            "  content: 'x', created_at: datetime(), valid_at: datetime(), entity_edges: [$shared, $alone]}), "
+            "(e2:Episodic {uuid: $second, group_id: $g, name: '2', source: 'text', source_description: '', "
+            "  content: 'x', created_at: datetime(), valid_at: datetime(), entity_edges: [$shared]}), "
+            "(e3:Episodic {uuid: randomUUID(), group_id: $g, name: '3', source: 'text', source_description: '', "
+            "  content: 'x', created_at: datetime(), valid_at: datetime(), entity_edges: [$rewritten]}), "
+            "(a)-[:RELATES_TO {uuid: $shared, group_id: $g, name: 'RUNS_ON', fact: 'Shop runs on Go', "
+            "  episodes: [$first, $second, 'gone long ago'], created_at: datetime(), valid_at: datetime(), fact_embedding: $v}]->(b), "
+            "(a)-[:RELATES_TO {uuid: $alone, group_id: $g, name: 'DEPLOYS_ON', fact: 'Shop deploys on AWS', "
+            "  episodes: [$first], created_at: datetime(), valid_at: datetime(), fact_embedding: $v}]->(c), "
+            "(a)-[:RELATES_TO {uuid: $rewritten, group_id: $g, name: 'PAYS', fact: 'Shop pays AWS monthly', "
+            "  episodes: [], created_at: datetime(), valid_at: datetime(), fact_embedding: $v}]->(c) "
+            "WITH a, b, c, e1, e2, e3 UNWIND [[e1, a], [e1, b], [e1, c], [e2, a], [e2, b], [e3, a], [e3, c]] AS m "
+            "WITH m[0] AS e, m[1] AS n CREATE (e)-[:MENTIONS {uuid: randomUUID(), group_id: $g, created_at: datetime()}]->(n)",
+            a=a, b=b, c=c, g=P1, v=emb.vector("shop"), first=first, second=second, shared=shared, alone=alone,
+            rewritten=rewritten)
+
+        async def graph() -> tuple[set[str], dict[str, str]]:
+            edges = await g.driver.execute_query(
+                "MATCH (:Entity {uuid: $a})-[e:RELATES_TO]->() RETURN e.uuid AS u", a=a)
+            nodes = await g.driver.execute_query(
+                "MATCH (n:Entity) WHERE n.uuid IN $u RETURN n.name AS n, n.summary AS s", u=[a, b, c])
+            return {r["u"] for r in edges.records}, {r["n"]: r["s"] for r in nodes.records}
+
+        r = await client.delete(f"/episodes/{first}")
+        assert r.status_code == 200, r.text
+        facts, says = await graph()
+        assert facts == {shared, rewritten}, "a fact that another message says too went with the episode"
+        assert says == {"Shop": "Shop runs on Go", "Go": "Shop runs on Go", "AWS": "Shop pays AWS monthly"}, says
+        r = await client.post(f"/edges/{shared}/invalidate", json={})
+        assert r.status_code == 200, r.text
+        assert (await graph())[1] == {"Shop": "", "Go": "", "AWS": "Shop pays AWS monthly"}, await graph()
+        r = await client.delete(f"/episodes/{second}")
+        assert r.status_code == 200 and (await graph())[0] == {rewritten}, "the last one that said it is gone"
+        r = await client.delete(f"/edges/{rewritten}")
+        assert r.status_code == 200 and (await graph())[1].get("AWS", "") == "", await graph()
+        print("11 OK  a fact goes when nothing says it any more, and is told no longer")
     finally:
         await g.driver.execute_query(
             "MATCH (n) WHERE n.group_id STARTS WITH $g OR n.group_id = $h DETACH DELETE n",

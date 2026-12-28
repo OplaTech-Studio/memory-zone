@@ -12,8 +12,9 @@ lives in the ``ingestion_jobs`` ledger and is incremented before the work, so a 
 the process is abandoned after ``MAX_ATTEMPTS`` tries.
 
 A failed attempt leaves the row in the queue with a time before which it is not tried again.
-A provider that answers "rate limit" or "quota used up" costs the job no attempt: it waits, for
-up to ``QUOTA_PATIENCE``, and ``_QuotaGate`` holds the other LLM jobs back meanwhile.
+A provider that answers "rate limit" or "quota used up", or that is away, costs the job no
+attempt: it waits, for up to ``QUOTA_PATIENCE``, and ``_QuotaGate`` holds the other LLM jobs back
+meanwhile.
 """
 
 import asyncio
@@ -23,7 +24,10 @@ import logging
 import threading
 import time
 
+import httpx
+import openai
 from graphiti_core.llm_client.errors import RateLimitError
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
 
 from app.config import settings
 from app.models.database import (
@@ -34,9 +38,10 @@ from app.models.database import (
     utcnow,
 )
 from app.services.fact_log import alog_edges, episode_edge_candidates
+from app.services.forgetting import remove_episode
 from app.services.graphiti_service import init_graphiti
 from app.services.kb import doc_id_of, is_doc_saga
-from app.services.memory_service import ingest_and_auto_process
+from app.services.memory_service import ingest_and_auto_process, load_progress
 from app.services.queue import (
     COMMUNITIES,
     INGEST,
@@ -52,6 +57,8 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 TERMINAL = ("done", "failed")
 WAITING_FOR_QUOTA = "waiting for quota"
+WAITING_FOR_MODEL = "waiting for the model"
+WAITING = (WAITING_FOR_QUOTA, WAITING_FOR_MODEL)
 
 # Seconds before the second and the third attempt.
 RETRY_PAUSES = (60, 300)
@@ -59,6 +66,8 @@ RETRY_PAUSES = (60, 300)
 QUOTA_PAUSE_SECONDS = 60
 QUOTA_PAUSE_MAX_SECONDS = 3600
 QUOTA_PATIENCE = datetime.timedelta(days=14)
+# Before the queue is read again after the database refused.
+RESTART_PAUSE_SECONDS = 5
 
 _shutdown = threading.Event()
 
@@ -66,12 +75,12 @@ _shutdown = threading.Event()
 # ── The ledger: idempotency, attempt counting, and the answer to GET /memory/jobs ────────
 
 
-def _claim(payload: dict) -> tuple[bool, int]:
+def _claim(payload: dict) -> tuple[bool | None, int]:
     """Record that the worker is starting the job. Returns (should_run, attempts).
 
     ``should_run`` is False when the ledger already holds a terminal row — the job finished but
     the process died before its queue row was deleted. Running it again would duplicate the
-    episode and its LLM bill.
+    episode and its LLM bill. It is None when the ledger could not be written.
     """
     db = SessionLocal()
     try:
@@ -100,7 +109,7 @@ def _claim(payload: dict) -> tuple[bool, int]:
     except Exception:
         db.rollback()
         logger.exception("Failed to claim job in the ledger", extra={"job_id": payload["job_id"]})
-        return False, 0
+        return None, 0
     finally:
         db.close()
 
@@ -164,6 +173,8 @@ def _is_stale(payload: dict) -> str | None:
         flushed = project.memory_flushed_at
         if flushed is not None and produced_at < flushed:
             return f"project memory was flushed at {flushed.isoformat()}, after this was queued"
+        if project.created_at is not None and produced_at < project.created_at:
+            return "the project was deleted after this was queued; this is a new one with its id"
         saga = payload.get("saga")
         if payload.get("kind") == INGEST and saga and is_doc_saga(saga):
             doc = db.get(DBKbDocument, (payload["project_id"], doc_id_of(saga)))
@@ -221,8 +232,8 @@ async def _delete_doc(graphiti, payload: dict) -> None:
 
     Bounded by ``cutoff`` (the upload instant, carried in reference_time): a retried removal can
     run after the chunks of the re-upload that replaced it, and must not delete those.
-    ``remove_episode`` rather than a DETACH DELETE over the saga, so entities and edges the
-    document produced go with it instead of lingering orphaned in search results.
+    ``remove_episode`` rather than a DETACH DELETE over the saga, so entities and edges that only
+    the document produced go with it instead of lingering orphaned in search results.
     """
     from app.groups import memory_group_id
 
@@ -271,8 +282,9 @@ async def _delete_doc(graphiti, payload: dict) -> None:
     touched: list[str] = []
     try:
         for uuid in uuids:
-            touched.extend(await episode_edge_candidates(graphiti, uuid))
-            await graphiti.remove_episode(uuid)
+            candidates = await episode_edge_candidates(graphiti, uuid)
+            touched.extend(candidates)
+            await remove_episode(graphiti, uuid, candidates)
     finally:
         await alog_edges(payload["project_id"], touched)
     # Drop the saga only if nothing is left on it — a re-upload may be writing new chunks.
@@ -316,6 +328,16 @@ async def _run_job(graphiti, payload: dict) -> None:
 # ── Failures ────────────────────────────────────────────────────────────────────────────
 
 
+def _causes(exc: BaseException) -> list[BaseException]:
+    """``exc`` and what is behind it, the first cause last."""
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and cur not in chain:
+        chain.append(cur)
+        cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+    return chain
+
+
 def _quota_error(exc: BaseException) -> BaseException | None:
     """The provider's own "rate limit" or "quota used up" answer behind ``exc``, or None.
 
@@ -323,15 +345,27 @@ def _quota_error(exc: BaseException) -> BaseException | None:
     cause, so the last match in the chain is the one that carries the provider's message. 402
     is what some providers answer when the balance is spent.
     """
-    found = None
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, RateLimitError) or getattr(cur, "status_code", None) in (402, 429):
-            found = cur
-        cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
-    return found
+    found = [
+        e for e in _causes(exc)
+        if isinstance(e, RateLimitError) or getattr(e, "status_code", None) in (402, 429)
+    ]
+    return found[-1] if found else None
+
+
+def _away_error(exc: BaseException) -> BaseException | None:
+    """What says that the model, the embedder or Neo4j cannot be reached, or refuses the key, or
+    None. A server that was off for an hour, or a key that ran out, must not cost the messages
+    of that time. A timeout of a request that was under way, a 400 and a 500 are not among them:
+    they can be the fault of one message, which would hold up the others for days."""
+    for e in _causes(exc):
+        if isinstance(e, openai.APITimeoutError):
+            continue  # an APIConnectionError too; a server that is away has a ConnectTimeout behind it
+        if getattr(e, "status_code", None) in (401, 403, 502, 503) or isinstance(e, (
+            ConnectionError, httpx.ConnectError, httpx.ConnectTimeout, openai.APIConnectionError,
+            ServiceUnavailable, SessionExpired,
+        )):
+            return e
+    return None
 
 
 def _error_text(exc: BaseException) -> str:
@@ -348,7 +382,7 @@ def _quota_pause(times: int) -> datetime.timedelta:
 
 
 class _QuotaGate:
-    """Holds a topic's LLM jobs back while the provider's quota is used up.
+    """Holds a topic's LLM jobs back while the provider's quota is used up, or it is away.
 
     All jobs share one provider, so when one is refused the others would be too, and trying
     each would only burn a request per job. After a pause one job is let through as a probe;
@@ -364,7 +398,7 @@ class _QuotaGate:
         return utcnow() < self.closed_until
 
     def record(self, kind: str, outcome: str) -> None:
-        if outcome == WAITING_FOR_QUOTA:
+        if outcome in WAITING:
             # A job that was already running when another one closed the gate says nothing new.
             if not self.closed:
                 self.refused += 1
@@ -378,7 +412,7 @@ class _QuotaGate:
 
 async def handle_message(graphiti, payload: dict) -> str:
     """Run one attempt of a job. Returns the outcome. Never raises: every path has already
-    recorded the result. After "retrying" and ``WAITING_FOR_QUOTA`` the payload carries
+    recorded the result. After "retrying" and those in ``WAITING`` the payload carries
     ``not_before`` and the caller postpones the row; after every other outcome it deletes it."""
     job_id, kind = payload["job_id"], payload["kind"]
 
@@ -395,6 +429,9 @@ async def handle_message(graphiti, payload: dict) -> str:
         return "failed"
 
     should_run, attempts = await asyncio.to_thread(_claim, payload)
+    if should_run is None:
+        payload["not_before"] = utcnow() + datetime.timedelta(seconds=RETRY_PAUSES[0])
+        return "retrying"
     if not should_run:
         logger.info("Skipping job already finished", extra={"job_id": job_id})
         return "duplicate"
@@ -423,6 +460,7 @@ async def handle_message(graphiti, payload: dict) -> str:
         },
     )
     started = time.monotonic()
+    parts_before = (await asyncio.to_thread(load_progress, job_id))[0]
     job = asyncio.create_task(_run_job(graphiti, payload))
     reporter = asyncio.create_task(_report_while_working(job_id, job))
     try:
@@ -431,26 +469,38 @@ async def handle_message(graphiti, payload: dict) -> str:
         await asyncio.to_thread(_finish, job_id, "done")
         outcome = "ok"
     except asyncio.TimeoutError:
-        # Terminal, not retried: a job that ran out of time will almost certainly do so again,
-        # and each attempt costs its full deadline of LLM spend.
         logger.error("Job exceeded its deadline", extra={"job_id": job_id, "kind": kind})
-        await asyncio.to_thread(_finish, job_id, "failed", f"timed out after {deadline:.0f}s")
-        outcome = "failed"
+        parts = (await asyncio.to_thread(load_progress, job_id))[0]
+        if parts > parts_before:
+            # A long message whose parts are stored one by one: it goes on with the next part.
+            payload["not_before"] = utcnow()
+            await asyncio.to_thread(
+                _keep_open, job_id, "retrying",
+                f"stored {parts} parts in {deadline:.0f}s and goes on", count_attempt=False,
+            )
+            outcome = "retrying"
+        else:
+            # Terminal, not retried: a job that ran out of time will almost certainly do so
+            # again, and each attempt costs its full deadline of LLM spend.
+            await asyncio.to_thread(_finish, job_id, "failed", f"timed out after {deadline:.0f}s")
+            outcome = "failed"
     except Exception as e:
         logger.exception("Job failed", extra={"job_id": job_id, "kind": kind})
         now = utcnow()
         quota = _quota_error(e)
+        refusal = quota or _away_error(e)
         # The ledger row stays non-terminal in the first two cases, or _claim would refuse the
         # next attempt. The jobs behind this one go ahead meanwhile, so one poison job cannot
         # stall the queue.
-        if quota and now - payload.setdefault("waiting_since", now) < QUOTA_PATIENCE:
+        if refusal and now - payload.setdefault("waiting_since", now) < QUOTA_PATIENCE:
             payload["quota_waits"] = payload.get("quota_waits", 0) + 1
             payload["not_before"] = now + _quota_pause(payload["quota_waits"])
+            outcome = WAITING_FOR_QUOTA if quota else WAITING_FOR_MODEL
             await asyncio.to_thread(
-                _keep_open, job_id, WAITING_FOR_QUOTA, str(quota), count_attempt=False
+                _keep_open, job_id, outcome, str(quota) if quota else _error_text(e),
+                count_attempt=False,
             )
-            outcome = WAITING_FOR_QUOTA
-        elif not quota and attempts < MAX_ATTEMPTS:
+        elif not refusal and attempts < MAX_ATTEMPTS:
             payload["not_before"] = now + datetime.timedelta(seconds=RETRY_PAUSES[attempts - 1])
             await asyncio.to_thread(_keep_open, job_id, "retrying", _error_text(e))
             outcome = "retrying"
@@ -494,7 +544,7 @@ async def _run(topic: str) -> None:
 
     async def run_one(item_id: int, payload: dict) -> str:
         outcome = await handle_message(graphiti, payload)
-        if outcome in ("retrying", WAITING_FOR_QUOTA):
+        if outcome in ("retrying", *WAITING):
             await asyncio.to_thread(postpone, item_id, payload)
         else:
             await asyncio.to_thread(delete_item, item_id)
@@ -510,7 +560,14 @@ async def _run(topic: str) -> None:
                 llm = not gate.closed and not (
                     probe and any(kind != KB_DELETE for _, _, kind in running.values())
                 )
-                item = await asyncio.to_thread(next_item, topic, busy, ids, llm, probe)
+                try:
+                    item = await asyncio.to_thread(next_item, topic, busy, ids, llm, probe)
+                except Exception:
+                    # The jobs under way go on. Leaving the loop here ended ingestion until the
+                    # next restart, while messages were still accepted.
+                    logger.exception("Could not read the queue of topic %s", topic)
+                    await asyncio.sleep(RESTART_PAUSE_SECONDS)
+                    item = None
                 if item is None:
                     break
                 item_id, payload = item
@@ -543,10 +600,12 @@ async def _run(topic: str) -> None:
 
 
 def _thread_main(topic: str) -> None:
-    try:
-        asyncio.run(_run(topic))
-    except Exception:
-        logger.exception("Worker %s died; queued jobs will wait for the next restart", topic)
+    while not _shutdown.is_set():
+        try:
+            asyncio.run(_run(topic))
+        except Exception:
+            logger.exception("Worker %s ended; it starts again in %ds", topic, RESTART_PAUSE_SECONDS)
+            _shutdown.wait(RESTART_PAUSE_SECONDS)
 
 
 def start_workers() -> list[threading.Thread]:

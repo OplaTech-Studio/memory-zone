@@ -20,6 +20,7 @@ from app.models.schemas import (
     StoreFactsRequest,
 )
 from app.services.fact_log import alog_edges, entity_edge_uuids, episode_edge_candidates
+from app.services.forgetting import delete_facts, forget_ended, remove_episode
 from app.services.facts import EmbedderUnavailable, ForeignFact, store_facts
 
 logger = logging.getLogger(__name__)
@@ -221,6 +222,7 @@ async def invalidate_edge(
             t=now,
             reason=reason,
         )
+        await forget_ended(graphiti, [edge_uuid])
         await alog_edges(project_of(edge.group_id), [edge_uuid])
         return {
             "status": "success",
@@ -249,7 +251,7 @@ async def delete_episode(
     graphiti: Graphiti = Depends(get_graphiti),
     api_user: DBUser = Depends(verify_caller),
 ):
-    """Delete an episode node and prune its orphan facts (API key or signed-in session)."""
+    """Delete an episode with the facts that only it says (API key or signed-in session)."""
     try:
         episodes = await graphiti.nodes.episode.get_by_uuids([episode_uuid])
         if not episodes:
@@ -257,7 +259,7 @@ async def delete_episode(
 
         # Read before deleting: afterwards nothing says which edges went with the episode.
         touched = await episode_edge_candidates(graphiti, episode_uuid)
-        await graphiti.remove_episode(episode_uuid)
+        await remove_episode(graphiti, episode_uuid, touched)
         await alog_edges(project_of(episodes[0].group_id), touched)
         return {
             "status": "success",
@@ -312,7 +314,7 @@ async def delete_edge(
     try:
         edge = await _get_edge(graphiti, edge_uuid)
 
-        await graphiti.edges.entity.delete_by_uuids([edge_uuid])
+        await delete_facts(graphiti, [edge_uuid])
         await alog_edges(project_of(edge.group_id), [edge_uuid])
         return {
             "status": "success",

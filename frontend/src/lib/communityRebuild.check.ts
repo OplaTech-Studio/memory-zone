@@ -20,6 +20,7 @@ for (const [state, words] of [
   ["running", /Grouping/],
   ["retrying", /tries again by itself/],
   ["waiting for quota", /usage limit/],
+  ["waiting for the model", /cannot be reached/],
 ] as const) {
   const { phase, text } = look(state, state === "retrying" ? "ValueError: x" : null);
   assert.equal(phase, "working", state);
