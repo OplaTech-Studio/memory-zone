@@ -16,6 +16,7 @@ from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from openai import AsyncOpenAI
 
 from app.config import settings
+from app.services.search_words import create_folded_indexes, patch_word_search
 
 logger = logging.getLogger(__name__)
 
@@ -394,6 +395,7 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     # graphiti reads os.environ directly, which pydantic-settings never populates from .env.
     os.environ["GRAPHITI_TELEMETRY_ENABLED"] = str(settings.graphiti_telemetry_enabled).lower()
     patch_label_propagation()
+    patch_word_search()
     # Each of the three gets its own endpoint — see Settings._endpoint. With one shared
     # gateway they all resolve to the same URL; with per-model vLLM URIs they don't.
     #
@@ -501,4 +503,5 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     await verify_structured_output(llm_client, settings.llm_model)
 
     await graphiti.build_indices_and_constraints()
+    await create_folded_indexes(graphiti.driver)
     return graphiti
