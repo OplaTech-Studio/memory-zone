@@ -211,7 +211,7 @@ function CodeSearch({ token, tree, showNotice }: TreeProps & { showNotice: (msg:
                   className="min-w-0 font-mono text-xs font-medium text-ink wrap-anywhere"
                   title={`Found by ${hit.channels.map((c) => (c === "vector" ? "meaning" : "words")).join(" and ")}`}
                 >
-                  {hit.rel_path}:{hit.start_line}-{hit.end_line}{" "}
+                  {hit.rel_path}<span className="whitespace-nowrap">:{hit.start_line}-{hit.end_line}</span>{" "}
                   <span className="font-normal text-muted">
                     {hit.symbol_kind} {hit.symbol_name}
                   </span>

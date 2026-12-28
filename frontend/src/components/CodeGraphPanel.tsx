@@ -690,7 +690,7 @@ export default function CodeGraphPanel({
                           {inspection.definitions.map((d) => (
                             <li key={d.chunk_id} className="border border-line rounded-lg overflow-hidden">
                               <p className="px-3 py-1.5 font-mono text-[11px] text-ink wrap-anywhere" title={d.signature}>
-                                {d.rel_path}:{d.start_line}-{d.end_line}
+                                {d.rel_path}<span className="whitespace-nowrap">:{d.start_line}-{d.end_line}</span>
                               </p>
                               <CodeSnippet content={d.content} path={d.rel_path} startLine={d.start_line} />
                             </li>

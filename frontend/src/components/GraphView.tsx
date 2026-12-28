@@ -289,7 +289,12 @@ export default function GraphView({
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
-    return data.nodes.filter((n) => n.name.toLowerCase().includes(q)).slice(0, 8);
+    // Enter opens the first one: the name as typed, then names that begin with it.
+    const rank = (name: string) => (name === q ? 0 : name.startsWith(q) ? 1 : 2);
+    return data.nodes
+      .filter((n) => n.name.toLowerCase().includes(q))
+      .sort((a, b) => rank(a.name.toLowerCase()) - rank(b.name.toLowerCase()))
+      .slice(0, 8);
   }, [query, data]);
 
   const selectedFacts = useMemo(
