@@ -23,6 +23,11 @@ an agent asks (ten facts, only those that are true now).
 "found first" and "found in 5" are the share of questions with an answer at the top and among
 the first five, "mean 1/rank" is the mean reciprocal rank within ten. A question about something
 that is not in memory should get nothing back; "false hits" is how many facts it gets.
+
+"unasked" is what a client shows that takes only the fact marked ``sure``: how often it is a right
+one, how often a wrong one, and how often there is one although memory has no answer. For the last
+one every question is asked in another project too, where the answer is not (now and then a fact
+there answers it as well, so that number is a little too high).
 """
 
 import argparse
@@ -66,7 +71,13 @@ from app.auth import hash_api_key  # noqa: E402
 from app.groups import register_group  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import DBAPIKey, DBProject, SessionLocal, init_db  # noqa: E402
-from app.search_quality_data import FACTS, HELD_OUT, QUESTIONS  # noqa: E402
+from app.search_quality_data import (  # noqa: E402
+    FACTS,
+    HELD_OUT,
+    HELD_OUT_INSTRUCTIONS,
+    INSTRUCTIONS,
+    QUESTIONS,
+)
 from app.services.graphiti_service import init_graphiti  # noqa: E402
 from app.test_facts_neo4j import Embedder, NoLLM  # noqa: E402
 
@@ -169,6 +180,12 @@ FLOORS = {
 }
 
 
+ELSEWHERE = "asked in another project"
+# What may be shown to someone who did not ask: a right one at least, a wrong one and one without
+# an answer at most.
+UNASKED = {"questions": (0.65, 0.10, 0.10), "300 facts in one project": (0.55, 0.10, 0.10)}
+
+
 class Bench:
     def __init__(self, graphiti, client, ask_for: int = ASKED_FOR) -> None:
         self.graphiti, self.client, self.ask_for = graphiti, client, ask_for
@@ -181,9 +198,8 @@ class Bench:
                 "/facts", json={"project_id": project, "facts": facts[i:i + 100]})
             assert r.status_code == 200, (r.status_code, r.text)
 
-    async def search(self, project: str, query: str) -> dict[str, float | None]:
-        """The ids of the facts found, best first, with their scores. A search that fails finds
-        nothing, and counts."""
+    async def search(self, project: str, query: str) -> list[dict]:
+        """The facts found, best first. A search that fails finds nothing, and counts."""
         began = time.perf_counter()
         r = await self.client.post("/memory/search", json={
             "project_id": project, "query": query, "num_results": self.ask_for,
@@ -191,27 +207,31 @@ class Bench:
         self.times.append((time.perf_counter() - began) * 1000)
         if r.status_code != 200:
             self.errors += 1
-            return {}
-        return {e["uuid"]: e["score"] for e in r.json()["raw_edges"]}
+            return []
+        return r.json()["raw_edges"]
 
     async def ask(
-        self, questions: dict[str, str], place: str = "", before: str = ""
+        self, questions: dict[str, str], place: str = "", before: str = "", elsewhere: bool = False
     ) -> dict[str, dict]:
         """Per question the place of its first answer (0: none), or how much came back for one
         that has no answer. ``place`` is a project that holds the facts of all, ``before`` a text
-        in front of each question."""
+        in front of each question, ``elsewhere`` asks in a project that has no answer."""
+        aliases = [*FACTS]
         out = {}
         for kind, table in questions.items():
             for alias, query, keys in rows(table):
                 errors = self.errors
+                if elsewhere:
+                    alias = aliases[(aliases.index(alias) + 2) % len(aliases)]
+                    kind, keys = "not there", "-"
                 found = await self.search(project_id(place or alias), before + query)
                 answers = {fact_id(place + alias, k) for k in keys.split() if k != "-"}
-                rank = next((n for n, u in enumerate(found, 1) if u in answers), 0)
+                rank = next((n for n, e in enumerate(found, 1) if e["uuid"] in answers), 0)
                 out[f"{alias}: {query}"] = {
                     "kind": kind, "rank": rank, "extra": 0 if answers else len(found),
                     "failed": self.errors - errors,
-                    # For whoever wants to try another order: is it an answer, and its score.
-                    "found": [[u in answers, score] for u, score in found.items()]}
+                    # For whoever wants to try another rule: is it an answer, its score, is it sure.
+                    "found": [[e["uuid"] in answers, e["score"], e.get("sure")] for e in found]}
         return out
 
 
@@ -227,6 +247,22 @@ def summary(asked: dict[str, dict]) -> dict[str, float]:
         out["searches that failed"] = failed
     if extra:
         out["false hits"] = statistics.mean(extra)
+    return out
+
+
+def unasked(asked: dict[str, dict]) -> dict[str, float]:
+    """What is shown of the facts marked as sure; nothing for a version that marks none."""
+    shown = [(a["kind"] == "not there", [f for f in a["found"] if f[2]]) for a in asked.values()]
+    if all(f[2] is None for a in asked.values() for f in a["found"]):
+        return {}
+    there = [facts for nothing, facts in shown if not nothing]
+    not_there = [facts for nothing, facts in shown if nothing]
+    out = {}
+    if there:
+        out["a right one"] = sum(any(f[0] for f in facts) for facts in there) / len(there)
+        out["a wrong one"] = sum(any(not f[0] for f in facts) for facts in there) / len(there)
+    if not_there:
+        out["one without an answer"] = sum(map(bool, not_there)) / len(not_there)
     return out
 
 
@@ -309,6 +345,9 @@ async def run(speed: bool, ask_for: int) -> dict:
         times = {"median ms": statistics.median(bench.times),
                  "95% within ms": percentile(bench.times, 0.95)}
         held_out = await bench.ask(HELD_OUT)
+        instructions = await bench.ask(INSTRUCTIONS)
+        held_out_instructions = await bench.ask(HELD_OUT_INSTRUCTIONS)
+        elsewhere = await bench.ask(QUESTIONS, elsewhere=True)
         in_one = await bench.ask(QUESTIONS, "one")
         often = await bench.ask(CHANGED_OFTEN)
         after_text = await bench.ask(AFTER_A_LONG_TEXT, before=PASTED)
@@ -326,6 +365,8 @@ async def run(speed: bool, ask_for: int) -> dict:
         with_agent = await bench.ask(QUESTIONS)
 
         report = {"questions": questions, "held out": held_out,
+                  "instructions": instructions, "held out instructions": held_out_instructions,
+                  ELSEWHERE: elsewhere,
                   "300 facts in one project": in_one, "a fact changed 40 times": often,
                   "a question after a long text": after_text,
                   "embedder away": no_embedder, "project with an agent's group": with_agent,
@@ -351,10 +392,14 @@ def table_of(report: dict) -> dict[tuple[str, str], float]:
         parts[kind] = {q: a for q, a in asked.items() if a["kind"] == kind}
     parts[f"held out ({len(report['held out'])})"] = report["held out"]
     parts |= {name: part for name, part in report.items()
-              if name not in ("questions", "held out", "times")}
+              if name not in ("questions", "held out", "times", ELSEWHERE)}
     for part, answers in parts.items():
         for name, value in summary(answers).items():
             out[part, name] = value
+    for part in ("questions", "held out", "instructions", "held out instructions",
+                 "300 facts in one project", ELSEWHERE, "embedder away"):
+        for name, value in unasked(report.get(part, {})).items():
+            out[f"unasked: {part}", name] = value
     for name, value in report["times"].items():
         out["time", name] = value
     return out
@@ -410,6 +455,11 @@ def main() -> None:
         now = summary(report[part])
         if now["found first"] < first or now["found in 5"] < in_five or "searches that failed" in now:
             worse.append(f"{part}: {now}, wanted at least {first} and {in_five}")
+    for part, (right, wrong, nothing) in UNASKED.items() if not MODEL_URL else ():
+        now = unasked(report[part])
+        if (now["a right one"] < right or now["a wrong one"] > wrong
+                or now["one without an answer"] > nothing):
+            worse.append(f"unasked, {part}: {now}, wanted {right}, {wrong} and {nothing}")
     if worse:
         sys.exit("\nThe search finds less than it should:\n  " + "\n  ".join(worse))
     print("test_search_quality: OK")
