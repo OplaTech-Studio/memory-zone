@@ -9,7 +9,11 @@ os.environ.setdefault("NEO4J_PASSWORD", "x")
 os.environ.setdefault("ADMIN_PASSWORD", "x")
 os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
 
+import asyncio  # noqa: E402
 import unicodedata  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: E402
 
 from app.services import search_words  # noqa: E402
 from app.services.search_words import MAX_CLAUSES, word_query  # noqa: E402
@@ -70,6 +74,42 @@ def main() -> None:
     assert "word0 " in asked(" ".join(f"word{n}" for n in range(5_000)))
     assert "question" in words("text " * 200 + "question?")
     print("6 OK  a question gives no orders to Lucene, and a long one is cut, not dropped")
+
+    def weight(question, text):
+        return search_words._weight(search_words._words(question), text)
+    assert weight("khach doan mua ve the nao", "khách đoàn needs trên 20 vé") == 1.0
+    assert weight("fixQueue", "clips.fix_queue requeues") == weight("hoá đơn", "hóa đơn") == 1.0
+    assert weight("how do we prevent selling the same seat twice", "seat map is locked") == 0.2
+    assert weight("bảo trì máy", "bao trọn gói") == 0
+    print("7 OK  a hit by one word in five counts a fifth of one by meaning")
+
+    edge = lambda u, fact: SimpleNamespace(uuid=u, name="is", fact=fact)  # noqa: E731
+    chance, right, other = edge("c", "seat map"), edge("r", "no double booking"), edge("o", "x")
+
+    async def by_words(*_a):
+        return [chance]
+
+    async def by_meaning(*_a):
+        return [right, other, chance]
+
+    async def merged(question):
+        found, points = await search_words._facts_by_words_and_meaning(
+            None, None, question, [1.0], ["p"], EDGE_HYBRID_SEARCH_RRF.edge_config, None, limit=2)
+        assert points == sorted(points, reverse=True) and len(found) == 2
+        return found[0].uuid
+    search_words._facts, search_words.edge_similarity_search = by_words, by_meaning
+    assert asyncio.run(merged("how do we prevent selling the same seat twice")) == "r"
+    assert asyncio.run(merged("seat map")) == "c"
+    first, second = edge("1", "seat"), edge("2", "selling the same seat twice")
+
+    async def nothing(*_a):
+        return []
+
+    async def two(*_a):
+        return [first, second]
+    search_words._facts, search_words.edge_similarity_search = two, nothing
+    assert asyncio.run(merged("how do we prevent selling the same seat twice")) == "1"
+    print("8 OK  a hit by chance does not stand before the best one by meaning, a named fact does")
 
     print("test_search_words: OK")
 

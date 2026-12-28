@@ -10,6 +10,7 @@ project with an agent's group beside its own finds nothing in its own.
 the look-ups that graphiti makes while it takes in a message.
 """
 
+import asyncio
 import logging
 import re
 import unicodedata
@@ -30,11 +31,14 @@ from graphiti_core.nodes import (
     get_entity_node_from_record,
     get_episodic_node_from_record,
 )
+from graphiti_core.search.search import edge_search as graphiti_edge_search
+from graphiti_core.search.search_config import EdgeReranker, EdgeSearchMethod
 from graphiti_core.search.search_filters import (
     SearchFilters,
     edge_search_filter_query_constructor,
     node_search_filter_query_constructor,
 )
+from graphiti_core.search.search_utils import edge_similarity_search
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +263,55 @@ async def _communities(driver, query, group_ids=None, limit=10):
     return await _find(_COMMUNITIES, driver, query, group_ids, limit)
 
 
+def _weight(words: list[str], text: str) -> float:
+    """What a hit by words counts beside one by meaning: as much when ``text`` has half of what the
+    question asks for, else only its share. One word in common is chance more often than not."""
+    form = str.lower if _marked(words) else _fold
+    has = {form(p) for w in _words(text) for p in (w, *_parts(w))}
+    asked = {w for run in _without_filler(words) for w in run}
+    found = sum(
+        form(w) in has or form(_other_spelling(w.lower())) in has
+        or all(form(p) in has for p in _parts(w))
+        for w in asked
+    )
+    share = found / len(asked)
+    return 1.0 if share >= 0.5 else share
+
+
+async def _facts_by_words_and_meaning(
+    driver, cross_encoder, query, query_vector, group_ids, config, search_filter,
+    center_node_uuid=None, bfs_origin_node_uuids=None, limit=10, *more,
+):
+    """graphiti's merge of the two lists, 1 for the first of a list, 1/2 for the second and so on,
+    with ``_weight`` for the words. Without it the best hit by meaning stands behind a fact that
+    shares one word with the question. When nothing is near in meaning, the words keep their
+    order."""
+    both = {EdgeSearchMethod.bm25, EdgeSearchMethod.cosine_similarity}
+    words = _words(query)
+    if (
+        config is None or not words or set(config.search_methods) != both
+        or config.reranker != EdgeReranker.rrf
+    ):
+        return await graphiti_edge_search(
+            driver, cross_encoder, query, query_vector, group_ids, config, search_filter,
+            center_node_uuid, bfs_origin_node_uuids, limit, *more,
+        )
+    by_words, by_meaning = await asyncio.gather(
+        _facts(driver, query, search_filter, group_ids, 2 * limit),
+        edge_similarity_search(driver, query_vector, None, None, search_filter, group_ids,
+                               2 * limit, config.sim_min_score),
+    )
+    edges = {e.uuid: e for e in [*by_words, *by_meaning]}
+    points = dict.fromkeys(edges, 0.0)
+    for rank, e in enumerate(by_words, 1):
+        weight = _weight(words, f"{e.name} {e.fact}") if by_meaning else 1.0
+        points[e.uuid] += weight / rank
+    for rank, e in enumerate(by_meaning, 1):
+        points[e.uuid] += 1 / rank
+    best = sorted(edges, key=points.__getitem__, reverse=True)[:limit]
+    return [edges[u] for u in best], [points[u] for u in best]
+
+
 def patch_word_search() -> None:
     """Every caller of graphiti's full-text searches resolves them as globals of these modules."""
     from graphiti_core.search import search, search_utils
@@ -271,6 +324,7 @@ def patch_word_search() -> None:
         module.node_fulltext_search = _entities
         module.episode_fulltext_search = _episodes
         module.community_fulltext_search = _communities
+    search.edge_search = _facts_by_words_and_meaning
 
 
 async def create_folded_indexes(driver) -> None:
