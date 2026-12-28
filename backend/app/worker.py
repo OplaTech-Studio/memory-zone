@@ -49,6 +49,7 @@ from app.services.queue import (
     delete_item,
     next_item,
     postpone,
+    release_waiting,
     wake,
 )
 
@@ -355,17 +356,29 @@ def _quota_error(exc: BaseException) -> BaseException | None:
 def _away_error(exc: BaseException) -> BaseException | None:
     """What says that the model, the embedder or Neo4j cannot be reached, or refuses the key, or
     None. A server that was off for an hour, or a key that ran out, must not cost the messages
-    of that time. A timeout of a request that was under way, a 400 and a 500 are not among them:
-    they can be the fault of one message, which would hold up the others for days."""
+    of that time. A timeout of a request that was under way and a 400 are not among them: they are
+    mostly the fault of the message. So can the others be, see ``_own_fault``."""
     for e in _causes(exc):
         if isinstance(e, openai.APITimeoutError):
             continue  # an APIConnectionError too; a server that is away has a ConnectTimeout behind it
-        if getattr(e, "status_code", None) in (401, 403, 502, 503) or isinstance(e, (
+        status = getattr(e, "status_code", None)
+        if status in (401, 403) or isinstance(status, int) and status >= 500 or isinstance(e, (
             ConnectionError, httpx.ConnectError, httpx.ConnectTimeout, openai.APIConnectionError,
             ServiceUnavailable, SessionExpired,
         )):
             return e
     return None
+
+
+# When the model last did what a job asked.
+_worked_at: datetime.datetime | None = None
+
+
+def _own_fault(payload: dict) -> bool:
+    """Whether another job got through since this one was last refused, so that the refusal is
+    about this message: some providers answer 403 or 500 to a text they do not like."""
+    refused_at = payload.get("refused_at")
+    return refused_at is not None and _worked_at is not None and _worked_at > refused_at
 
 
 def _error_text(exc: BaseException) -> str:
@@ -414,6 +427,7 @@ async def handle_message(graphiti, payload: dict) -> str:
     """Run one attempt of a job. Returns the outcome. Never raises: every path has already
     recorded the result. After "retrying" and those in ``WAITING`` the payload carries
     ``not_before`` and the caller postpones the row; after every other outcome it deletes it."""
+    global _worked_at
     job_id, kind = payload["job_id"], payload["kind"]
 
     if reason := await asyncio.to_thread(_is_stale, payload):
@@ -468,6 +482,8 @@ async def handle_message(graphiti, payload: dict) -> str:
         # Written here, not left to the handler: idempotency rests on the row being terminal.
         await asyncio.to_thread(_finish, job_id, "done")
         outcome = "ok"
+        if kind != KB_DELETE:
+            _worked_at = utcnow()
     except asyncio.TimeoutError:
         logger.error("Job exceeded its deadline", extra={"job_id": job_id, "kind": kind})
         parts = (await asyncio.to_thread(load_progress, job_id))[0]
@@ -488,7 +504,8 @@ async def handle_message(graphiti, payload: dict) -> str:
         logger.exception("Job failed", extra={"job_id": job_id, "kind": kind})
         now = utcnow()
         quota = _quota_error(e)
-        refusal = quota or _away_error(e)
+        refusal = quota or (None if _own_fault(payload) else _away_error(e))
+        payload["refused_at"] = now
         # The ledger row stays non-terminal in the first two cases, or _claim would refuse the
         # next attempt. The jobs behind this one go ahead meanwhile, so one poison job cannot
         # stall the queue.
@@ -610,6 +627,7 @@ def _thread_main(topic: str) -> None:
 
 def start_workers() -> list[threading.Thread]:
     _shutdown.clear()
+    release_waiting()
     threads = [
         threading.Thread(target=_thread_main, args=(t,), name=f"worker-{t}", daemon=True)
         for t in (INGEST, COMMUNITIES)

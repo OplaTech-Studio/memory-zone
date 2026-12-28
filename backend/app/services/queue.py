@@ -47,7 +47,7 @@ def encode(payload: dict) -> str:
 
 def decode(raw: str) -> dict:
     body = json.loads(raw)
-    for key in ("reference_time", "produced_at", "waiting_since"):
+    for key in ("reference_time", "produced_at", "waiting_since", "refused_at"):
         if body.get(key):
             body[key] = datetime.datetime.fromisoformat(body[key])
     return body
@@ -148,6 +148,20 @@ def postpone(item_id: int, payload: dict) -> None:
             {"payload": encode(payload), "not_before": payload["not_before"]}
         )
         db.commit()
+    finally:
+        db.close()
+
+
+def release_waiting() -> None:
+    """Let the jobs that wait for a later time go ahead: whoever restarts the server has often
+    just repaired what they were refused for."""
+    db = SessionLocal()
+    try:
+        db.query(DBQueueItem).filter(DBQueueItem.not_before.is_not(None)).update({"not_before": None})
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Waiting jobs keep their pauses")
     finally:
         db.close()
 

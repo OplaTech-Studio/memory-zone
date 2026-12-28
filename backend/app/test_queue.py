@@ -42,6 +42,7 @@ QUOTA_TEXT = "Weekly quota used up, resets on Monday"
 
 
 def _fresh():
+    worker._worked_at = None
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -203,11 +204,34 @@ def check_away():
         _set_clock(now)
     assert now - start > datetime.timedelta(hours=1)
     assert _drain(INGEST, g) == ["w"] and _status("w") == ("done", 1)
-    for away in (_ProviderRefusal("x", 503), _ProviderRefusal("x", 403), ConnectionRefusedError("x")):
+    for away in (_ProviderRefusal("x", 503), _ProviderRefusal("x", 403), _ProviderRefusal("x", 500), ConnectionRefusedError("x")):
         assert worker._away_error(away) is away, away
-    for own in (_ProviderRefusal("x", 500), _ProviderRefusal("x", 400), openai.APITimeoutError(request), ValueError("503")):
+    for own in (_ProviderRefusal("x", 400), openai.APITimeoutError(request), ValueError("503")):
         assert worker._away_error(own) is None, own
-    print("ok: a model that is away costs no attempt, what may be the message's own fault does")
+    print("ok: a model that is away costs no attempt, what is the message's own fault does")
+
+    # One text that the provider refuses each time, while the others get through.
+    _fresh()
+    _set_clock(now := datetime.datetime(2026, 2, 1))
+
+    class Picky(_Graphiti):
+        async def add_episode(self, **kw):
+            if "forbidden" in kw["episode_body"]:
+                raise _ProviderRefusal("flagged", 403)
+            return await super().add_episode(**kw)
+
+    asyncio.run(publish(_job("flagged", message="forbidden", produced_at=now.isoformat())))
+    g, tries = Picky(), 0
+    while _status("flagged") is None or _status("flagged")[0] != "failed":
+        tries += _drain(INGEST, g).count("flagged")
+        assert tries < 9, "a refused message is tried for days"
+        asyncio.run(publish(_job(f"good{tries}", produced_at=now.isoformat())))
+        _set_clock(now := now + datetime.timedelta(minutes=1))
+        assert _drain(INGEST, g)[-1] == f"good{tries}" and _status(f"good{tries}")[0] == "done"
+        _set_clock(now := now + datetime.timedelta(hours=1))
+    assert "flagged" in _error("flagged")
+    queue.release_waiting()
+    print("ok: a message that alone is refused fails after a few attempts")
 
 
 def check_deadline():

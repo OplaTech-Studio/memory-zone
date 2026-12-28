@@ -222,8 +222,8 @@ async def invalidate_edge(
             t=now,
             reason=reason,
         )
-        await forget_ended(graphiti, [edge_uuid])
         await alog_edges(project_of(edge.group_id), [edge_uuid])
+        await forget_ended(graphiti, [edge_uuid])
         return {
             "status": "success",
             "message": f"Relationship {edge_uuid} invalidated",

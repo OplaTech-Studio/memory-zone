@@ -413,10 +413,16 @@ def patch_facts_that_return() -> None:
             end = ensure_utc(edge.invalid_at or edge.expired_at)
             return end is not None and said is not None and end < said
 
-        return await resolve(
-            llm_client, extracted_edge, [e for e in related_edges if not over(e)],
-            existing_edges, episode, *args, **kwargs,
+        open_edges = [e for e in related_edges if not over(e)]
+        result = await resolve(
+            llm_client, extracted_edge, open_edges, existing_edges, episode, *args, **kwargs
         )
+        if len(open_edges) < len(related_edges) and result[0] is extracted_edge and over(extracted_edge):
+            # "Until March it ran on Hetzner" tells of the old fact after all.
+            return await resolve(
+                llm_client, extracted_edge, related_edges, existing_edges, episode, *args, **kwargs
+            )
+        return result
 
     resolve_extracted_edge.without_ended = True
     edge_operations.resolve_extracted_edge = resolve_extracted_edge

@@ -204,11 +204,11 @@ async def ingest_and_auto_process(
                 )
                 # resolved + invalidated edges: everything this episode added or retired.
                 touched.extend(e.uuid for e in result.edges)
-                await forget_ended(
-                    graphiti, [e.uuid for e in result.edges if getattr(e, "expired_at", None)]
-                )
                 await asyncio.to_thread(
                     _save_progress, job_id, index, list(dict.fromkeys(edges + touched))
+                )
+                await forget_ended(
+                    graphiti, [e.uuid for e in result.edges if getattr(e, "expired_at", None)]
                 )
         finally:
             job_token_usage.reset(usage_token)

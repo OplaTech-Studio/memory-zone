@@ -340,6 +340,15 @@ async def main() -> None:
         assert r.status_code == 200 and (await graph())[0] == {rewritten}, "the last one that said it is gone"
         r = await client.delete(f"/edges/{rewritten}")
         assert r.status_code == 200 and (await graph())[1].get("AWS", "") == "", await graph()
+        # A fact that was never in a summary takes nothing from it.
+        told = await store(fact("Ledger", "rounds", "half even", "The ledger rounds half to even"))
+        ledger = (await g.driver.execute_query(
+            "MATCH (n:Entity {group_id: $g, name: 'Ledger'}) SET n.summary = 'Written by hand' RETURN n.uuid AS u", g=P1)).records[0]["u"]
+        edge_id = (await g.driver.execute_query(
+            "MATCH (:Entity {uuid: $u})-[e:RELATES_TO]->() RETURN e.uuid AS u", u=ledger)).records[0]["u"]
+        assert (await client.delete(f"/edges/{edge_id}")).status_code == 200, told
+        by_hand = await g.driver.execute_query("MATCH (n:Entity {uuid: $u}) RETURN n.summary AS s", u=ledger)
+        assert by_hand.records[0]["s"] == "Written by hand", by_hand.records
         print("11 OK  a fact goes when nothing says it any more, and is told no longer")
     finally:
         await g.driver.execute_query(

@@ -87,7 +87,7 @@ def _key(name: str) -> str:
     return name.strip().lower()
 
 
-def _episode_id(fact_id: str) -> str:
+def episode_id(fact_id: str) -> str:
     return str(uuid5(UUID(fact_id), "episode"))
 
 
@@ -199,14 +199,14 @@ async def _store(
             "fact": f.fact,
             "fact_embedding": vectors[f.fact],
             "valid_at": f.valid_at,
-            "episodes": [*(x for x in edge.episodes if x != _episode_id(f.id)), _episode_id(f.id)],
+            "episodes": [*(x for x in edge.episodes if x != episode_id(f.id)), episode_id(f.id)],
             **end_dates(f),
         }))
     for f in in_place:
         props = {"name": f.relation, "fact": f.fact, "valid_at": f.valid_at, **end_dates(f)}
         if f.fact in vectors:
             props["fact_embedding"] = vectors[f.fact]
-        rows.append({"uuid": f.id, "episode": _episode_id(f.id), "props": props})
+        rows.append({"uuid": f.id, "episode": episode_id(f.id), "props": props})
 
     # One episode per fact: it is where the dashboard's "where it came from" leads, deleting it
     # takes this fact and no other with it, and its mentions keep the entities alive when the
@@ -214,7 +214,7 @@ async def _store(
     changed = placed + in_place
     episodes = [
         EpisodicNode(
-            uuid=_episode_id(f.id),
+            uuid=episode_id(f.id),
             name=f"Fact from {f.source} (by {username})" if f.source else f"Fact from {username}",
             group_id=old[f.id].group_id if f.id in old else project_id,
             source=EpisodeType.text,
@@ -240,7 +240,7 @@ async def _store(
         async with graphiti.driver.transaction() as tx:
             if moved := [f for f in placed if f.id in old]:
                 await tx.run(_REMOVE_MOVED, rows=[
-                    {"uuid": f.id, "episode": _episode_id(f.id)} for f in moved
+                    {"uuid": f.id, "episode": episode_id(f.id)} for f in moved
                 ])
             if new_entities:
                 await graphiti.nodes.entity.save_bulk(new_entities, tx=tx)
@@ -253,15 +253,15 @@ async def _store(
                 await tx.run(_UPDATE_EDGES, rows=rows)
             if sessions := [f for f in changed if f.session_id]:
                 await tx.run(_LINK_SESSIONS, now=now, rows=[
-                    {"episode": _episode_id(f.id), "session": f.session_id} for f in sessions
+                    {"episode": episode_id(f.id), "session": f.session_id} for f in sessions
                 ])
             if superseded:
                 res = await tx.run(_EXPIRE_SUPERSEDED, gids=gids, now=now, rows=[
                     {"uuid": u, "at": at} for u, at in superseded.items()
                 ])
                 expired = [r["uuid"] for r in await res.data()]
-    await forget_ended(graphiti, expired)
     # Also those that did not change: a server that died between the commit above and this
     # line has told nobody, and the client sends the same facts again until it gets an answer.
     await alog_edges(project_id, [*(f.id for f in facts), *expired])
+    await forget_ended(graphiti, expired)
     return [{"id": f.id, "state": states[f.id]} for f in facts]

@@ -6,34 +6,45 @@ ended or deleted went on being told to agents, without a date.
 
 graphiti's ``remove_episode`` deletes each fact that the episode was the first to say, also when
 other episodes say it too.
+
+A summary is only a copy: an error on the way to it is logged, and never undoes or hides that the
+fact is gone.
 """
 
+import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from graphiti_core import Graphiti
 from graphiti_core.utils.text_utils import MAX_SUMMARY_CHARS
 
+logger = logging.getLogger(__name__)
+
 _ENDS = """
 MATCH (a:Entity)-[e:RELATES_TO]->(b:Entity) WHERE e.uuid IN $uuids
-RETURN e.uuid AS uuid, e.fact AS fact, [a.uuid, b.uuid] AS nodes
+RETURN e.uuid AS uuid, e.fact AS fact, [a.uuid, b.uuid] AS nodes, coalesce(e.episodes, []) AS episodes,
+       e.expired_at IS NULL AND (e.invalid_at IS NULL OR e.invalid_at > $now) AS current
 """
 
 # A sentence that another fact still says stays. Where the model has written the summary anew,
-# the sentence is not in it word for word: after a deletion the facts that hold take its place.
+# the sentence of a deleted fact is not in it word for word: the facts that hold take its place,
+# the newest when they are too many. A row says with "told" whether it can be in there at all.
 _FORGET = """
 UNWIND $rows AS row
 UNWIND row.nodes AS node
-WITH node, collect(DISTINCT row.fact) AS gone
+WITH node, collect(DISTINCT row.fact) AS gone, collect(DISTINCT CASE WHEN row.told THEN row.fact END) AS told
 MATCH (n:Entity {uuid: node}) WHERE coalesce(n.summary, '') <> ''
 OPTIONAL MATCH (n)-[f:RELATES_TO]-(:Entity)
 WHERE f.expired_at IS NULL AND (f.invalid_at IS NULL OR f.invalid_at > $now)
-WITH n, gone, f ORDER BY f.valid_at, f.uuid
-WITH n, gone, collect(DISTINCT f.fact) AS holds
-WITH n, holds, split(n.summary, '\\n') AS lines,
-     [l IN split(n.summary, '\\n') WHERE trim(l) IN holds OR NOT trim(l) IN gone] AS kept
-WITH n, CASE WHEN size(kept) < size(lines) THEN kept WHEN $deleted THEN holds ELSE lines END AS lines
-SET n.summary = left(reduce(s = '', l IN lines | s + CASE s WHEN '' THEN '' ELSE '\\n' END + l), $most)
+WITH n, gone, told, f ORDER BY f.valid_at DESC, f.uuid
+WITH n, gone, told, collect(DISTINCT f.fact) AS holds, split(n.summary, '\\n') AS lines
+WITH n, holds, lines, [l IN lines WHERE trim(l) IN holds OR NOT trim(l) IN gone] AS kept,
+     any(x IN told WHERE NOT x IN holds AND NOT x IN [l IN lines | trim(l)]) AS rewritten
+SET n.summary = CASE
+  WHEN size(kept) < size(lines) THEN reduce(s = '', l IN kept | s + CASE s WHEN '' THEN '' ELSE '\\n' END + l)
+  WHEN rewritten THEN reduce(s = '', l IN holds |
+    CASE WHEN size(s) + size(l) + 1 > $most THEN s ELSE l + CASE s WHEN '' THEN '' ELSE '\\n' END + s END)
+  ELSE n.summary END
 """
 
 _KEEP_SHARED = """
@@ -46,30 +57,47 @@ SET e.episodes = [x IN e.episodes WHERE x IN others]
 
 
 async def _facts(graphiti: Graphiti, uuids: Iterable[str]) -> dict[str, dict]:
+    from app.services.facts import episode_id
+
     if not (uuids := sorted(set(uuids))):
         return {}
-    res = await graphiti.driver.execute_query(_ENDS, uuids=uuids)
-    return {r["uuid"]: {"fact": r["fact"], "nodes": r["nodes"]} for r in res.records}
+    res = await graphiti.driver.execute_query(_ENDS, uuids=uuids, now=datetime.now(timezone.utc))
+    return {
+        r["uuid"]: {
+            "fact": r["fact"], "nodes": r["nodes"],
+            # POST /facts writes to no summary, and what ended before is out of it already.
+            "told": r["current"] and any(e != episode_id(r["uuid"]) for e in r["episodes"]),
+        }
+        for r in res.records
+    }
 
 
-async def _forget(graphiti: Graphiti, facts: Iterable[dict], deleted: bool) -> None:
-    if rows := list(facts):
+async def _forget(graphiti: Graphiti, facts: Iterable[dict]) -> None:
+    if not (rows := list(facts)):
+        return
+    try:
         await graphiti.driver.execute_query(
-            _FORGET, rows=rows, deleted=deleted, now=datetime.now(timezone.utc),
-            most=MAX_SUMMARY_CHARS * 2,
+            _FORGET, rows=rows, now=datetime.now(timezone.utc), most=MAX_SUMMARY_CHARS * 2,
         )
+    except Exception:
+        logger.exception("The summaries of %d fact(s) still tell them", len(rows))
 
 
 async def forget_ended(graphiti: Graphiti, edge_uuids: Iterable[str]) -> None:
     """Take facts that have ended out of the summaries of their entities."""
-    await _forget(graphiti, (await _facts(graphiti, edge_uuids)).values(), deleted=False)
+    try:
+        ended = await _facts(graphiti, edge_uuids)
+    except Exception:
+        logger.exception("The summaries still tell what has ended")
+        return
+    await _forget(graphiti, ({**f, "told": False} for f in ended.values()))
 
 
 async def delete_facts(graphiti: Graphiti, edge_uuids: list[str]) -> None:
     """Delete facts, also from the summaries of their entities."""
     facts = await _facts(graphiti, edge_uuids)
     await graphiti.edges.entity.delete_by_uuids(edge_uuids)
-    await _forget(graphiti, facts.values(), deleted=True)
+    await _forget(graphiti, facts.values())
 
 
 async def remove_episode(graphiti: Graphiti, episode_uuid: str, candidates: Iterable[str]) -> None:
@@ -79,4 +107,4 @@ async def remove_episode(graphiti: Graphiti, episode_uuid: str, candidates: Iter
     await graphiti.driver.execute_query(_KEEP_SHARED, uuid=episode_uuid)
     await graphiti.remove_episode(episode_uuid)
     left = await _facts(graphiti, before)
-    await _forget(graphiti, (f for u, f in before.items() if u not in left), deleted=True)
+    await _forget(graphiti, (f for u, f in before.items() if u not in left))
