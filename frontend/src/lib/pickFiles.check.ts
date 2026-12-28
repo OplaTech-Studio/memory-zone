@@ -21,8 +21,10 @@ import {
   OVERRIDABLE,
   SKIP_LABELS,
   staticReason,
+  uploadSummary,
   type PickedFile,
   type SkipReason,
+  type UploadItem,
 } from "./pickFiles.ts";
 
 const at = (path: string, size = 5000): PickedFile =>
@@ -215,5 +217,25 @@ const flat = await fromDrop({
 } as unknown as DataTransfer);
 assert.deepEqual(flat.files.map((f) => f.path), ["plain.md"]);
 assert.deepEqual(flat.skipped.map((s) => s.reason), ["unsupported"]);
+
+// ── what is said afterwards ──────────────────────────────────────────────────
+const item = (state: UploadItem["state"], extra: Partial<UploadItem> = {}): UploadItem => ({
+  ...at("a.md"),
+  force: false,
+  state,
+  ...extra,
+});
+assert.equal(uploadSummary([]), "There are no files in what you chose.");
+assert.equal(uploadSummary([item("held"), item("held")]), "Nothing was uploaded.");
+assert.equal(uploadSummary([item("done")]), "1 file uploaded.");
+assert.equal(
+  uploadSummary([item("done", { replaced: true })]),
+  "1 file uploaded in place of an older version.",
+);
+assert.equal(uploadSummary([item("failed"), item("held")]), "1 file could not be uploaded, 1 left out.");
+assert.equal(
+  uploadSummary([item("done", { replaced: true }), item("done"), item("failed"), item("held")]),
+  "2 files uploaded, 1 of them in place of an older version, 1 could not be uploaded, 1 left out.",
+);
 
 console.log("pickFiles.check.ts OK");

@@ -1,42 +1,27 @@
 "use client";
 
 import {
-  useCallback,
+  Activity,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type FormEvent,
 } from "react";
-import {
-  AlertCircle,
-  Check,
-  Copy,
-  FileCode2,
-  FolderGit2,
-  FolderUp,
-  GitBranch,
-  Loader2,
-  PanelLeftClose,
-  PanelLeftOpen,
-  RefreshCw,
-  Search,
-  Trash2,
-} from "lucide-react";
+import { Check, Copy, FolderUp, Loader2, Trash2 } from "lucide-react";
 
-import { jwtFetch } from "@/lib/api";
 import {
+  cleanPathPrefix,
   deriveFolderTreeId,
   normalizePickedCodePath,
   shouldIndexSourcePath,
 } from "@/lib/codeFolderFilter";
-import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
+import { formatDate, parseDate } from "@/lib/formatDate";
 import type { Project } from "@/types";
-import CodeGraphPanel from "./CodeGraphPanel";
+import CodeGraphPanel, { CodeSnippet, ErrorNote, codeRequest } from "./CodeGraphPanel";
 import ConfirmDialog from "./ConfirmDialog";
 
-interface CodeTreeSummary {
+interface CodeTree {
   repo_key: string;
   tree_id: string;
   root_hash: string;
@@ -48,44 +33,17 @@ interface CodeTreeSummary {
   updated_at: string | null;
 }
 
-interface CodeRepoGroup {
-  repo_key: string;
-  tree_count: number;
-  file_count: number;
-  chunk_total: number;
-  pending_files: number;
-  updated_at: string | null;
-  trees: CodeTreeSummary[];
-}
-
-interface CodeReposResponse {
-  repos: CodeRepoGroup[];
-  totals: {
-    repo_count: number;
-    tree_count: number;
-    file_count: number;
-    chunk_total: number;
-    pending_files: number;
-  };
-}
-
-interface IndexedFileRow {
-  rel_path: string;
-  sha256: string;
-  language: string;
-  chunk_count: number;
-  embedded: boolean;
-  embedding_model: string;
-  updated_at: string | null;
-}
-
-interface CodeFilesResponse {
-  repo_key: string;
-  tree_id: string;
+interface CodeFiles {
   total: number;
-  limit: number;
-  offset: number;
-  files: IndexedFileRow[];
+  files: {
+    rel_path: string;
+    sha256: string;
+    language: string;
+    chunk_count: number;
+    embedded: boolean;
+    embedding_model: string;
+    updated_at: string | null;
+  }[];
 }
 
 interface CodeSearchHit {
@@ -95,7 +53,6 @@ interface CodeSearchHit {
   start_line: number;
   end_line: number;
   content: string;
-  score: number;
   channels: string[];
 }
 
@@ -105,53 +62,280 @@ interface CodeIndexViewProps {
   activeProjectId: string;
   onOpenConnect: () => void;
   showNotice: (msg: string) => void;
+  /** Any change of this value loads the page again, for a refresh button outside of it. */
+  refreshKey: number;
 }
 
-function formatWhen(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso.endsWith("Z") ? iso : `${iso}Z`);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+const AGO = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+
+function formatAgo(iso: string | null): string {
+  if (!iso) return "at an unknown time";
+  const minutes = Math.round((parseDate(iso).getTime() - Date.now()) / 60_000);
+  if (minutes >= 0) return "just now";
+  if (minutes > -60) return AGO.format(minutes, "minute");
+  if (minutes > -24 * 60) return AGO.format(Math.round(minutes / 60), "hour");
+  return AGO.format(Math.round(minutes / (24 * 60)), "day");
 }
 
-function HighlightedSnippet({
-  content,
-  pathOrLang,
-  startLine,
+const countFiles = (n: number) => `${n.toLocaleString("en")} ${n === 1 ? "file" : "files"}`;
+
+const INPUT =
+  "h-8 w-full bg-panel-2 border border-line rounded-lg px-3 text-xs text-ink focus:border-line-strong transition-colors";
+
+function CopyButton({
+  text,
+  label,
+  showNotice,
 }: {
-  content: string;
-  pathOrLang: string;
-  startLine: number;
+  text: string;
+  label: string;
+  showNotice: (msg: string) => void;
 }) {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const maxDigits = String(startLine + lines.length - 1).length;
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Browsers offer the clipboard on https and localhost only.
+      showNotice("Could not copy. Select the text and copy it with the keyboard.");
+    }
+  };
   return (
-    <pre className="py-3 bg-canvas text-[11px] leading-[1.6] font-mono overflow-x-auto max-h-72">
-      <code>
-        {lines.map((line, i) => {
-          const tokens = tokenizeCodeLine(line, pathOrLang);
-          return (
-            <div key={i} className="flex px-3.5 hover:bg-panel-2/40">
-              <span
-                aria-hidden="true"
-                className="select-none text-faint text-right pr-3.5 shrink-0 tabular-nums"
-                style={{ minWidth: `${maxDigits + 2}ch` }}
+    <button
+      type="button"
+      onClick={() => void copy()}
+      aria-label={copied ? "Copied" : label}
+      title={label}
+      className="p-1.5 hover:bg-panel-3 rounded text-muted hover:text-ink transition-colors cursor-pointer shrink-0"
+    >
+      {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+    </button>
+  );
+}
+
+interface TreeProps {
+  token: string | null;
+  tree: CodeTree;
+}
+
+const EXAMPLES = ["where are errors handled", "how does the program start", "read the configuration"];
+
+function CodeSearch({ token, tree, showNotice }: TreeProps & { showNotice: (msg: string) => void }) {
+  const [query, setQuery] = useState("");
+  const [folder, setFolder] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ query: string; hits: CodeSearchHit[] } | null>(null);
+
+  const search = async (text: string) => {
+    setQuery(text);
+    setSearching(true);
+    setError(null);
+    try {
+      const { hits } = await codeRequest<{ hits: CodeSearchHit[] }>(
+        token,
+        "/code/search",
+        "search the code",
+        {
+          body: {
+            repo_key: tree.repo_key,
+            tree_id: tree.tree_id,
+            query: text,
+            path_prefix: cleanPathPrefix(folder),
+            limit: 12,
+          },
+        },
+      );
+      setResult({ query: text, hits });
+    } catch (err) {
+      setError((err as Error).message);
+    }
+    setSearching(false);
+  };
+
+  return (
+    <div className="p-4 sm:p-5 space-y-4">
+      <form
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          if (query.trim()) void search(query.trim());
+        }}
+        className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_200px_auto] gap-2"
+      >
+        <input
+          type="search"
+          aria-label="Search this code"
+          maxLength={4096}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="What the code does, or a name in it"
+          className={INPUT}
+        />
+        <input
+          type="search"
+          aria-label="Search only in this folder"
+          maxLength={1024}
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+          placeholder="Folder (optional)"
+          className={INPUT}
+        />
+        <button
+          type="submit"
+          disabled={searching || !query.trim()}
+          className="btn-accent h-8 px-4 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+        >
+          {searching && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+          Search
+        </button>
+      </form>
+
+      {error && <ErrorNote>{error}</ErrorNote>}
+
+      {result ? (
+        <>
+          <p role="status" className="text-xs text-muted">
+            {result.hits.length > 0
+              ? `Best matches for "${result.query}"`
+              : `Nothing found for "${result.query}". Try other words${folder.trim() ? ", or search all folders" : ""}.`}
+          </p>
+          {result.hits.map((hit) => (
+            <article
+              key={`${hit.rel_path}:${hit.start_line}`}
+              className="bg-panel-2/60 border border-line rounded-lg overflow-hidden"
+            >
+              <div className="pl-3.5 pr-2 py-1.5 border-b border-line flex items-center justify-between gap-2">
+                <h3
+                  className="min-w-0 font-mono text-xs font-medium text-ink wrap-anywhere"
+                  title={`Found by ${hit.channels.map((c) => (c === "vector" ? "meaning" : "words")).join(" and ")}`}
+                >
+                  {hit.rel_path}:{hit.start_line}-{hit.end_line}{" "}
+                  <span className="font-normal text-muted">
+                    {hit.symbol_kind} {hit.symbol_name}
+                  </span>
+                </h3>
+                <CopyButton text={hit.content} label="Copy this code" showNotice={showNotice} />
+              </div>
+              <CodeSnippet content={hit.content} path={hit.rel_path} startLine={hit.start_line} />
+            </article>
+          ))}
+        </>
+      ) : (
+        <div className="py-8 text-center text-xs text-muted space-y-3">
+          <p>Ask in your own words, or search for a name. For example:</p>
+          <div className="flex flex-wrap justify-center gap-2">
+            {EXAMPLES.map((example) => (
+              <button
+                key={example}
+                type="button"
+                disabled={searching}
+                onClick={() => void search(example)}
+                className="btn-second px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
               >
-                {startLine + i}
-              </span>
-              <span className="whitespace-pre">
-                {tokens.length === 0
-                  ? "\u00a0"
-                  : tokens.map((tok, ti) => (
-                      <span key={ti} className={TOKEN_CLASS[tok.kind]}>
-                        {tok.text}
-                      </span>
-                    ))}
-              </span>
-            </div>
-          );
-        })}
-      </code>
-    </pre>
+                {example}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FileList({ token, tree }: TreeProps) {
+  const [filter, setFilter] = useState("");
+  const [page, setPage] = useState<CodeFiles | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ limit: "500", q: filter.trim() });
+        const next = await codeRequest<CodeFiles>(
+          token,
+          `/code/${encodeURIComponent(tree.repo_key)}/${tree.tree_id}/files?${params}`,
+          "load the files",
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        setPage(next);
+        setError(null);
+      } catch (err) {
+        if (!controller.signal.aborted) setError((err as Error).message);
+      }
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [token, tree, filter]);
+
+  return (
+    <div>
+      <div className="px-4 sm:px-5 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
+        <input
+          type="search"
+          aria-label="Filter files by path or language"
+          maxLength={256}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder="Path or language"
+          className={`${INPUT} sm:w-72`}
+        />
+        {page && page.files.length < page.total && (
+          <p className="text-[11px] text-muted">
+            The first {page.files.length} of {countFiles(page.total)}. Filter to see others.
+          </p>
+        )}
+      </div>
+
+      {error ? (
+        <div className="p-4 sm:p-5">
+          <ErrorNote>{error}</ErrorNote>
+        </div>
+      ) : !page || page.files.length === 0 ? (
+        <p role="status" className="py-12 text-center text-xs text-muted">
+          {page ? `No file here matches "${filter.trim()}".` : "Loading the files…"}
+        </p>
+      ) : (
+        <table className="w-full text-left text-xs">
+          <thead>
+            <tr className="border-b border-line text-muted">
+              <th className="py-2.5 pl-4 sm:pl-5 pr-4 font-medium">File</th>
+              <th className="py-2.5 pr-4 font-medium hidden sm:table-cell">Language</th>
+              <th className="py-2.5 pr-4 sm:pr-5 text-right font-medium">Updated</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {page.files.map((f) => (
+              <tr key={f.rel_path} className="hover:bg-panel-2/60 transition-colors">
+                <td
+                  className="py-2.5 pl-4 sm:pl-5 pr-4 font-mono text-ink wrap-anywhere"
+                  title={`SHA-256 ${f.sha256}, in ${f.chunk_count} searchable parts`}
+                >
+                  {f.rel_path}{" "}
+                  {f.chunk_count === 0 ? (
+                    <span className="font-sans text-muted">nothing in it to search</span>
+                  ) : (
+                    tree.embedding_model &&
+                    !(f.embedded && f.embedding_model === tree.embedding_model) && (
+                      <span className="font-sans text-amber-400">not yet found by meaning</span>
+                    )
+                  )}
+                </td>
+                <td className="py-2.5 pr-4 text-muted hidden sm:table-cell">{f.language}</td>
+                <td className="py-2.5 pr-4 sm:pr-5 text-right text-muted whitespace-nowrap">
+                  {formatDate(f.updated_at)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   );
 }
 
@@ -161,907 +345,405 @@ export default function CodeIndexView({
   activeProjectId,
   onOpenConnect,
   showNotice,
+  refreshKey,
 }: CodeIndexViewProps) {
-  const [data, setData] = useState<CodeReposResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [selected, setSelected] = useState<{ repoKey: string; treeId: string } | null>(null);
-  const projectRef = useRef(activeProjectId);
-  const [detailTab, setDetailTab] = useState<"search" | "graph" | "files">("search");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-
-  // Browser local-folder indexing state
-  const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const [indexingProgress, setIndexingProgress] = useState<string | null>(null);
-
-  useEffect(() => {
-    const el = folderInputRef.current;
-    if (el) {
-      el.setAttribute("webkitdirectory", "");
-      el.setAttribute("directory", "");
-    }
-  }, []);
-
-  // Search state
-  const [query, setQuery] = useState("");
-  const [pathPrefix, setPathPrefix] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [hits, setHits] = useState<CodeSearchHit[] | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  // Files manifest state
-  const [fileFilter, setFileFilter] = useState("");
-  const [filesData, setFilesData] = useState<CodeFilesResponse | null>(null);
-  const [loadingFiles, setLoadingFiles] = useState(false);
-  const [filesError, setFilesError] = useState<string | null>(null);
-
-  // Delete confirmation
-  const [confirmDelete, setConfirmDelete] = useState<
-    | { kind: "tree"; repoKey: string; treeId: string; label: string }
-    | { kind: "repo"; repoKey: string; label: string }
-    | null
-  >(null);
+  const [loaded, setLoaded] = useState<{ project: string; trees: CodeTree[] } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [reloads, setReloads] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tab, setTab] = useState<"search" | "graph" | "files">("search");
+  const [indexing, setIndexing] = useState<string | null>(null);
+  const [toDelete, setToDelete] = useState<CodeTree[]>([]);
   const [deleting, setDeleting] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  const projectById = useMemo(() => {
-    const map = new Map<string, Project>();
-    for (const p of projects) map.set(p.id, p);
-    return map;
-  }, [projects]);
-
-  const repoLabel = useCallback(
-    (repoKey: string) => projectById.get(repoKey)?.name ?? repoKey,
-    [projectById],
-  );
-
-  const loadRepos = useCallback(async () => {
-    if (!token) return;
-    try {
-      // Scope to the selected project: a code checkout belongs to the project whose id is its repo_key.
-      const scope = activeProjectId ? `?repo_key=${encodeURIComponent(activeProjectId)}` : "";
-      const res = await jwtFetch(`/code/repos${scope}`, token);
-      // A slower answer for a project the user already switched away from is dropped.
-      if (projectRef.current !== activeProjectId) return;
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        setError(body.detail || `Failed to load code index (${res.status}).`);
-        return;
-      }
-      const next: CodeReposResponse = await res.json();
-      if (projectRef.current !== activeProjectId) return;
-      setData(next);
-      setError(null);
-
-      setSelected((prev) => {
-        if (
-          prev &&
-          next.repos.some(
-            (r) => r.repo_key === prev.repoKey && r.trees.some((t) => t.tree_id === prev.treeId),
-          )
-        ) {
-          return prev;
-        }
-        const preferredRepo = next.repos[0];
-        const firstTree = preferredRepo?.trees[0];
-        return preferredRepo && firstTree
-          ? { repoKey: preferredRepo.repo_key, treeId: firstTree.tree_id }
-          : null;
-      });
-    } catch {
-      setError("Could not reach the server to load synced code checkouts.");
-    } finally {
-      if (projectRef.current === activeProjectId) setLoading(false);
-    }
-  }, [token, activeProjectId]);
-
-  // Switching projects must not leave the previous project's checkout, search hits or files on screen.
-  const [shownProject, setShownProject] = useState(activeProjectId);
-  if (shownProject !== activeProjectId) {
-    setShownProject(activeProjectId);
-    setData(null);
-    setLoading(true);
-    setSelected(null);
-    setHits(null);
-    setFilesData(null);
-  }
-  useEffect(() => {
-    projectRef.current = activeProjectId;
-  }, [activeProjectId]);
+  // Never the checkouts of the project shown before.
+  const trees = loaded?.project === activeProjectId ? loaded.trees : null;
+  const tree = trees?.find((t) => t.tree_id === selectedId) ?? trees?.[0];
+  const siblings = trees?.filter((t) => t.repo_key === tree?.repo_key) ?? [];
+  const nameOf = (repoKey: string) => projects.find((p) => p.id === repoKey)?.name ?? repoKey;
 
   useEffect(() => {
-    if (!token) return;
-    (async () => {
-      await loadRepos();
-    })();
-  }, [token, loadRepos]);
-
-  const fetchFiles = useCallback(
-    async (repoKey: string, treeId: string, q: string) => {
-      if (!token) return;
-      setLoadingFiles(true);
-      setFilesError(null);
+    const controller = new AbortController();
+    void (async () => {
       try {
-        const params = new URLSearchParams({ limit: "500" });
-        if (q.trim()) params.set("q", q.trim());
-        const res = await jwtFetch(
-          `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/files?${params}`,
+        const { repos } = await codeRequest<{ repos: { trees: CodeTree[] }[] }>(
           token,
+          `/code/repos?repo_key=${encodeURIComponent(activeProjectId)}`,
+          "load the code of this project",
+          { signal: controller.signal },
         );
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          setFilesError(body.detail || `Failed to load files (${res.status}).`);
-          return;
-        }
-        setFilesData(await res.json());
-      } catch {
-        setFilesError("Could not load file manifest.");
-      } finally {
-        setLoadingFiles(false);
+        if (controller.signal.aborted) return;
+        setLoaded({ project: activeProjectId, trees: repos.flatMap((r) => r.trees) });
+        setLoadError(null);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setLoadError((err as Error).message);
       }
-    },
-    [token],
-  );
+    })();
+    return () => controller.abort();
+  }, [token, activeProjectId, reloads, refreshKey]);
 
-  useEffect(() => {
-    if (detailTab !== "files" || !selected || !token) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      if (active) void fetchFiles(selected.repoKey, selected.treeId, fileFilter);
-    }, 150);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [detailTab, selected, fileFilter, token, fetchFiles]);
-
-  const selectedTree = useMemo(() => {
-    if (!data || !selected) return null;
-    const repo = data.repos.find((r) => r.repo_key === selected.repoKey);
-    return repo?.trees.find((t) => t.tree_id === selected.treeId) ?? null;
-  }, [data, selected]);
-
-  const handleSelectTree = (repoKey: string, treeId: string) => {
-    setSelected({ repoKey, treeId });
-    setHits(null);
-    setSearchError(null);
-    setFilesData(null);
-    setFilesError(null);
-  };
-
-  const handleSearch = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!token || !selected || !query.trim()) return;
-    setSearching(true);
-    setSearchError(null);
-    try {
-      const res = await jwtFetch("/code/search", token, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          repo_key: selected.repoKey,
-          tree_id: selected.treeId,
-          query: query.trim(),
-          path_prefix: pathPrefix.trim(),
-          limit: 12,
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        setSearchError(body.detail || `Search failed (${res.status}).`);
-        return;
-      }
-      const body = await res.json();
-      setHits(body.hits ?? []);
-    } catch {
-      setSearchError("Could not reach code search endpoint.");
-    } finally {
-      setSearching(false);
-    }
-  };
+  // Goes through the effect, because the project may have changed since an upload began.
+  const reload = () => setReloads((n) => n + 1);
 
   const handleFolderPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!token || picked.length === 0) return;
+    if (picked.length === 0) return;
 
     const repoKey = activeProjectId || "default";
-    const firstRel = picked[0]?.webkitRelativePath || picked[0]?.name || "folder";
-    const folderName = firstRel.split("/")[0] || "folder";
+    const folderName = picked[0].webkitRelativePath.split("/")[0] || "folder";
     const treeId = deriveFolderTreeId(repoKey, folderName);
+    const eligible = picked
+      .map((file) => ({ file, path: normalizePickedCodePath(file.webkitRelativePath, file.name) }))
+      .filter(({ file, path }) => shouldIndexSourcePath(path, file.size));
 
-    const eligible: { file: File; relPath: string }[] = [];
-    let skipped = 0;
-    for (const file of picked) {
-      const relPath = normalizePickedCodePath(file.webkitRelativePath, file.name);
-      if (shouldIndexSourcePath(relPath, file.size).ok) {
-        eligible.push({ file, relPath });
-      } else {
-        skipped++;
-      }
-    }
-
+    setActionError(null);
     if (eligible.length === 0) {
-      showNotice(`No indexable source files found in "${folderName}" (${skipped} skipped).`);
+      setActionError(
+        `Nothing in "${folderName}" can be indexed. Choose a folder with Go, TypeScript, JavaScript, Python, Rust, shell, SQL, Markdown, YAML, TOML or JSON files of at most 512 KiB each.`,
+      );
       return;
     }
 
-    setIndexingProgress(`Reading 0/${eligible.length} files…`);
+    const batches: (typeof eligible)[] = [];
+    let bytes = Infinity;
+    for (const item of eligible) {
+      bytes += item.file.size;
+      if (bytes > 3_500_000 || batches.at(-1)!.length >= 60) {
+        batches.push([]);
+        bytes = item.file.size;
+      }
+      batches.at(-1)!.push(item);
+    }
+
+    const what = `index "${folderName}"`;
+    let sent = 0;
+    let refused = 0;
+    setIndexing(`Indexing ${countFiles(eligible.length)}`);
     try {
-      const BATCH_FILES = 60;
-      const MAX_BATCH_CHARS = 3_500_000;
-      let sent = 0;
-      let batchIndex = 0;
-      let batch: { rel_path: string; content: string }[] = [];
-      let batchChars = 0;
-      const allValidPaths = new Set(eligible.map((x) => x.relPath));
-
-      // On re-upload of the same folder, compute stale server files to delete on the final batch.
-      let existingPaths: string[] = [];
-      const existingRes = await jwtFetch(
-        `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/files?limit=2000`,
+      // Files that are gone from the folder since it was last indexed go with the last batch.
+      const kept = new Set(eligible.map((x) => x.path));
+      const known = await codeRequest<CodeFiles>(
         token,
+        `/code/${encodeURIComponent(repoKey)}/${treeId}/files?limit=2000`,
+        what,
       );
-      if (existingRes.ok) {
-        const exBody: CodeFilesResponse = await existingRes.json();
-        existingPaths = exBody.files.map((f) => f.rel_path).filter((p) => !allValidPaths.has(p));
+      const gone = known.files.map((f) => f.rel_path).filter((p) => !kept.has(p));
+
+      for (const batch of batches) {
+        const isLast = batch === batches.at(-1);
+        const files = await Promise.all(
+          batch.map(async ({ file, path }) => ({ rel_path: path, content: await file.text() })),
+        );
+        const { rejected_paths } = await codeRequest<{ rejected_paths: unknown[] }>(
+          token,
+          "/code/index-files",
+          what,
+          {
+            body: {
+              repo_key: repoKey,
+              tree_id: treeId,
+              files,
+              deleted_paths: isLast ? gone : [],
+              replace_all: batches.length === 1,
+            },
+          },
+        );
+        sent += batch.length;
+        refused += rejected_paths.length;
+        setIndexing(`Indexed ${sent} of ${countFiles(eligible.length)}`);
       }
 
-      const flushBatch = async (isFinal: boolean) => {
-        if (batch.length === 0 && (!isFinal || existingPaths.length === 0)) return;
-        batchIndex++;
-        setIndexingProgress(`Indexing ${sent}/${eligible.length} files…`);
-        const res = await jwtFetch("/code/index-files", token, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            repo_key: repoKey,
-            tree_id: treeId,
-            files: batch,
-            deleted_paths: isFinal ? existingPaths : [],
-            replace_all: batchIndex === 1 && isFinal,
-          }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.detail || `Indexing failed (${res.status}).`);
-        }
-        batch = [];
-        batchChars = 0;
-      };
-
-      for (const { file, relPath } of eligible) {
-        const content = await file.text();
-        if (
-          batch.length >= BATCH_FILES ||
-          (batch.length > 0 && batchChars + content.length > MAX_BATCH_CHARS)
-        ) {
-          await flushBatch(false);
-        }
-        batch.push({ rel_path: relPath, content });
-        batchChars += content.length;
-        sent++;
-      }
-      await flushBatch(true);
-
-      await loadRepos();
-      setSelected({ repoKey, treeId });
-      setDetailTab("graph");
+      setSelectedId(treeId);
+      setTab("graph");
+      const leftOut = picked.length - eligible.length + refused;
       showNotice(
-        `Indexed ${eligible.length} source file(s) from "${folderName}" into project "${repoLabel(repoKey)}"` +
-          (skipped > 0 ? ` (${skipped} ignored/binary skipped).` : "."),
+        `Indexed ${countFiles(sent - refused)} of "${folderName}". Index it again after you change it.` +
+          (leftOut > 0 ? ` Left out ${leftOut}: other types, dependencies, secrets or too large.` : ""),
       );
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Failed to index local folder.");
-    } finally {
-      setIndexingProgress(null);
-    }
-  };
-
-  const handleCopy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
-  };
-
-  const handleConfirmDelete = async () => {
-    if (!confirmDelete || !token) return;
-    setDeleting(true);
-    try {
-      const path =
-        confirmDelete.kind === "tree"
-          ? `/code/${encodeURIComponent(confirmDelete.repoKey)}/${encodeURIComponent(confirmDelete.treeId)}`
-          : `/code/${encodeURIComponent(confirmDelete.repoKey)}`;
-      const res = await jwtFetch(path, token, { method: "DELETE" });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        showNotice(body.detail || `Delete failed (${res.status}).`);
-        return;
-      }
-      const body = await res.json().catch(() => ({}));
-      showNotice(
-        `Removed ${body.deleted_files ?? 0} file(s) and ${body.deleted_chunks ?? 0} chunk(s) from ${confirmDelete.label}.`,
+      setActionError(
+        (err as Error).message +
+          (sent > 0 ? ` ${sent} of ${countFiles(eligible.length)} are saved. Index the folder again for the rest.` : ""),
       );
-      setHits(null);
-      setFilesData(null);
-      await loadRepos();
-    } finally {
-      setDeleting(false);
-      setConfirmDelete(null);
     }
+    setIndexing(null);
+    reload();
   };
 
-  const totals = data?.totals ?? {
-    repo_count: 0,
-    tree_count: 0,
-    file_count: 0,
-    chunk_total: 0,
-    pending_files: 0,
+  const handleDelete = async () => {
+    const [{ repo_key, tree_id }] = toDelete;
+    setDeleting(true);
+    setActionError(null);
+    try {
+      const { deleted_files } = await codeRequest<{ deleted_files: number }>(
+        token,
+        `/code/${encodeURIComponent(repo_key)}${toDelete.length > 1 ? "" : `/${tree_id}`}`,
+        toDelete.length > 1 ? "delete the checkouts" : "delete the checkout",
+        { method: "DELETE" },
+      );
+      showNotice(`Deleted ${countFiles(deleted_files)} from the index.`);
+      reload();
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+    setDeleting(false);
+    setToDelete([]);
   };
+
+  const pickFolder = () => folderInputRef.current?.click();
+  const quiet =
+    "flex items-center gap-1.5 text-muted hover:text-ink transition-colors cursor-pointer disabled:opacity-50";
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-ink">Code Index &amp; AST Graph</h2>
-          <p className="text-xs text-muted mt-0.5 max-w-2xl leading-relaxed">
-            Deterministic Tree-sitter AST chunks, <code className="font-mono text-ink-2">:CALLS</code> &amp;{" "}
-            <code className="font-mono text-ink-2">:IMPORTS_FILE</code> edges synced by{" "}
-            <code className="font-mono text-ink-2">kode</code> CLI or indexed directly from a local folder
-            (zero LLM tokens). Secret files (<code className="font-mono">.env</code>, keys, credentials) are excluded.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <input
-            ref={folderInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => void handleFolderPicked(e)}
-          />
+    <div className="space-y-4">
+      {/* React does not know webkitdirectory as a prop; it is what makes the input take a folder. */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        aria-label="Folder to index"
+        onChange={(e) => void handleFolderPicked(e)}
+        {...{ webkitdirectory: "" }}
+      />
+
+      {indexing && (
+        <p
+          role="status"
+          className="flex items-center gap-2 text-xs text-ink-2 bg-panel border border-line rounded-lg px-3 py-2"
+        >
+          <Loader2 className="w-4 h-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          {indexing}. Keep this page open until all of them are done.
+        </p>
+      )}
+      {actionError && <ErrorNote>{actionError}</ErrorNote>}
+      {loadError && loadError !== actionError && <ErrorNote>{loadError}</ErrorNote>}
+
+      {!trees ? (
+        loadError ? (
           <button
             type="button"
-            disabled={indexingProgress !== null}
-            onClick={() => folderInputRef.current?.click()}
-            className="btn-accent flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-            title={`Index a local source folder into project "${repoLabel(activeProjectId)}"`}
-          >
-            {indexingProgress ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
-            ) : (
-              <FolderUp className="w-3.5 h-3.5" />
-            )}
-            <span>{indexingProgress ?? "Index local folder"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenConnect}
+            onClick={reload}
             className="btn-second px-3 py-1.5 text-xs cursor-pointer"
           >
-            Setup kode
+            Try again
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setLoading(true);
-              void loadRepos();
-            }}
-            disabled={loading}
-            className="btn-second flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+        ) : (
+          <div
+            role="status"
+            className="bg-panel border border-line rounded-xl py-16 flex items-center justify-center gap-2 text-xs text-muted"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin motion-reduce:animate-none" : ""}`} />
-            <span>Refresh</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Exact counted summary strip */}
-      <section
-        aria-label="Code index metrics"
-        className="bg-panel border border-line rounded-xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-line overflow-hidden"
-      >
-        {[
-          { label: "Repositories", value: totals.repo_count.toLocaleString(), tone: "text-ink" },
-          { label: "Checkouts", value: totals.tree_count.toLocaleString(), tone: "text-ink" },
-          { label: "Indexed files", value: totals.file_count.toLocaleString(), tone: "text-ink" },
-          { label: "AST chunks", value: totals.chunk_total.toLocaleString(), tone: "text-ink" },
-          {
-            label: "Pending embeddings",
-            value: totals.pending_files.toLocaleString(),
-            tone: totals.pending_files > 0 ? "text-amber-400" : "text-emerald-400",
-          },
-        ].map((item) => (
-          <div key={item.label} className="px-4 py-3 flex flex-col gap-1 min-w-0">
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-muted truncate">{item.label}</span>
-              <span className="text-emerald-400/90 shrink-0">counted</span>
-            </div>
-            <span className={`text-lg font-semibold tabular-nums leading-tight ${item.tone}`}>
-              {item.value}
-            </span>
+            <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" />
+            Loading the code of this project…
           </div>
-        ))}
-      </section>
-
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 text-xs bg-red-500/10 border border-red-500/25 text-red-400 rounded-lg px-3.5 py-2.5"
-        >
-          <AlertCircle className="w-4 h-4 shrink-0 mt-px" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {loading && !data ? (
-        <div className="bg-panel border border-line rounded-xl py-16 flex items-center justify-center gap-2 text-xs text-muted">
-          <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none text-ink" />
-          Loading synced repositories…
-        </div>
-      ) : !data || data.repos.length === 0 ? (
-        <div className="bg-panel border border-line rounded-xl px-6 py-14 text-center space-y-3">
-          <FileCode2 className="w-6 h-6 text-faint mx-auto" aria-hidden="true" />
-          <div className="space-y-1 max-w-md mx-auto">
-            <h3 className="text-sm font-medium text-ink">
-              No code synced for{" "}
-              {activeProjectId ? `"${repoLabel(activeProjectId)}"` : "this server"} yet
-            </h3>
-            <p className="text-xs text-muted leading-relaxed">
-              Enable <code className="font-mono text-ink-2">remote.mode: sync</code> in{" "}
-              <code className="font-mono text-ink-2">~/.kode/config.yaml</code> and run{" "}
-              <code className="font-mono text-ink-2">semantic_search</code> in any repository.
-              Each local checkout syncs incrementally under its own tree ID.
-            </p>
-          </div>
-          <div className="pt-1 flex items-center justify-center gap-2">
+        )
+      ) : !tree ? (
+        <div className="bg-panel border border-line rounded-xl px-6 py-14 flex flex-col items-center gap-3 text-center">
+          <h2 className="text-sm font-medium text-ink">
+            No code{activeProjectId && ` for ${nameOf(activeProjectId)}`} yet
+          </h2>
+          <p className="text-xs text-muted leading-relaxed max-w-md">
+            Index a folder on this computer now, or connect kode or the Git hook, which send your changes as you
+            work. kode sends the code when it first runs semantic_search. Secret files such as .env and keys are
+            left out.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2 pt-1">
             <button
               type="button"
-              disabled={indexingProgress !== null}
-              onClick={() => folderInputRef.current?.click()}
-              className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+              onClick={pickFolder}
+              disabled={indexing !== null}
+              className="btn-accent px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
             >
-              {indexingProgress ?? "Index local folder"}
+              Index local folder
             </button>
-            <button
-              type="button"
-              onClick={onOpenConnect}
-              className="btn-second px-4 py-1.5 text-xs cursor-pointer"
-            >
-              View kode setup
+            <button type="button" onClick={onOpenConnect} className="btn-second px-3 py-1.5 text-xs cursor-pointer">
+              Connect kode or the Git hook
             </button>
           </div>
         </div>
       ) : (
-        <div
-          className={`grid grid-cols-1 ${
-            sidebarCollapsed ? "" : "lg:grid-cols-[260px_minmax(0,1fr)]"
-          } gap-5 items-start`}
-        >
-          {/* Left pane: repositories grouped with their per-checkout trees */}
-          {!sidebarCollapsed && (
-            <aside className="bg-panel border border-line rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-line bg-panel-2/40 flex items-center justify-between">
-              <span className="text-xs font-medium text-muted">Synced checkouts</span>
-              <span className="text-[11px] text-muted tabular-nums">
-                {data.totals.tree_count} total
-              </span>
-            </div>
-
-            <div className="divide-y divide-line">
-              {data.repos.map((repo) => {
-                const isCurrentProject = repo.repo_key === activeProjectId;
-                const friendlyName = repoLabel(repo.repo_key);
-                const showRawKey = friendlyName !== repo.repo_key;
-                return (
-                  <div key={repo.repo_key} className="p-3 space-y-2">
-                    <div className="flex items-start justify-between gap-2 px-1">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <FolderGit2 className="w-3.5 h-3.5 text-muted shrink-0" aria-hidden="true" />
-                          <span className="text-xs font-semibold text-ink truncate" title={repo.repo_key}>
-                            {friendlyName}
-                          </span>
-                        </div>
-                        {showRawKey && (
-                          <p className="text-[10px] font-mono text-muted truncate mt-0.5 pl-5">
-                            {repo.repo_key}
-                          </p>
+        <>
+          {trees.length > 1 && (
+            <section aria-label="Checkouts" className="bg-panel border border-line rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <p className="text-xs text-muted">
+                  {trees.length} checkouts. Each clone or worktree has an index of its own.
+                </p>
+                {siblings.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setToDelete(siblings)}
+                    className="text-xs text-muted hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                  >
+                    Delete all…
+                  </button>
+                )}
+              </div>
+              <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-52 overflow-y-auto">
+                {trees.map((t) => (
+                  <li key={t.tree_id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(t.tree_id)}
+                      aria-current={t === tree}
+                      title={formatDate(t.updated_at)}
+                      className={`w-full h-full text-left px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
+                        t === tree
+                          ? "bg-panel-3 border-line-strong"
+                          : "border-line hover:bg-panel-2"
+                      }`}
+                    >
+                      <span className="block text-xs font-medium text-ink">
+                        {!activeProjectId && `${nameOf(t.repo_key)}, `}
+                        Updated {formatAgo(t.updated_at)}
+                      </span>
+                      <span className="block text-[11px] text-muted mt-0.5">
+                        {countFiles(t.file_count)}
+                        {t.pending_files > 0 && (
+                          <>
+                            , <span className="text-amber-400">{t.pending_files} not yet found by meaning</span>
+                          </>
                         )}
-                        {isCurrentProject && (
-                          <span className="inline-block ml-5 mt-1 text-[10px] font-medium text-ink-2 bg-panel-3 border border-line-strong rounded px-1.5 py-0.5">
-                            Current project
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmDelete({
-                            kind: "repo",
-                            repoKey: repo.repo_key,
-                            label: friendlyName,
-                          })
-                        }
-                        aria-label={`Delete all checkouts for ${friendlyName}`}
-                        title="Delete all checkouts for this repository"
-                        className="p-1 text-muted hover:text-red-400 hover:bg-red-500/10 rounded transition-colors cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    <ul className="space-y-1">
-                      {repo.trees.map((tree) => {
-                        const isSelected =
-                          selected?.repoKey === repo.repo_key && selected?.treeId === tree.tree_id;
-                        return (
-                          <li key={tree.tree_id} className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleSelectTree(repo.repo_key, tree.tree_id)}
-                              aria-current={isSelected ? "true" : undefined}
-                              className={`flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
-                                isSelected
-                                  ? "bg-panel-3 border-line-strong text-ink"
-                                  : "bg-transparent border-transparent hover:bg-panel-2 text-ink-2"
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="inline-flex items-center gap-1.5 text-xs font-mono">
-                                  <GitBranch className="w-3 h-3 text-muted shrink-0" aria-hidden="true" />
-                                  {tree.tree_id.slice(0, 8)}
-                                </span>
-                                <span className="text-[11px] text-muted tabular-nums">
-                                  {tree.file_count} files
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-muted">
-                                <span className="tabular-nums">{tree.chunk_total} chunks</span>
-                                {tree.pending_files > 0 ? (
-                                  <span className="text-amber-400 tabular-nums">
-                                    {tree.pending_files} pending
-                                  </span>
-                                ) : (
-                                  <span className="text-emerald-400/90">embedded</span>
-                                )}
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfirmDelete({
-                                  kind: "tree",
-                                  repoKey: repo.repo_key,
-                                  treeId: tree.tree_id,
-                                  label: `${friendlyName} (${tree.tree_id.slice(0, 8)})`,
-                                })
-                              }
-                              aria-label={`Delete checkout ${tree.tree_id.slice(0, 8)}`}
-                              title="Delete this checkout's index"
-                              className="p-1.5 text-muted hover:text-red-400 hover:bg-red-500/10 rounded-md transition-colors cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                );
-              })}
-            </div>
-          </aside>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
 
-          {/* Right pane: checkout details + Search / Files */}
-          <div className="bg-panel border border-line rounded-xl overflow-hidden min-w-0">
-            {selectedTree ? (
-              <>
-                <div className="px-5 py-4 border-b border-line space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-ink truncate">
-                        {repoLabel(selectedTree.repo_key)}{" "}
-                        <span className="font-mono text-xs font-normal text-muted">
-                          / {selectedTree.tree_id.slice(0, 8)}
-                        </span>
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted mt-1">
-                        <span className="tabular-nums">
-                          {selectedTree.file_count.toLocaleString()} files ·{" "}
-                          {selectedTree.chunk_total.toLocaleString()} chunks
-                        </span>
-                        {selectedTree.root_hash && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopy("root-hash", selectedTree.root_hash)}
-                            className="inline-flex items-center gap-1 font-mono hover:text-ink transition-colors cursor-pointer"
-                            title={`Root hash: ${selectedTree.root_hash} (click to copy)`}
-                          >
-                            <span>root {selectedTree.root_hash.slice(0, 12)}</span>
-                            {copiedKey === "root-hash" ? (
-                              <Check className="w-3 h-3 text-emerald-400" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                          </button>
-                        )}
-                        <span>
-                          {selectedTree.embedding_model
-                            ? `${selectedTree.embedding_model} (${selectedTree.embedding_dim}d)`
-                            : "Full-text only (no embedder)"}
-                        </span>
-                        <span>Synced {formatWhen(selectedTree.updated_at)}</span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => setSidebarCollapsed((v) => !v)}
-                        title={sidebarCollapsed ? "Show checkouts sidebar" : "Hide checkouts sidebar"}
-                        aria-label={sidebarCollapsed ? "Show checkouts sidebar" : "Hide checkouts sidebar"}
-                        className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-panel-2 border border-line text-[11px] font-medium text-muted hover:text-ink transition-colors cursor-pointer"
-                      >
-                        {sidebarCollapsed ? (
-                          <PanelLeftOpen className="w-3.5 h-3.5" />
-                        ) : (
-                          <PanelLeftClose className="w-3.5 h-3.5" />
-                        )}
-                        <span>{sidebarCollapsed ? "Checkouts" : "Wide view"}</span>
-                      </button>
-
-                      <div className="flex bg-panel-2 border border-line rounded-lg p-0.5 shrink-0 w-fit">
-                      {(
-                        [
-                          ["search", "Search code"],
-                          ["graph", "Code graph"],
-                          ["files", `Indexed files (${selectedTree.file_count})`],
-                        ] as const
-                      ).map(([tabKey, label]) => (
-                        <button
-                          key={tabKey}
-                          type="button"
-                          onClick={() => setDetailTab(tabKey)}
-                          className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                            detailTab === tabKey
-                              ? "bg-ink text-canvas"
-                              : "text-muted hover:text-ink"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                      </div>
-                    </div>
-                  </div>
+          <div className="bg-panel border border-line rounded-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-4 border-b border-line space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-ink" title={formatDate(tree.updated_at)}>
+                    Updated {formatAgo(tree.updated_at)}
+                  </h2>
+                  <p className="text-xs text-muted leading-relaxed mt-0.5">
+                    {countFiles(tree.file_count)} (counted).{" "}
+                    {!tree.embedding_model ? (
+                      "Search finds them by their words only: this server has no embedding model."
+                    ) : tree.pending_files === 0 ? (
+                      "Search finds them by their words and by their meaning."
+                    ) : (
+                      <>
+                        <span className="text-amber-400">
+                          {tree.pending_files} of them are found by their words, but not yet by their meaning.
+                        </span>{" "}
+                        The next sync completes this. A folder indexed from this page has to be indexed again.
+                      </>
+                    )}
+                  </p>
                 </div>
-
-                {detailTab === "search" ? (
-                  <div className="p-5 space-y-4">
-                    <form onSubmit={handleSearch} className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_200px_auto] gap-2">
-                      <div className="relative">
-                        <Search
-                          aria-hidden="true"
-                          className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted pointer-events-none"
-                        />
-                        <input
-                          type="search"
-                          aria-label="Search indexed code"
-                          value={query}
-                          onChange={(e) => setQuery(e.target.value)}
-                          placeholder="Search functions, types, or concepts…"
-                          className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs text-ink focus:border-line-strong transition-colors"
-                        />
-                      </div>
-                      <input
-                        type="text"
-                        aria-label="Filter by path prefix"
-                        value={pathPrefix}
-                        onChange={(e) => setPathPrefix(e.target.value)}
-                        placeholder="Path prefix (optional)"
-                        className="h-8 bg-panel-2 border border-line rounded-lg px-3 text-xs font-mono text-ink focus:border-line-strong transition-colors"
-                      />
-                      <button
-                        type="submit"
-                        disabled={searching || !query.trim()}
-                        className="btn-accent h-8 px-4 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
-                      >
-                        {searching ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
-                        ) : (
-                          <Search className="w-3.5 h-3.5" />
-                        )}
-                        <span>Search</span>
-                      </button>
-                    </form>
-
-                    {searchError && (
-                      <div
-                        role="alert"
-                        className="flex items-start gap-2 text-xs bg-red-500/10 border border-red-500/25 text-red-400 rounded-lg px-3 py-2"
-                      >
-                        <AlertCircle className="w-4 h-4 shrink-0 mt-px" />
-                        <span>{searchError}</span>
-                      </div>
-                    )}
-
-                    {hits === null ? (
-                      <div className="py-12 text-center text-xs text-muted">
-                        Run a hybrid full-text + vector query against this checkout&apos;s indexed chunks.
-                      </div>
-                    ) : hits.length === 0 ? (
-                      <div className="py-12 text-center text-xs text-muted">
-                        No matching code chunks found.
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        {hits.map((hit, idx) => {
-                          const hitKey = `${hit.rel_path}:${hit.start_line}:${idx}`;
-                          return (
-                            <article
-                              key={hitKey}
-                              className="bg-panel-2/60 border border-line rounded-lg overflow-hidden"
-                            >
-                              <div className="px-3.5 py-2 border-b border-line flex items-center justify-between gap-2 flex-wrap">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <span className="font-mono text-xs font-medium text-ink truncate">
-                                    {hit.rel_path}:{hit.start_line}-{hit.end_line}
-                                  </span>
-                                  {hit.symbol_name && (
-                                    <span className="px-1.5 py-0.5 rounded bg-panel-3 border border-line-strong font-mono text-[11px] text-ink-2 shrink-0">
-                                      {hit.symbol_kind ? `${hit.symbol_kind} ` : ""}
-                                      {hit.symbol_name}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-2 shrink-0 text-[11px] text-muted">
-                                  <span className="font-mono">
-                                    {hit.channels.join(" + ")} · {hit.score.toFixed(4)}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopy(hitKey, hit.content)}
-                                    aria-label={`Copy snippet from ${hit.rel_path}`}
-                                    className="p-1 hover:bg-panel-3 rounded text-muted hover:text-ink transition-colors cursor-pointer"
-                                    title="Copy snippet"
-                                  >
-                                    {copiedKey === hitKey ? (
-                                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                    ) : (
-                                      <Copy className="w-3.5 h-3.5" />
-                                    )}
-                                  </button>
-                                </div>
-                              </div>
-                              <HighlightedSnippet
-                                content={hit.content}
-                                pathOrLang={hit.rel_path}
-                                startLine={hit.start_line}
-                              />
-                            </article>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : detailTab === "graph" ? (
-                  <CodeGraphPanel
-                    key={`${selectedTree.repo_key}/${selectedTree.tree_id}`}
-                    token={token}
-                    repoKey={selectedTree.repo_key}
-                    treeId={selectedTree.tree_id}
-                  />
-                ) : (
-                  <div>
-                    <div className="px-5 py-3 border-b border-line flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-panel-2/30">
-                      <div className="relative w-full sm:w-72">
-                        <Search
-                          aria-hidden="true"
-                          className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted pointer-events-none"
-                        />
-                        <input
-                          type="search"
-                          aria-label="Filter indexed files by path or language"
-                          value={fileFilter}
-                          onChange={(e) => setFileFilter(e.target.value)}
-                          placeholder="Filter by path or language…"
-                          className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs text-ink focus:border-line-strong transition-colors"
-                        />
-                      </div>
-                      {filesData && (
-                        <span className="text-[11px] text-muted tabular-nums">
-                          Showing {filesData.files.length} of {filesData.total} file
-                          {filesData.total === 1 ? "" : "s"}
-                        </span>
-                      )}
-                    </div>
-
-                    {filesError && (
-                      <div role="alert" className="m-4 text-xs text-red-400 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-2">
-                        {filesError}
-                      </div>
-                    )}
-
-                    {loadingFiles && !filesData ? (
-                      <div className="py-12 flex items-center justify-center gap-2 text-xs text-muted">
-                        <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none text-ink" />
-                        Loading file manifest…
-                      </div>
-                    ) : filesData && filesData.files.length > 0 ? (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="border-b border-line text-muted bg-panel-2/40">
-                              <th className="py-2.5 pl-5 pr-4 font-medium">Path</th>
-                              <th className="py-2.5 pr-4 font-medium">Language</th>
-                              <th className="py-2.5 pr-4 font-medium">Chunks</th>
-                              <th className="py-2.5 pr-4 font-medium">Vectors</th>
-                              <th className="py-2.5 pr-4 font-medium">SHA-256</th>
-                              <th className="py-2.5 pr-5 text-right font-medium">Updated</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-line">
-                            {filesData.files.map((f) => (
-                              <tr key={f.rel_path} className="hover:bg-panel-2/60 transition-colors">
-                                <td className="py-2.5 pl-5 pr-4 font-mono text-ink truncate max-w-md" title={f.rel_path}>
-                                  {f.rel_path}
-                                </td>
-                                <td className="py-2.5 pr-4 text-muted">{f.language || "—"}</td>
-                                <td className="py-2.5 pr-4 text-muted tabular-nums">{f.chunk_count}</td>
-                                <td className="py-2.5 pr-4">
-                                  {f.embedded ? (
-                                    <span className="text-emerald-400">Embedded</span>
-                                  ) : (
-                                    <span className="text-amber-400">Pending</span>
-                                  )}
-                                </td>
-                                <td className="py-2.5 pr-4 font-mono text-muted" title={f.sha256}>
-                                  {f.sha256.slice(0, 8)}
-                                </td>
-                                <td className="py-2.5 pr-5 text-right text-muted whitespace-nowrap">
-                                  {formatWhen(f.updated_at)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div className="py-12 text-center text-xs text-muted">
-                        No indexed files match this filter.
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="py-16 text-center text-xs text-muted">
-                Select a checkout on the left to search or inspect indexed files.
+                <div className="flex bg-panel-2 border border-line rounded-lg p-0.5 shrink-0 w-fit">
+                  {(
+                    [
+                      ["search", "Search code"],
+                      ["graph", "Code graph"],
+                      ["files", "Files"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={tab === key}
+                      onClick={() => setTab(key)}
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                        tab === key ? "bg-ink text-canvas" : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:items-start justify-between gap-3 text-xs text-muted">
+                <details className="min-w-0">
+                  <summary className="w-fit cursor-pointer hover:text-ink transition-colors">Details</summary>
+                  <dl className="mt-2 grid grid-cols-1 sm:grid-cols-[auto_minmax(0,1fr)] gap-x-6 sm:items-center">
+                    {(
+                      [
+                        ["Repository (repo_key)", tree.repo_key, true],
+                        ["Checkout (tree_id)", tree.tree_id, true],
+                        ["Content hash", tree.root_hash, true],
+                        [
+                          "Embedding model",
+                          tree.embedding_model
+                            ? `${tree.embedding_model}, ${tree.embedding_dim} dimensions`
+                            : "none",
+                        ],
+                        ["Searchable parts", tree.chunk_total.toLocaleString("en")],
+                        ["Last change received", formatDate(tree.updated_at)],
+                      ] as [label: string, value: string, copy?: boolean][]
+                    ).map(([label, value, copy]) => (
+                      <div key={label} className="contents">
+                        <dt>{label}</dt>
+                        <dd className="flex items-center gap-1 min-h-7 text-ink-2">
+                          <span className={`min-w-0 wrap-anywhere ${copy ? "font-mono" : ""}`}>{value}</span>
+                          {copy && <CopyButton text={value} label={`Copy: ${label}`} showNotice={showNotice} />}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <p className="mt-2 leading-relaxed max-w-2xl">
+                    Agents name a checkout by repo_key and tree_id. Checkouts with the same content hash hold the
+                    same files. A sync without changes does not move the date. A folder indexed from this page is
+                    a copy: index it again after you change it. Secret files such as .env and keys are never
+                    indexed.
+                  </p>
+                </details>
+                <div className="flex flex-wrap sm:justify-end gap-x-4 gap-y-2 shrink-0">
+                  <button type="button" onClick={pickFolder} disabled={indexing !== null} className={quiet}>
+                    <FolderUp className="w-3.5 h-3.5" />
+                    Index local folder
+                  </button>
+                  <button type="button" onClick={() => setToDelete([tree])} className={quiet}>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete…
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Activity keeps what was typed and found while another tab is open. */}
+            <Activity mode={tab === "search" ? "visible" : "hidden"}>
+              <CodeSearch key={tree.tree_id} token={token} tree={tree} showNotice={showNotice} />
+            </Activity>
+            <Activity mode={tab === "files" ? "visible" : "hidden"}>
+              <FileList key={tree.tree_id} token={token} tree={tree} />
+            </Activity>
+            {tab === "graph" && (
+              <CodeGraphPanel
+                key={`${tree.tree_id} ${tree.updated_at}`}
+                token={token}
+                repoKey={tree.repo_key}
+                treeId={tree.tree_id}
+              />
             )}
           </div>
-        </div>
+        </>
       )}
 
       <ConfirmDialog
-        open={confirmDelete !== null}
-        onClose={() => setConfirmDelete(null)}
-        onConfirm={() => void handleConfirmDelete()}
-        title={
-          confirmDelete?.kind === "repo"
-            ? "Delete repository code index?"
-            : "Delete checkout code index?"
-        }
+        open={toDelete.length > 0}
+        onClose={() => setToDelete([])}
+        onConfirm={() => void handleDelete()}
+        title={toDelete.length > 1 ? `Delete all ${toDelete.length} checkouts?` : "Delete this checkout?"}
         message={
-          confirmDelete?.kind === "repo"
-            ? `Remove every synced checkout, file manifest, and Neo4j code chunk for "${confirmDelete.label}". Memory facts and documents are untouched; kode can rebuild the index on the next sync.`
-            : `Remove the file manifest and Neo4j code chunks for checkout "${confirmDelete?.label}". Memory facts are untouched; kode can rebuild this checkout on the next sync.`
+          `You and your agents can no longer search ${toDelete.length > 1 ? "them" : "it"}: ` +
+          `${countFiles(toDelete.reduce((n, t) => n + t.file_count, 0))}` +
+          (toDelete.length === 1
+            ? `, updated ${formatDate(toDelete[0].updated_at)}, ID ${toDelete[0].tree_id.slice(0, 8)}`
+            : "") +
+          ". Your files on disk, the facts and the documents stay. The code comes back with the next sync, or when you index the folder again."
         }
-        confirmLabel="Delete index"
+        confirmLabel={toDelete.length > 1 ? "Delete all" : "Delete checkout"}
         loading={deleting}
-        variant="danger"
       />
     </div>
   );

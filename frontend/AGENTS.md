@@ -48,4 +48,16 @@ every poll, restarting the interval with the counter back at zero, so the bound 
 The upload endpoint distinguishes a scanned PDF with no text layer, an unsupported file type,
 and a document that splits into more chunks than the worker budget allows. Each message says
 what to do next. Replacing them with "Upload failed" is the difference between "run OCR and try
-again" and a mystery — `KnowledgeBase.tsx` renders `body.detail` unchanged, deliberately.
+again" and a mystery — `src/lib/kb.ts` passes `body.detail` on unchanged, deliberately.
+
+# Texts of the API are written for programs
+
+Do not show the `message` or `note` of an answer. They are for the callers of the API ("Poll GET
+/memory/jobs/{job_id}, then read ..."), and clients depend on them, so they cannot be reworded
+there. Say what happened from the fields. A `detail` may be shown, because most of them say what to
+do next; pass it through `errorText` (`lib/api.ts`), which holds back the few that do not. The
+upload errors above stay verbatim.
+
+A route that answers with a `job_id` has only queued the work. The page follows the job itself, as
+`useDashboardData.ts` does for the rebuild of the communities: it stops when the job is over, the
+project is left or too much time has passed, and `lib/communityRebuild.ts` has the words for each case.

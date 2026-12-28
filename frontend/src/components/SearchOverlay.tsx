@@ -1,20 +1,29 @@
 "use client";
 
-import React from "react";
-import { Search, X, RefreshCw, Info, Copy } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Check, Copy, RefreshCw, Search, X } from "lucide-react";
+
+import { NoLongerTrue } from "@/components/FactLedger";
 import type { ContextBudget } from "@/hooks/useSearch";
+import { endedAt, type FactEnd } from "@/lib/factDates";
+
+interface FoundFact extends FactEnd {
+  fact: string;
+  uuid?: string;
+  name?: string;
+  source_node_name?: string;
+  target_node_name?: string;
+  /** Names of the two entities as the server sends them; the ones above are looked up in the
+   *  entities the page has loaded and are a uuid for one it has not. */
+  source?: string;
+  target?: string;
+}
 
 interface HybridResults {
-  edges: Array<{
-    uuid: string;
-    source_node_name: string;
-    name: string;
-    target_node_name: string;
-    fact: string;
-  }>;
-  nodes: Array<{ name: string; summary: string }>;
+  edges: FoundFact[];
+  nodes: Array<{ name: string; summary: string | null }>;
   episodes: Array<{ name: string; content: string }>;
-  communities: Array<{ name: string; summary: string }>;
+  communities: Array<{ name: string; summary: string | null }>;
 }
 
 interface SearchOverlayProps {
@@ -31,10 +40,42 @@ interface SearchOverlayProps {
   handleGlobalSearch: (e: React.FormEvent) => Promise<void>;
   searching: boolean;
   searchResults: string[];
+  /** The facts of `searchResults` as the server sent them, with their dates and uuid. */
+  foundFacts?: FoundFact[];
+  /** What went wrong with the last search, in words for a person. */
+  searchError?: string | null;
   hybridResults: HybridResults | null;
   contextBlock: string;
   contextBudget: ContextBudget | null;
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
+}
+
+const MODES = [
+  ["edges", "Facts", "The saved facts that fit best."],
+  ["hybrid", "Everything", "The facts, entities, episodes and communities that fit best."],
+  ["context", "For the agent", "The text an agent is handed when it asks memory this question."],
+] as const;
+
+const CARD = "bg-panel-2 border border-line rounded-lg p-3 space-y-1.5";
+
+function Section({ title, children }: { title: string; children: React.ReactNode[] }) {
+  if (children.length === 0) return null;
+  return (
+    <section className="space-y-2">
+      <h3 className="text-xs text-muted">
+        {title} ({children.length})
+      </h3>
+      {children}
+    </section>
+  );
+}
+
+/** "6 of 41 facts, 0 of 10 episodes": what the limit cut, by kind. */
+function cutBy(budget: ContextBudget): string {
+  return Object.entries(budget.offered)
+    .filter(([kind, n]) => n > (budget.kept[kind] ?? 0))
+    .map(([kind, n]) => `${budget.kept[kind] ?? 0} of ${n} ${kind === "code" ? "pieces of code" : kind}`)
+    .join(", ");
 }
 
 export default function SearchOverlay({
@@ -51,263 +92,244 @@ export default function SearchOverlay({
   handleGlobalSearch,
   searching,
   searchResults,
+  foundFacts,
+  searchError,
   hybridResults,
   contextBlock,
   contextBudget,
   handleFetchLineage,
 }: SearchOverlayProps) {
+  const form = useRef<HTMLFormElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Another kind of result needs another search; the form is not there while the panel is closed.
+  useEffect(() => {
+    form.current?.requestSubmit();
+  }, [searchType]);
+
   if (!showSearchResults) return null;
 
   const close = () => {
     setShowSearchResults(false);
     setGlobalSearchQuery("");
   };
+  const dated = Boolean(startDate || endDate);
+  const unanswered =
+    (searchType === "hybrid" && !hybridResults) || (searchType === "context" && !contextBudget);
+  const facts: FoundFact[] =
+    searchType === "hybrid"
+      ? (hybridResults?.edges ?? [])
+      : (foundFacts ?? searchResults.map((fact) => ({ fact })));
+  const others = searchType === "hybrid" && hybridResults;
+  const found =
+    facts.length +
+    (others ? others.nodes.length + others.episodes.length + others.communities.length : 0);
+
+  const copy = async () => {
+    await navigator.clipboard.writeText(contextBlock);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   return (
     <aside
-      aria-label="Search results"
+      aria-label="Search memory"
       className="fixed inset-y-0 right-0 w-full max-w-[440px] bg-panel border-l border-line shadow-2xl z-40 flex flex-col animate-slide-left motion-reduce:animate-none"
     >
-      <div className="px-5 py-3.5 border-b border-line flex justify-between items-center shrink-0">
+      <form ref={form} onSubmit={handleGlobalSearch} className="px-5 py-3.5 border-b border-line space-y-2.5 shrink-0">
         <div className="flex items-center gap-2">
-          <Search className="w-4 h-4 text-muted" aria-hidden="true" />
-          <h2 className="text-sm font-semibold text-ink">Search results</h2>
-        </div>
-        <button
-          type="button"
-          onClick={close}
-          aria-label="Close search results"
-          className="p-1.5 hover:bg-panel-3 rounded-md text-muted hover:text-ink transition-colors cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
-
-      <div className="flex-1 p-5 overflow-y-auto space-y-4">
-        <div className="bg-panel-2 border border-line rounded-xl p-3.5 space-y-3">
-          <div className="space-y-1.5">
-            <span className="text-xs font-medium text-muted block">Mode</span>
-            <div className="flex bg-panel rounded-lg p-0.5 border border-line gap-0.5 text-xs">
-              {(
-                [
-                  ["edges", "Facts"],
-                  ["hybrid", "Hybrid"],
-                  ["context", "Context"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setSearchType(key)}
-                  className={`flex-1 py-1.5 rounded-md font-medium text-center transition-colors cursor-pointer ${
-                    searchType === key
-                      ? "bg-ink text-canvas"
-                      : "text-muted hover:text-ink hover:bg-panel-2"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          <div className="relative flex-1">
+            <Search
+              aria-hidden="true"
+              className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted pointer-events-none"
+            />
+            <input
+              type="search"
+              aria-label="Question"
+              required
+              value={globalSearchQuery}
+              onChange={(e) => setGlobalSearchQuery(e.target.value)}
+              placeholder="Ask memory…"
+              className="w-full h-9 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-sm text-ink focus:border-line-strong transition-colors"
+            />
           </div>
-
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div>
-              <label htmlFor="search-start-date" className="text-[11px] font-medium text-muted block mb-1">
-                Start date
-              </label>
-              <input
-                id="search-start-date"
-                type="date"
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-                className="w-full bg-panel border border-line rounded-md px-2 py-1 text-xs focus:border-line-strong"
-              />
-            </div>
-            <div>
-              <label htmlFor="search-end-date" className="text-[11px] font-medium text-muted block mb-1">
-                End date
-              </label>
-              <input
-                id="search-end-date"
-                type="date"
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                className="w-full bg-panel border border-line rounded-md px-2 py-1 text-xs focus:border-line-strong"
-              />
-            </div>
-          </div>
-
           <button
             type="button"
-            onClick={(e) => handleGlobalSearch(e)}
-            className="btn-second w-full py-1.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+            onClick={close}
+            aria-label="Close search"
+            className="p-1.5 -mr-1.5 hover:bg-panel-3 rounded-md text-muted hover:text-ink transition-colors cursor-pointer"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Apply filters
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="text-xs bg-panel-2/60 border border-line rounded-lg px-3.5 py-2.5 text-ink-2">
-          <span className="text-muted mr-1.5">Query:</span>
-          <span className="font-mono">{globalSearchQuery}</span>
+        <div className="flex bg-panel-2 rounded-lg p-0.5 border border-line gap-0.5 text-xs">
+          {MODES.map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={searchType === key}
+              onClick={() => setSearchType(key)}
+              className={`flex-1 py-1.5 rounded-md font-medium text-center transition-colors cursor-pointer ${
+                searchType === key ? "bg-ink text-canvas" : "text-muted hover:text-ink hover:bg-panel-3"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
+        <p className="text-xs text-muted">{MODES.find(([key]) => key === searchType)![2]}</p>
 
+        <details className="text-xs">
+          <summary className="w-fit text-ink-2 hover:text-ink cursor-pointer">
+            {dated ? "Limited to a time" : "Limit to a time"}
+          </summary>
+          <div className="mt-2 flex items-end gap-2">
+            <label className="flex-1 min-w-0 text-muted">
+              From
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="mt-1 w-full h-8 bg-panel-2 border border-line rounded-md px-2 text-xs focus:border-line-strong"
+              />
+            </label>
+            <label className="flex-1 min-w-0 text-muted">
+              Before
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="mt-1 w-full h-8 bg-panel-2 border border-line rounded-md px-2 text-xs focus:border-line-strong"
+              />
+            </label>
+            <button type="submit" className="btn-second h-8 px-3 text-xs cursor-pointer">
+              Search
+            </button>
+          </div>
+          <p className="mt-1.5 text-muted">
+            Counts the day a fact became true or an episode was sent. Entities have no such day and are
+            left out.
+          </p>
+        </details>
+      </form>
+
+      <div className="flex-1 p-5 overflow-y-auto space-y-5 text-sm">
         {searching ? (
-          <div className="flex items-center justify-center py-12 gap-2 text-xs text-muted">
-            <RefreshCw className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-ink" />
-            Searching temporal graph…
-          </div>
-        ) : searchType === "context" ? (
+          <p role="status" className="flex items-center justify-center py-12 gap-2 text-muted">
+            <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
+            Searching…
+          </p>
+        ) : searchError || unanswered ? (
+          <p role="status" className="py-12 text-center text-muted leading-relaxed">
+            {searchError ?? "Could not search this memory. Check your connection and try again."}
+          </p>
+        ) : searchType === "context" && contextBudget ? (
           <>
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-medium text-muted">Compiled context block</h3>
-              {contextBlock && (
-                <button
-                  type="button"
-                  onClick={() => navigator.clipboard?.writeText(contextBlock)}
-                  className="inline-flex items-center gap-1 text-xs text-ink-2 hover:text-ink transition-colors cursor-pointer"
-                >
-                  <Copy className="w-3 h-3" />
-                  Copy
-                </button>
-              )}
-            </div>
-            {contextBudget?.truncated && (
-              <div className="text-xs rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-300 px-3 py-2 leading-relaxed">
-                Shortened to fit max_tokens={contextBudget.max_tokens ?? "—"}:{" "}
-                {Object.entries(contextBudget.dropped)
-                  .filter(([, n]) => n > 0)
-                  .map(([k, n]) => `${n} ${k}`)
-                  .join(", ")}{" "}
-                withheld of{" "}
-                {Object.values(contextBudget.offered).reduce((a, b) => a + b, 0)} matching items.
-                Raise CONTEXT_MAX_TOKENS to see the rest.
-              </div>
-            )}
-            {contextBlock ? (
-              <pre className="bg-canvas border border-line text-ink rounded-lg p-3.5 text-xs leading-relaxed whitespace-pre-wrap break-words font-mono overflow-x-auto">
-                {contextBlock}
-              </pre>
+            {contextBudget.budget_too_small ? (
+              <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-300 px-3 py-2 text-xs leading-relaxed">
+                An agent gets nothing here: {cutBy(contextBudget)} fit into the limit of{" "}
+                {contextBudget.max_tokens?.toLocaleString("en")} tokens. Raise CONTEXT_MAX_TOKENS on the server.
+              </p>
+            ) : contextBudget.truncated ? (
+              <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-300 px-3 py-2 text-xs leading-relaxed">
+                Shortened to {contextBudget.max_tokens?.toLocaleString("en")} tokens: {cutBy(contextBudget)} are
+                in this text. An agent can ask for more with max_tokens, and CONTEXT_MAX_TOKENS on the
+                server raises it for all.
+              </p>
             ) : (
-              <div className="text-center py-12 text-xs text-muted leading-relaxed">
-                {contextBudget?.budget_too_small
-                  ? `The token cap left no room for any item, so nothing was returned — memory does hold ${Object.values(
-                      contextBudget.offered,
-                    ).reduce((a, b) => a + b, 0)} matching item(s). Raise CONTEXT_MAX_TOKENS.`
-                  : "No context found for this query."}
-              </div>
+              !contextBlock && (
+                <p role="status" className="py-12 text-center text-muted leading-relaxed">
+                  Nothing in this memory fits, so an agent gets an empty answer.
+                </p>
+              )
             )}
-          </>
-        ) : searchType === "edges" ? (
-          <>
-            <h3 className="text-xs font-medium text-muted">Extracted facts</h3>
-            {searchResults.length > 0 ? (
-              <ul className="space-y-2">
-                {searchResults.map((res, i) => (
-                  <li
-                    key={i}
-                    className="bg-panel-2 border border-line rounded-lg p-3 text-xs text-ink-2 leading-relaxed"
+            {contextBlock && (
+              <div className="space-y-2">
+                {/* Browsers offer no clipboard to a page served over plain http. */}
+                {navigator.clipboard && (
+                  <button
+                    type="button"
+                    onClick={copy}
+                    className="ml-auto flex items-center gap-1.5 text-xs text-ink-2 hover:text-ink transition-colors cursor-pointer"
                   >
-                    {res}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <div className="text-center py-12 text-xs text-muted">
-                No matching facts found.
+                    {copied ? (
+                      <Check aria-hidden="true" className="w-3 h-3" />
+                    ) : (
+                      <Copy aria-hidden="true" className="w-3 h-3" />
+                    )}
+                    {copied ? "Copied" : "Copy text"}
+                  </button>
+                )}
+                <pre className="bg-canvas border border-line text-ink rounded-lg p-3.5 text-xs leading-relaxed whitespace-pre-wrap break-words font-mono">
+                  {contextBlock}
+                </pre>
               </div>
             )}
           </>
+        ) : found === 0 ? (
+          <p role="status" className="py-12 text-center text-muted leading-relaxed">
+            Nothing in this memory fits. Try other words{dated ? " or a longer time" : ""}.
+          </p>
         ) : (
-          <div className="space-y-4">
-            <section className="space-y-2">
-              <h3 className="text-xs font-medium text-muted">Facts</h3>
-              {hybridResults?.edges && hybridResults.edges.length > 0 ? (
-                <div className="space-y-2">
-                  {hybridResults.edges.map((e, idx) => (
-                    <div
-                      key={idx}
-                      className="bg-panel-2 border border-line rounded-lg p-3 text-xs space-y-1"
+          <>
+            <Section title="Facts">
+              {facts.map((f, i) => (
+                <div key={f.uuid ?? i} className={CARD}>
+                  <p className={`leading-relaxed break-words ${endedAt(f) ? "text-muted" : "text-ink"}`}>
+                    {f.fact}
+                  </p>
+                  <NoLongerTrue fact={f} />
+                  {f.name && (
+                    <p className="text-xs text-muted break-words">
+                      {[f.source ?? f.source_node_name, f.name, f.target ?? f.target_node_name]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
+                  {f.uuid && (
+                    <button
+                      type="button"
+                      onClick={() => handleFetchLineage(f.uuid!)}
+                      className="text-xs text-ink-2 hover:text-ink underline underline-offset-2 decoration-line-strong cursor-pointer"
                     >
-                      <div className="font-medium text-ink">
-                        {e.source_node_name}{" "}
-                        <span className="font-mono text-muted">{e.name}</span>{" "}
-                        {e.target_node_name}
-                      </div>
-                      <p className="text-ink-2 leading-relaxed">{e.fact}</p>
-                      <button
-                        type="button"
-                        onClick={() => handleFetchLineage(e.uuid)}
-                        className="pt-1 text-[11px] text-muted hover:text-ink transition-colors inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Info className="w-3 h-3" /> Source lineage
-                      </button>
+                      Where this comes from
+                    </button>
+                  )}
+                </div>
+              ))}
+            </Section>
+            {others && (
+              <>
+                <Section title="Entities">
+                  {others.nodes.map((n, i) => (
+                    <div key={i} className={CARD}>
+                      <p className="font-medium text-ink">{n.name}</p>
+                      {n.summary && <p className="text-ink-2 leading-relaxed">{n.summary}</p>}
                     </div>
                   ))}
-                </div>
-              ) : (
-                <p className="text-xs text-muted">No facts matched.</p>
-              )}
-            </section>
-
-            <section className="space-y-2">
-              <h3 className="text-xs font-medium text-muted">Entities</h3>
-              {hybridResults?.nodes && hybridResults.nodes.length > 0 ? (
-                <div className="space-y-2">
-                  {hybridResults.nodes.map((n, idx) => (
-                    <div
-                      key={idx}
-                      className="bg-panel-2 border border-line rounded-lg p-3 text-xs space-y-1"
-                    >
-                      <div className="font-medium text-ink">{n.name}</div>
-                      <p className="text-muted leading-relaxed">{n.summary}</p>
+                </Section>
+                <Section title="Episodes">
+                  {others.episodes.map((ep, i) => (
+                    <div key={i} className={CARD}>
+                      <p className="text-xs text-muted">{ep.name}</p>
+                      <p className="text-ink-2 line-clamp-4 leading-relaxed whitespace-pre-line break-words">
+                        {ep.content}
+                      </p>
                     </div>
                   ))}
-                </div>
-              ) : (
-                <p className="text-xs text-muted">No entities matched.</p>
-              )}
-            </section>
-
-            <section className="space-y-2">
-              <h3 className="text-xs font-medium text-muted">Communities</h3>
-              {hybridResults?.communities && hybridResults.communities.length > 0 ? (
-                <div className="space-y-2">
-                  {hybridResults.communities.map((c, idx) => (
-                    <div
-                      key={idx}
-                      className="bg-panel-2 border border-line rounded-lg p-3 text-xs space-y-1"
-                    >
-                      <div className="font-medium text-ink">{c.name}</div>
-                      <p className="text-muted leading-relaxed">{c.summary}</p>
+                </Section>
+                <Section title="Communities">
+                  {others.communities.map((c, i) => (
+                    <div key={i} className={CARD}>
+                      <p className="font-medium text-ink">{c.name}</p>
+                      {c.summary && <p className="text-ink-2 leading-relaxed">{c.summary}</p>}
                     </div>
                   ))}
-                </div>
-              ) : (
-                <p className="text-xs text-muted">No community clusters matched.</p>
-              )}
-            </section>
-
-            <section className="space-y-2">
-              <h3 className="text-xs font-medium text-muted">Episodes</h3>
-              {hybridResults?.episodes && hybridResults.episodes.length > 0 ? (
-                <div className="space-y-2">
-                  {hybridResults.episodes.map((ep, idx) => (
-                    <div
-                      key={idx}
-                      className="bg-panel-2 border border-line rounded-lg p-3 text-xs space-y-1"
-                    >
-                      <div className="font-medium text-ink">{ep.name}</div>
-                      <p className="text-ink-2 line-clamp-3 leading-relaxed">{ep.content}</p>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-xs text-muted">No source episodes matched.</p>
-              )}
-            </section>
-          </div>
+                </Section>
+              </>
+            )}
+          </>
         )}
       </div>
     </aside>

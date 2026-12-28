@@ -30,7 +30,10 @@ export interface FolderNode {
   path: string;
   /** Documents anywhere beneath this folder, however deep. */
   files: number;
-  /** Rolled up from every descendant, so a problem deep in a tree is visible at the top. */
+  /**
+   * How many of them are not finished, and how many have parts that failed. Documents and not
+   * parts: the folder answers "where do I have to look", the document "how much is missing".
+   */
   pending: number;
   failed: number;
 }
@@ -78,8 +81,8 @@ export function folderIndex<T extends TreeDocument>(docs: T[]): Map<string, Fold
         failed: 0,
       };
       node.files += 1;
-      node.pending += doc.pending;
-      node.failed += doc.failed;
+      if (doc.pending > 0) node.pending += 1;
+      if (doc.failed > 0) node.failed += 1;
       index.set(path, node);
     }
   }
@@ -140,4 +143,36 @@ export function nearestExisting<T extends TreeDocument>(docs: T[], at: string): 
     parts.pop();
   }
   return "";
+}
+
+/**
+ * How far a document has been read, in words.
+ *
+ * The two numbers are not of one kind and must not sound alike. `failed` is counted: the worker
+ * recorded each of these parts. `pending` is all parts minus the finished ones, so a part that
+ * was lost without a record is in it too, hence "about".
+ */
+export function readingStatus({
+  chunks,
+  pending,
+  failed,
+}: {
+  chunks: number;
+  pending: number;
+  failed: number;
+}): { failed: string | null; left: string | null } {
+  return {
+    failed:
+      failed === 0
+        ? null
+        : failed >= chunks
+          ? "Could not be read. Memory has no facts from it."
+          : `${failed} of ${chunks} parts could not be read. Their facts are missing.`,
+    left:
+      pending === 0
+        ? null
+        : pending >= chunks
+          ? "Not read yet"
+          : `About ${pending} of ${chunks} parts left to read`,
+  };
 }

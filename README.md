@@ -105,7 +105,7 @@ Related entities clustered into topics, each with a generated summary: incidents
 
 ### Code Index & AST Graph
 
-Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed separately under its own tree id. The header counts repositories, checkouts, files, AST chunks and files still waiting for embeddings; the checkout card shows the embedding model, the root hash a client compares against, and when it was last synced. The views below use the kode repository: 300 files, 6,553 chunks.
+Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed separately under its own tree id. The page says how current each checkout is, how many files it has, and which of them are not found by meaning yet. The embedding model, the root hash a client compares against and the ids are under **Details**. The views below use the kode repository: 300 files, 6,553 chunks.
 
 ![Code Index overview for the kode repository with a search for where shell commands are sandboxed](assets/screenshots/code-overview.png)
 
@@ -121,7 +121,7 @@ Checkouts synced by `kode`, the Git hook or **Index local folder**, each indexed
 
 ![Symbol call graph of internal/agent/evaluate.go centred on Authorizer.EvaluateShell](assets/screenshots/code-graph-symbols.png)
 
-**Symbol & Memory Inspector.** Click any node, or type a symbol or file name. The inspector lists every definition (kode's `sandbox.Wrap` has three, one per platform), its 1-hop callers and callees, the interfaces it implements or is implemented by, and the files it imports. Callers are the impact analysis: before changing `Wrap`'s signature you see its callers in the debug adapter, the MCP stdio launcher, the background-process starter and the sandbox tests. **Linked Memory Facts** are facts from the project's memory that name the symbol or its file as a whole identifier ("privilege wrappers" does not name `Wrap`), with facts naming it qualified (`sandbox.Wrap`) or by file first, looked up when you inspect, so a decision recorded in an earlier session appears next to the code it is about.
+**Look up a name.** Click any node, or type a symbol or file name. The panel lists every definition (kode's `sandbox.Wrap` has three, one per platform), its 1-hop callers and callees, the interfaces it implements or is implemented by, and the files it imports. Callers are the impact analysis: before changing `Wrap`'s signature you see its callers in the debug adapter, the MCP stdio launcher, the background-process starter and the sandbox tests. Below them stand the facts from the project's memory that name the symbol or its file as a whole identifier ("privilege wrappers" does not name `Wrap`), with facts naming it qualified (`sandbox.Wrap`) or by file first, looked up when you inspect, so a decision recorded in an earlier session appears next to the code it is about.
 
 ![Symbol and Memory Inspector for Wrap showing linked memory facts, callers and callees](assets/screenshots/code-inspector.png)
 
@@ -137,7 +137,7 @@ Create a key per machine or client, then copy a ready-made configuration for kod
 
 ### Projects
 
-One project per codebase or topic. Create, rename, flush a project's memory or delete it. A repository synced only through the code index gets a project named after its repo key the first time it is synced; rename it here.
+One project per codebase or topic. Create or rename it, clear its memory, or delete it. A repository synced only through the code index gets a project named after its repo key the first time it is synced; rename it here.
 
 ![Project list](assets/screenshots/projects.png)
 
@@ -292,7 +292,7 @@ The dashboard's **API Keys & Connect** page generates these snippets with your k
 
 ## Auto-hooks
 
-For agents without a native client, `GET /hooks/mz_auto_hook.py` serves a single-file Python 3.9+ helper with no dependencies and no credentials inside. It reads `MZ_URL`, `MZ_API_KEY` and `MZ_PROJECT_ID` from the environment or from `~/.config/memory-zone/env`.
+For agents without a native client, `GET /hooks/mz_auto_hook.py` serves a single-file Python 3.9+ helper with no dependencies and no credentials inside. It reads `MZ_URL`, `MZ_API_KEY` and `MZ_PROJECT_ID` from the environment or from `~/.config/memory-zone/env`. A repository keeps the project given to `install-git --project-id`, whatever that file says.
 
 ```sh
 mkdir -p ~/.config/memory-zone ~/.local/bin

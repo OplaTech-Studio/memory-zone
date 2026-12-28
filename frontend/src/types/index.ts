@@ -32,6 +32,13 @@ export interface Episode {
   content: string;
 }
 
+export interface Community {
+  uuid: string;
+  name: string;
+  summary: string | null;
+  created_at: string;
+}
+
 export interface Stats {
   entity_count: number;
   relationship_count: number;

@@ -93,34 +93,23 @@ export function isSecretCodePath(relPath: string): boolean {
   return SECRET_REGEXES.some((re) => re.test(base));
 }
 
-export function shouldIndexSourcePath(
-  relPath: string,
-  sizeBytes: number,
-): { ok: boolean; reason?: string } {
-  if (!relPath) return { ok: false, reason: "empty path" };
+export function shouldIndexSourcePath(relPath: string, sizeBytes: number): boolean {
   const segments = relPath.split("/");
-  if (segments.some((seg) => seg === ".." || IGNORED_DIRS.has(seg.toLowerCase()))) {
-    return { ok: false, reason: "ignored directory" };
-  }
-  const base = (segments[segments.length - 1] ?? "").toLowerCase();
-  if (SKIPPED_FILENAMES.has(base)) {
-    return { ok: false, reason: "lockfile or metadata" };
-  }
-  if (isSecretCodePath(relPath)) {
-    return { ok: false, reason: "secret filename" };
-  }
-  if (base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".map")) {
-    return { ok: false, reason: "minified or sourcemap" };
-  }
-  const dot = base.lastIndexOf(".");
-  const ext = dot >= 0 ? base.slice(dot) : "";
-  if (!ALLOWED_EXTENSIONS.has(ext)) {
-    return { ok: false, reason: "unsupported extension" };
-  }
-  if (sizeBytes > MAX_BROWSER_CODE_FILE_BYTES) {
-    return { ok: false, reason: "over 512 KiB" };
-  }
-  return { ok: true };
+  const base = (segments.at(-1) ?? "").toLowerCase();
+  const ext = base.slice(Math.max(0, base.lastIndexOf(".")));
+  return (
+    sizeBytes <= MAX_BROWSER_CODE_FILE_BYTES &&
+    ALLOWED_EXTENSIONS.has(ext) &&
+    !segments.some((seg) => seg === ".." || IGNORED_DIRS.has(seg.toLowerCase())) &&
+    !SKIPPED_FILENAMES.has(base) &&
+    !isSecretCodePath(relPath) &&
+    !base.endsWith(".min.js")
+  );
+}
+
+/** A folder as people type it ("/src", "./src") as the relative path the server accepts. */
+export function cleanPathPrefix(input: string): string {
+  return input.trim().replace(/^[./]*\//, "");
 }
 
 /**

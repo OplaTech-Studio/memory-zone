@@ -1,21 +1,29 @@
 "use client";
 
-import { Check } from "lucide-react";
-
 interface ToastNotificationProps {
   message: string | null;
+  /** Higher up, where the figures of the graph view take the bottom edge. */
+  raised: boolean;
 }
 
-export default function ToastNotification({ message }: ToastNotificationProps) {
-  if (!message) return null;
+/** At the bottom of the content: the header, the sidebar and the buttons of a view stay free. */
+export default function ToastNotification({ message, raised }: ToastNotificationProps) {
   return (
+    // Always there, so a screen reader hears the text that is put into it.
     <div
       role="status"
-      aria-live="polite"
-      className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] bg-panel-2 border border-line-strong rounded-lg px-3.5 py-2 shadow-xl shadow-black/60 flex items-center gap-2 animate-slide-in motion-reduce:animate-none"
+      className={`fixed inset-x-4 lg:left-[240px] z-[60] flex justify-center pointer-events-none ${
+        raised ? "bottom-44 sm:bottom-28" : "bottom-4"
+      }`}
     >
-      <Check className="w-3.5 h-3.5 text-ink shrink-0" aria-hidden="true" />
-      <span className="text-xs font-medium text-ink">{message}</span>
+      {message && (
+        <p
+          key={message}
+          className="max-w-md bg-panel-2 border border-line-strong rounded-lg px-3.5 py-2 shadow-xl shadow-black/60 text-xs font-medium leading-relaxed text-ink animate-slide-in motion-reduce:animate-none"
+        >
+          {message}
+        </p>
+      )}
     </div>
   );
 }

@@ -12,7 +12,14 @@
 // 4. Navigating to a folder that no longer exists walks up instead of showing an empty page
 //    with no way back.
 import assert from "node:assert";
-import { crumbs, folderIndex, listFolder, nearestExisting, type TreeDocument } from "./docTree.ts";
+import {
+  crumbs,
+  folderIndex,
+  listFolder,
+  nearestExisting,
+  readingStatus,
+  type TreeDocument,
+} from "./docTree.ts";
 
 const doc = (
   filename: string | null,
@@ -46,7 +53,8 @@ assert.equal(index.get("docs")!.files, 3, "docs must count files nested any dept
 assert.equal(index.get("docs/api")!.files, 2);
 assert.equal(index.get("docs/api/internal")!.files, 1);
 // A stalled ingestion three levels down has to be visible at the top, or nobody finds it.
-assert.equal(index.get("docs")!.pending, 2, "pending must roll up from a grandchild");
+// Counted in documents: two parts of one document are one place to look at.
+assert.equal(index.get("docs")!.pending, 1, "pending must roll up from a grandchild");
 assert.equal(index.get("docs")!.failed, 1);
 assert.equal(index.get("handbook")!.pending, 0);
 
@@ -105,5 +113,17 @@ assert.equal(nearestExisting(docs, "docs/api/internal/gone"), "docs/api/internal
 assert.equal(nearestExisting(docs, "handbook/deleted/deeper"), "handbook");
 assert.equal(nearestExisting(docs, "vanished"), "", "falls back to the root, never to nowhere");
 assert.equal(nearestExisting([], "docs/api"), "");
+
+// ── 5. what the status says ─────────────────────────────────────────────────
+// The inferred number says "about", the counted one does not (see frontend/AGENTS.md).
+assert.deepEqual(readingStatus({ chunks: 12, pending: 0, failed: 0 }), { failed: null, left: null });
+assert.deepEqual(readingStatus({ chunks: 61, pending: 14, failed: 2 }), {
+  failed: "2 of 61 parts could not be read. Their facts are missing.",
+  left: "About 14 of 61 parts left to read",
+});
+assert.equal(readingStatus({ chunks: 1, pending: 1, failed: 0 }).left, "Not read yet");
+assert.match(readingStatus({ chunks: 1, pending: 0, failed: 1 }).failed!, /^Could not be read\./);
+
+// ── 6. dates: UTC without a zone and with an offset are the same moment ─────
 
 console.log("docTree.check.ts OK");

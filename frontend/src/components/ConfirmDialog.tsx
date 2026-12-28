@@ -37,6 +37,7 @@ export default function ConfirmDialog({
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      aria-describedby="confirm-dialog-message"
       className="fixed inset-0 flex items-center justify-center p-4 z-50 animate-fade-in motion-reduce:animate-none"
     >
       <button
@@ -55,7 +56,9 @@ export default function ConfirmDialog({
             {title}
           </h2>
         </div>
-        <p className="text-xs text-muted leading-relaxed">{message}</p>
+        <p id="confirm-dialog-message" className="text-xs text-ink-2 leading-relaxed whitespace-pre-line">
+          {message}
+        </p>
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"

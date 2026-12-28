@@ -67,6 +67,7 @@ export default function Dashboard() {
   const [graphMode, setGraphMode] = useState<"2d" | "3d">("3d");
   const [projectId, setProjectIdState] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [refreshes, setRefreshes] = useState(0);
   const [notification, setNotification] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -82,7 +83,8 @@ export default function Dashboard() {
     (id: string) => {
       setProjectIdState(id);
       localStorage.setItem("selected_project_id", id);
-      writeUrlState(activeTab, id, false);
+      // The address knows the tab before the state does: on load the project is chosen first.
+      writeUrlState(readUrlTab() ?? activeTab, id, false);
     },
     [activeTab],
   );
@@ -110,9 +112,11 @@ export default function Dashboard() {
     };
   }, []);
 
+  const noticeTimer = useRef(0);
   const showNotice = useCallback((msg: string) => {
+    window.clearTimeout(noticeTimer.current); // or the notice before would take this one away
     setNotification(msg);
-    setTimeout(() => setNotification(null), 4000);
+    noticeTimer.current = window.setTimeout(() => setNotification(null), Math.max(5000, msg.length * 80));
   }, []);
 
   const auth = useAuth();
@@ -121,14 +125,18 @@ export default function Dashboard() {
   const search = useSearch(projectId, auth.token, data.entities);
   const apiKeys = useApiKeys(auth.token, showNotice);
 
+  // Loads the projects, and opens the one of the address, the one that was open last, or the first.
+  const loadProjects = async () => {
+    const projects = await proj.fetchProjects();
+    const preferred = readUrlProject() ?? localStorage.getItem("selected_project_id") ?? "";
+    const valid = projects.some((p) => p.id === preferred) ? preferred : (projects[0]?.id ?? "");
+    if (valid !== projectId && projects.length > 0) setProjectId(valid);
+  };
+
   useEffect(() => {
     if (auth.token) {
-      apiKeys.fetchApiKeys();
-      proj.fetchProjects().then((projects) => {
-        const preferred = readUrlProject() ?? localStorage.getItem("selected_project_id") ?? "";
-        const valid = projects.some((p) => p.id === preferred) ? preferred : (projects[0]?.id ?? "");
-        if (valid !== projectId) setProjectId(valid);
-      });
+      void apiKeys.fetchApiKeys();
+      void loadProjects();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.token, apiKeys.fetchApiKeys, proj.fetchProjects]);
@@ -138,6 +146,15 @@ export default function Dashboard() {
       data.fetchData();
     }
   }, [auth.token, projectId, data.fetchData]);
+
+  // One button for every page. The views that load for themselves get the number of clicks: to
+  // mount them anew would end an upload that is going on.
+  const refresh = () => {
+    void data.fetchData();
+    void loadProjects();
+    void apiKeys.fetchApiKeys();
+    setRefreshes((n) => n + 1);
+  };
 
   // Cmd/Ctrl+K focuses global memory search from anywhere.
   useEffect(() => {
@@ -166,11 +183,13 @@ export default function Dashboard() {
 
   const view = NAV_ITEMS.find((i) => i.tab === activeTab)!;
   const isGraph = activeTab === "graph";
-  const showMetricsBar = activeTab === "memories";
+  const loading = data.loading || proj.listState === "loading";
+  const failed = data.failed || proj.listState === "failed";
+  const showMetricsBar = activeTab === "memories" && !failed;
 
   return (
     <div className="h-screen bg-canvas text-ink font-sans overflow-hidden">
-      <ToastNotification message={notification} />
+      <ToastNotification message={notification} raised={isGraph} />
 
       {apiKeys.oneTimeSecret && (
         <OneTimeSecretModal
@@ -195,6 +214,8 @@ export default function Dashboard() {
         handleGlobalSearch={search.handleGlobalSearch}
         searching={search.searching}
         searchResults={search.searchResults}
+        foundFacts={search.foundFacts}
+        searchError={search.searchError}
         hybridResults={search.hybridResults}
         contextBlock={search.contextBlock}
         contextBudget={search.contextBudget}
@@ -211,7 +232,8 @@ export default function Dashboard() {
       />
 
       <div className="relative h-screen flex flex-col lg:pl-[224px]">
-        <header className="h-12 shrink-0 flex items-center gap-3 px-4 border-b border-line bg-panel z-20">
+        {/* On a phone the search takes a row of its own; beside the project it would push Refresh out of sight. */}
+        <header className="sm:h-12 shrink-0 flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:py-0 border-b border-line bg-panel z-20">
           <button
             type="button"
             onClick={() => setMobileNavOpen(true)}
@@ -226,15 +248,16 @@ export default function Dashboard() {
             projectId={projectId}
             setProjectId={setProjectId}
             onCreateProject={proj.createProject}
+            loadFailed={proj.listState === "failed"}
           />
-          <span aria-hidden="true" className="text-faint text-sm">/</span>
+          <span aria-hidden="true" className="hidden sm:inline text-faint text-sm">/</span>
           <div className="min-w-0 hidden sm:flex items-baseline gap-2.5">
             <h1 className="text-[13px] font-semibold text-ink truncate">{view.label}</h1>
             <p className="text-xs text-muted truncate hidden xl:block">{view.hint}</p>
           </div>
 
-          <div className="ml-auto flex items-center gap-2">
-            <form onSubmit={search.handleGlobalSearch} className="relative w-44 sm:w-64 md:w-72">
+          <div className="contents sm:flex ml-auto items-center gap-2">
+            <form onSubmit={search.handleGlobalSearch} className="relative order-last sm:order-none w-full sm:w-64 md:w-72">
               <Search
                 aria-hidden="true"
                 className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted pointer-events-none"
@@ -257,10 +280,10 @@ export default function Dashboard() {
             </form>
             <button
               type="button"
-              onClick={data.fetchData}
-              aria-label="Refresh project data"
+              onClick={refresh}
+              aria-label="Refresh"
               title="Refresh"
-              className="size-8 flex items-center justify-center rounded-lg border border-line bg-panel-2 hover:border-line-strong text-muted hover:text-ink transition-colors cursor-pointer shrink-0"
+              className="ml-auto sm:ml-0 size-8 flex items-center justify-center rounded-lg border border-line bg-panel-2 hover:border-line-strong text-muted hover:text-ink transition-colors cursor-pointer shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${data.loading ? "animate-spin motion-reduce:animate-none text-ink" : ""}`} />
             </button>
@@ -275,6 +298,8 @@ export default function Dashboard() {
               entities={data.entities}
               edges={data.edges}
               handleFetchLineage={data.handleFetchLineage}
+              loading={loading}
+              failed={failed}
             >
               <KpiCards stats={data.stats} retrievalCost={data.retrievalCost} overlay />
             </GraphView>
@@ -282,6 +307,12 @@ export default function Dashboard() {
         ) : (
           <main className="flex-1 min-h-0 overflow-y-auto bg-canvas">
             <div className="mx-auto max-w-6xl px-4 sm:px-6 py-6 space-y-5">
+              {/* What the header has no room for on a narrow window. */}
+              <div className="xl:hidden">
+                <h1 className="sm:hidden text-sm font-semibold text-ink">{view.label}</h1>
+                <p className="text-xs text-muted">{view.hint}</p>
+              </div>
+
               {showMetricsBar && <KpiCards stats={data.stats} retrievalCost={data.retrievalCost} />}
 
               {activeTab === "memories" && (
@@ -292,17 +323,27 @@ export default function Dashboard() {
                   handleFetchLineage={data.handleFetchLineage}
                   handleDeleteEdge={data.handleDeleteEdge}
                   handleInvalidateEdge={data.handleInvalidateEdge}
+                  notListed={data.stats.relationship_count - data.edges.length}
+                  loading={loading}
+                  failed={failed}
                 />
               )}
 
               {activeTab === "episodes" && (
-                <RawEpisodes episodes={data.episodes} handleDeleteEpisode={data.handleDeleteEpisode} />
+                <RawEpisodes
+                  episodes={data.episodes}
+                  handleDeleteEpisode={data.handleDeleteEpisode}
+                  notListed={data.stats.episode_count - data.episodes.length}
+                  loading={loading}
+                  failed={failed}
+                />
               )}
 
-              {activeTab === "knowledge" && <KnowledgeBase projectId={projectId} token={auth.token} />}
+              {activeTab === "knowledge" && <KnowledgeBase refreshKey={refreshes} projectId={projectId} token={auth.token} />}
 
               {activeTab === "code" && (
                 <CodeIndexView
+                  refreshKey={refreshes}
                   token={auth.token}
                   projects={proj.projects}
                   activeProjectId={projectId}
@@ -319,6 +360,7 @@ export default function Dashboard() {
                     handleGenerateKey={apiKeys.handleGenerateKey}
                     apiKeys={apiKeys.apiKeys}
                     handleRevokeKey={apiKeys.handleRevokeKey}
+                    loadFailed={apiKeys.loadFailed}
                   />
                   <McpGuide dashboardApiKey={apiKeys.oneTimeSecret ?? ""} projectId={projectId} />
                 </div>
@@ -326,18 +368,21 @@ export default function Dashboard() {
 
               {activeTab === "sagas" && (
                 <SagasView
-                  projectId={projectId}
                   handleRunSagas={data.handleRunSagas}
                   runningSagas={data.runningSagas}
                   sagasList={data.sagasList}
+                  failed={failed}
                 />
               )}
 
               {activeTab === "communities" && (
                 <CommunitiesView
-                  handleBuildCommunities={data.handleBuildCommunities}
-                  buildingCommunities={data.buildingCommunities}
+                  key={projectId}
+                  projectId={projectId}
                   communitiesList={data.communitiesList}
+                  loading={loading}
+                  rebuild={data.rebuild}
+                  handleBuildCommunities={data.handleBuildCommunities}
                 />
               )}
 
@@ -351,6 +396,7 @@ export default function Dashboard() {
                   flushProject={proj.flushProject}
                   deleteProject={proj.deleteProject}
                   showNotice={showNotice}
+                  loadFailed={proj.listState === "failed"}
                 />
               )}
             </div>

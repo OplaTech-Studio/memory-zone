@@ -1,8 +1,10 @@
 "use client";
 
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Box, Info, Loader2, Maximize2, Minimize2, Scan, Search, Square, Waypoints, X } from "lucide-react";
+import { ArrowRight, Loader2, Maximize2, Minimize2, Scan, Search, X } from "lucide-react";
 
+import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
+import { endedAt, type FactEnd } from "@/lib/factDates";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
 // Both renderers come from the same family (force-graph / 3d-force-graph), so data shape,
@@ -15,8 +17,10 @@ interface GraphViewProps {
   graphMode: "2d" | "3d";
   setGraphMode: (mode: "2d" | "3d") => void;
   entities: MemoryEntity[];
-  edges: MemoryFact[];
+  edges: (MemoryFact & FactEnd)[];
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
+  loading?: boolean;
+  failed?: boolean;
   /** Rendered floating at the bottom-left of the canvas (the KPI chips). */
   children?: React.ReactNode;
 }
@@ -38,6 +42,7 @@ interface GLink {
   target: string | GNode;
   label: string;
   fact: string;
+  ended: boolean;
 }
 /** The handful of imperative methods used, common to both renderers. */
 interface GraphHandle {
@@ -67,7 +72,7 @@ const esc = (s: string) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!,
   );
 
-function buildGraph(entities: MemoryEntity[], edges: MemoryFact[]) {
+function buildGraph(entities: MemoryEntity[], edges: (MemoryFact & FactEnd)[]) {
   // d3-force resolves every link against the node set and *throws* "node not found" on a miss
   // — on the simulation's first tick, asynchronously, where no try/catch sees it. The loop then
   // dies with every node at the origin (a 505-node project rendered as one sphere). The server
@@ -77,7 +82,7 @@ function buildGraph(entities: MemoryEntity[], edges: MemoryFact[]) {
   const usable = edges.filter((e) => known.has(e.source_node_uuid) && known.has(e.target_node_uuid));
   if (usable.length !== edges.length) {
     console.warn(
-      `[GraphView] ${edges.length - usable.length} of ${edges.length} relations reference ` +
+      `[GraphView] ${edges.length - usable.length} of ${edges.length} facts name ` +
         "an entity that was not returned, and cannot be drawn. The graph shown is incomplete.",
     );
   }
@@ -119,6 +124,7 @@ function buildGraph(entities: MemoryEntity[], edges: MemoryFact[]) {
     target: e.target_node_uuid,
     label: e.name,
     fact: e.fact || "",
+    ended: endedAt(e) !== null,
   }));
   return { data: { nodes, links }, neighbors, usable };
 }
@@ -146,6 +152,8 @@ export default function GraphView({
   entities,
   edges,
   handleFetchLineage,
+  loading,
+  failed,
   children,
 }: GraphViewProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -226,7 +234,8 @@ export default function GraphView({
   );
   const linkLabel = useCallback(
     (l: GLink) =>
-      `<div style="font-weight:600;color:#c4b5fd;margin-bottom:2px">${esc(l.label)}</div><div>${esc(l.fact)}</div>`,
+      `<div style="color:#e9ebf1;margin-bottom:2px">${esc(l.fact)}</div>` +
+      `<div>${esc(l.label)}${l.ended ? " · no longer true" : ""}</div>`,
     [],
   );
   const linkColor = useCallback(
@@ -261,7 +270,8 @@ export default function GraphView({
         ctx.strokeStyle = "#ffffff";
         ctx.stroke();
       }
-      const showLabel = (lit ? lit.has(n.id) : false) || scale > 1.6 || (n.degree >= 6 && scale > 0.7);
+      const showLabel =
+        (lit ? lit.has(n.id) : data.nodes.length <= 60) || scale > 1.6 || (n.degree >= 6 && scale > 0.7);
       if (showLabel) {
         const fs = Math.max(11 / scale, 1.5);
         ctx.font = `${n.id === focusId ? 600 : 500} ${fs}px ui-sans-serif, system-ui, sans-serif`;
@@ -273,7 +283,7 @@ export default function GraphView({
       }
       ctx.globalAlpha = 1;
     },
-    [lit, selectedId, hoverId, focusId],
+    [data, lit, selectedId, hoverId, focusId],
   );
 
   const matches = useMemo(() => {
@@ -317,15 +327,8 @@ export default function GraphView({
 
   if (entities.length === 0) {
     return (
-      <div className="h-full flex flex-col items-center justify-center text-center p-8 app-backdrop">
-        <div className="relative mb-5">
-          <div className="absolute inset-0 bg-accent/30 blur-2xl rounded-full" />
-          <Waypoints className="relative w-12 h-12 text-accent-soft" />
-        </div>
-        <h4 className="font-semibold text-ink mb-1">The graph is empty</h4>
-        <p className="text-sm text-muted max-w-sm">
-          Connect an agent or MCP client to this project and memories will appear here as they are extracted.
-        </p>
+      <div className="h-full flex items-center justify-center app-backdrop">
+        <NothingToShow what="facts" loading={loading} failed={failed} />
       </div>
     );
   }
@@ -337,7 +340,7 @@ export default function GraphView({
           <Suspense
             fallback={
               <div className="h-full flex items-center justify-center gap-2 text-sm text-muted">
-                <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none text-ink" /> Loading {graphMode.toUpperCase()} renderer…
+                <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin motion-reduce:animate-none text-ink" /> Loading the graph…
               </div>
             }
           >
@@ -364,8 +367,8 @@ export default function GraphView({
         )}
       </div>
 
-      {/* Find a node */}
-      <div className="absolute top-4 left-4 w-72 z-10">
+      {/* Find an entity */}
+      <div className="absolute top-4 left-4 w-72 max-w-[calc(100%-13rem)] z-10">
         <div className="relative glass rounded-lg">
           <Search aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted pointer-events-none" />
           <input
@@ -379,7 +382,7 @@ export default function GraphView({
               }
               if (e.key === "Escape") setQuery("");
             }}
-            placeholder={`Find among ${data.nodes.length.toLocaleString()} entities…`}
+            placeholder="Find an entity…"
             className="w-full bg-transparent pl-9 pr-3 py-2 text-xs text-ink rounded-lg"
           />
         </div>
@@ -397,7 +400,7 @@ export default function GraphView({
               >
                 <span aria-hidden="true" className="size-2 rounded-full shrink-0" style={{ background: n.color }} />
                 <span className="truncate flex-1">{n.name}</span>
-                <span className="text-[10px] text-muted tabular-nums">{n.degree}</span>
+                <span className="text-[11px] text-muted tabular-nums shrink-0">{n.degree} connected</span>
               </button>
             ))}
           </div>
@@ -405,18 +408,20 @@ export default function GraphView({
       </div>
 
       {/* Renderer controls */}
-      <div className="absolute top-4 z-10 flex items-center gap-1.5 transition-[right] duration-150" style={{ right: selected ? 352 : 16 }}>
+      <div
+        className={`absolute top-4 right-4 z-10 flex items-center gap-1.5 transition-[right] duration-150 ${selected ? "sm:right-[352px]" : ""}`}
+      >
         <div className="glass rounded-lg p-0.5 flex">
           {(["2d", "3d"] as const).map((m) => (
             <button
               key={m}
               type="button"
               onClick={() => setGraphMode(m)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              aria-pressed={graphMode === m}
+              className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 graphMode === m ? "bg-ink text-canvas" : "text-muted hover:text-ink"
               }`}
             >
-              {m === "2d" ? <Square className="w-3 h-3" /> : <Box className="w-3 h-3" />}
               {m.toUpperCase()}
             </button>
           ))}
@@ -425,8 +430,8 @@ export default function GraphView({
           type="button"
           onClick={() => fgRef.current?.zoomToFit(500, 60)}
           className="glass size-8 rounded-lg flex items-center justify-center text-muted hover:text-ink transition-colors cursor-pointer"
-          title="Fit to view"
-          aria-label="Fit graph to view"
+          title="Show the whole graph"
+          aria-label="Show the whole graph"
         >
           <Scan className="w-3.5 h-3.5" />
         </button>
@@ -434,28 +439,36 @@ export default function GraphView({
           type="button"
           onClick={toggleFullscreen}
           className="glass size-8 rounded-lg flex items-center justify-center text-muted hover:text-ink transition-colors cursor-pointer"
-          title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-          aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+          title={isFullscreen ? "Leave full screen" : "Full screen"}
+          aria-label={isFullscreen ? "Leave full screen" : "Full screen"}
         >
           {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
         </button>
       </div>
 
       {/* Bottom-left HUD */}
-      <div className="absolute bottom-4 left-4 z-10 flex flex-col gap-2 pointer-events-none [&>*]:pointer-events-auto" style={{ right: selected ? 352 : 16 }}>
+      <div
+        className={`absolute bottom-4 inset-x-4 z-10 flex flex-col gap-2 pointer-events-none [&>*]:pointer-events-auto ${selected ? "max-sm:hidden sm:right-[352px]" : ""}`}
+      >
         {children}
         <p className="text-[11px] text-muted">
-          {data.nodes.length.toLocaleString()} entities · {data.links.length.toLocaleString()} relations
+          {data.nodes.length.toLocaleString("en")} entities and {data.links.length.toLocaleString("en")} facts are drawn.
+          Click an entity to read its facts, scroll to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
           {usable.length !== edges.length && (
-            <span className="text-amber-400"> · {edges.length - usable.length} relations reference missing entities</span>
+            <span className="text-amber-400">
+              {" "}
+              {edges.length - usable.length} more cannot be drawn, because an entity they name is missing.
+            </span>
           )}
-          <span className="text-faint"> · scroll to zoom · drag to {graphMode === "3d" ? "orbit" : "pan"} · click a node</span>
         </p>
       </div>
 
       {/* Inspector */}
       {selected && (
-        <aside className="absolute top-4 right-4 bottom-4 w-80 z-20 glass rounded-xl flex flex-col animate-slide-left motion-reduce:animate-none overflow-hidden">
+        <aside
+          aria-label={`Facts about ${selected.name}`}
+          className="absolute inset-x-4 bottom-4 max-h-[45%] sm:left-auto sm:top-4 sm:w-80 sm:max-h-none z-20 glass rounded-xl flex flex-col animate-slide-left motion-reduce:animate-none overflow-hidden"
+        >
           <div className="p-4 border-b border-line">
             <div className="flex items-start gap-2.5">
               <span
@@ -465,22 +478,15 @@ export default function GraphView({
               />
               <div className="flex-1 min-w-0">
                 <h3 className="text-sm font-semibold text-ink leading-snug break-words">{selected.name}</h3>
-                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                  {selected.labels.map((l) => (
-                    <span key={l} className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-panel-3 border border-line text-ink-2">
-                      {l}
-                    </span>
-                  ))}
-                  <span className="text-[11px] text-muted">
-                    {selected.degree} connection{selected.degree === 1 ? "" : "s"}
-                  </span>
-                </div>
+                {selected.labels.length > 0 && (
+                  <p className="mt-0.5 text-xs text-muted">{selected.labels.join(", ")}</p>
+                )}
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedId(null)}
                 className="p-1 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer"
-                aria-label="Close inspector"
+                aria-label="Close"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -489,39 +495,44 @@ export default function GraphView({
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-2">
-            <h4 className="px-1 text-xs font-medium text-muted">
-              Relations ({selectedFacts.length})
+            <h4 className="px-1 text-xs text-muted">
+              {selectedFacts.length === 0
+                ? "No facts about it are drawn here."
+                : `${selectedFacts.length} ${selectedFacts.length === 1 ? "fact" : "facts"} about it`}
             </h4>
             {selectedFacts.map((f) => {
               const outgoing = f.source_node_uuid === selected.id;
               const otherId = outgoing ? f.target_node_uuid : f.source_node_uuid;
-              const other = nodeById.get(otherId);
               return (
-                <div key={f.uuid} className="rounded-lg bg-panel-2 border border-line p-3 hover:border-line-strong transition-colors">
-                  <div className="flex items-center gap-1.5 text-[11px] mb-1.5">
-                    {!outgoing && <ArrowRight className="w-3 h-3 text-muted rotate-180 shrink-0" />}
-                    <span className="font-mono font-medium text-ink truncate">{f.name}</span>
-                    {outgoing && <ArrowRight className="w-3 h-3 text-muted shrink-0" />}
+                <div key={f.uuid} className="rounded-lg bg-panel-2 border border-line p-3 space-y-1.5">
+                  <p className={`text-sm leading-relaxed break-words ${endedAt(f) ? "text-muted" : "text-ink"}`}>
+                    {f.fact}
+                  </p>
+                  <NoLongerTrue fact={f} />
+                  <div className="flex items-center gap-1.5 text-xs text-muted">
+                    <span className="text-[11px] truncate">{f.name}</span>
+                    <ArrowRight
+                      aria-label={outgoing ? "to" : "from"}
+                      className={`w-3 h-3 shrink-0 ${outgoing ? "" : "rotate-180"}`}
+                    />
                     <button
                       type="button"
                       onClick={() => focusNode(otherId)}
-                      className="font-medium text-ink-2 hover:text-ink truncate hover:underline cursor-pointer"
+                      className="text-ink-2 hover:text-ink truncate hover:underline underline-offset-2 cursor-pointer"
                     >
-                      {other?.name ?? "?"}
+                      {nodeById.get(otherId)!.name}
                     </button>
                   </div>
-                  <p className="text-xs text-ink-2 leading-relaxed">{f.fact}</p>
                   <button
                     type="button"
                     onClick={() => handleFetchLineage(f.uuid)}
-                    className="mt-2 flex items-center gap-1 text-[11px] font-medium text-muted hover:text-ink transition-colors cursor-pointer"
+                    className="text-xs text-ink-2 hover:text-ink underline underline-offset-2 decoration-line-strong cursor-pointer"
                   >
-                    <Info className="w-3 h-3" /> Source lineage
+                    Where this comes from
                   </button>
                 </div>
               );
             })}
-            {selectedFacts.length === 0 && <p className="px-1 text-xs text-muted">No relations.</p>}
           </div>
         </aside>
       )}

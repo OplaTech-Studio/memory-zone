@@ -1,8 +1,8 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { API_BASE } from "@/lib/api";
-import type { MemoryEntity } from "@/types";
+import { API_BASE, NO_CONNECTION } from "@/lib/api";
+import type { MemoryEntity, MemoryFact } from "@/types";
 
 export interface ContextBudget {
   max_tokens: number | null;
@@ -21,6 +21,8 @@ export function useSearch(
 ) {
   const [globalSearchQuery, setGlobalSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<string[]>([]);
+  const [foundFacts, setFoundFacts] = useState<MemoryFact[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [showSearchResults, setShowSearchResults] = useState(false);
   const [searching, setSearching] = useState(false);
   const [searchType, setSearchType] = useState<"edges" | "hybrid" | "context">("edges");
@@ -46,6 +48,8 @@ export function useSearch(
     setSearching(true);
     setShowSearchResults(true);
     setSearchResults([]);
+    setFoundFacts([]);
+    setSearchError(null);
     setHybridResults(null);
     setContextBlock("");
     setContextBudget(null);
@@ -91,12 +95,13 @@ export function useSearch(
           });
         } else {
           setSearchResults(data.context || []);
+          setFoundFacts(data.raw_edges || []);
         }
       } else {
-        setSearchResults(["Search failed. Invalid active dashboard API Key."]);
+        setSearchError("Could not search the memory of this project. Try again in a moment.");
       }
     } catch {
-      setSearchResults(["Network error connecting to the memory search endpoint."]);
+      setSearchError(NO_CONNECTION);
     } finally {
       setSearching(false);
     }
@@ -106,6 +111,8 @@ export function useSearch(
     globalSearchQuery,
     setGlobalSearchQuery,
     searchResults,
+    foundFacts,
+    searchError,
     showSearchResults,
     setShowSearchResults,
     searching,

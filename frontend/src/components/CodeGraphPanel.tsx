@@ -9,143 +9,71 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
 } from "react";
-import {
-  AlertCircle,
-  ArrowLeft,
-  ArrowRight,
-  Crosshair,
-  GitFork,
-  History,
-  Loader2,
-  Maximize2,
-  Minimize2,
-  Search,
-  X,
-} from "lucide-react";
+import { AlertCircle, Crosshair, Loader2, Maximize2, Minimize2, X } from "lucide-react";
 
 import { jwtFetch } from "@/lib/api";
+import { cleanPathPrefix } from "@/lib/codeFolderFilter";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 import { isAbortError, latestRequest } from "@/lib/latestRequest";
 
 const ForceGraph2D = lazy(() => import("react-force-graph-2d"));
 
-type GraphMode = "files" | "symbols";
+/** How many files or symbols are asked for. That some may be missing is said under the graph. */
+const NODE_LIMIT = 220;
+/** How many callers, callees and implementations the server returns at most. */
+const NEIGHBOR_LIMIT = 25;
+const DEFINITION_LIMIT = 4;
+const NODE_SIZE = 4;
 
-interface RawGraphNode {
+type GraphMode = "files" | "symbols";
+type LinkKind = "imports" | "calls" | "implements";
+
+interface GraphNode {
   id: string;
   label: string;
   rel_path: string;
-  language?: string;
   symbol_name: string;
   symbol_kind: string;
-  signature: string;
   start_line: number;
-}
-
-interface RawGraphLink {
-  source: string;
-  target: string;
-  kind: "imports" | "calls" | "implements";
-  label: string;
-  weight: number;
-}
-
-interface CheckoutGraphResponse {
-  repo_key: string;
-  tree_id: string;
-  mode: GraphMode;
-  nodes: RawGraphNode[];
-  links: RawGraphLink[];
-  counts: {
-    node_count: number;
-    edge_count: number;
-  };
-}
-
-interface SimNode extends RawGraphNode {
-  degree: number;
-  color: string;
-  val: number;
+  val?: number;
   x?: number;
   y?: number;
 }
 
-interface SimLink {
-  source: string | SimNode;
-  target: string | SimNode;
-  kind: "imports" | "calls" | "implements";
-  label: string;
+interface GraphLink {
+  // force-graph replaces the ids with the nodes themselves.
+  source: string | GraphNode;
+  target: string | GraphNode;
+  kind: LinkKind;
   weight: number;
 }
 
-interface InspectDefinition {
-  chunk_id: string;
+interface CodeRef {
   rel_path: string;
-  language: string;
-  symbol_name: string;
-  symbol_kind: string;
-  receiver: string;
-  signature: string;
-  start_line: number;
-  end_line: number;
-  content: string;
+  symbol_name?: string;
+  called_symbol?: string;
+  start_line?: number;
 }
 
-interface InspectNeighbor {
-  rel_path: string;
-  symbol_name: string;
-  symbol_kind: string;
-  receiver: string;
-  signature: string;
-  start_line: number;
-  end_line: number;
-  called_symbol: string;
-}
-
-interface RelatedMemoryFact {
-  uuid: string;
-  name: string;
-  fact: string;
-  source: string;
-  target: string;
-  valid_at: string | null;
-  invalid_at: string | null;
-  expired_at: string | null;
-  active: boolean;
-}
-
-interface InspectImplNeighbor {
-  rel_path: string;
-  symbol_name: string;
-  symbol_kind: string;
-  signature: string;
-  start_line: number;
-  end_line: number;
-}
-
-interface InspectResponse {
-  repo_key: string;
-  tree_id: string;
+interface Inspection {
   query: string;
-  definitions: InspectDefinition[];
-  callers: InspectNeighbor[];
-  callees: InspectNeighbor[];
-  implements?: InspectImplNeighbor[];
-  implemented_by?: InspectImplNeighbor[];
+  definitions: {
+    chunk_id: string;
+    rel_path: string;
+    signature: string;
+    start_line: number;
+    end_line: number;
+    content: string;
+  }[];
+  callers: CodeRef[];
+  callees: CodeRef[];
+  implements: CodeRef[];
+  implemented_by: CodeRef[];
   imports: string[];
   imported_by: string[];
-  related_facts: RelatedMemoryFact[];
-}
-
-interface ForceGraphRef {
-  zoomToFit: (ms?: number, padding?: number) => void;
-}
-
-interface CodeGraphPanelProps {
-  token: string | null;
-  repoKey: string;
-  treeId: string;
+  related_facts: { uuid: string; fact: string; active: boolean }[];
 }
 
 const KIND_COLOR: Record<string, string> = {
@@ -158,70 +86,172 @@ const KIND_COLOR: Record<string, string> = {
   type: "#a1a1aa",
   enum: "#f59e0b",
 };
+const nodeColor = (kind: string) => KIND_COLOR[kind] ?? "#e4e4e7";
+
+const LINK_COLOR: Record<LinkKind, string> = {
+  imports: "rgba(161, 161, 170, 0.35)",
+  calls: "rgba(34, 211, 238, 0.42)",
+  implements: "rgba(52, 211, 153, 0.48)",
+};
 
 const esc = (s: string) =>
-  String(s).replace(
+  s.replace(
     /[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
   );
 
-function SnippetBlock({
+/** Calls the code API. The message of what it throws says what failed and what to do now. */
+export async function codeRequest<T>(
+  token: string | null,
+  path: string,
+  what: string,
+  { body, ...init }: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+): Promise<T> {
+  let res: Response;
+  try {
+    res = await jwtFetch(
+      path,
+      token,
+      body === undefined
+        ? init
+        : {
+            ...init,
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+    );
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    throw new Error("Could not reach the server. Check your connection and try again.");
+  }
+  if (res.ok) return res.json();
+  // A 4xx names what is wrong with the request; a 5xx only says "internal error".
+  const detail = res.status < 500 ? (await res.json().catch(() => null))?.detail : null;
+  throw new Error(
+    `Could not ${what}. ${typeof detail === "string" ? detail : "Try again in a moment."}`,
+  );
+}
+
+export function ErrorNote({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-2 text-xs bg-red-500/10 border border-red-500/25 text-red-400 rounded-lg px-3 py-2"
+    >
+      <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 break-words">{children}</span>
+    </div>
+  );
+}
+
+export function CodeSnippet({
   content,
-  pathOrLang,
+  path,
   startLine,
 }: {
   content: string;
-  pathOrLang: string;
+  path: string;
   startLine: number;
 }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const maxDigits = String(startLine + lines.length - 1).length;
   return (
-    <pre className="py-2.5 bg-canvas text-[11px] leading-[1.55] font-mono overflow-x-auto max-h-56 border border-line rounded-lg">
+    <pre className="py-2.5 bg-canvas text-[11px] leading-[1.6] font-mono overflow-x-auto max-h-72">
       <code>
-        {lines.map((line, i) => {
-          const tokens = tokenizeCodeLine(line, pathOrLang);
-          return (
-            <div key={i} className="flex px-3 hover:bg-panel-2/40">
-              <span
-                aria-hidden="true"
-                className="select-none text-faint text-right pr-3 shrink-0 tabular-nums"
-                style={{ minWidth: `${maxDigits + 2}ch` }}
-              >
-                {startLine + i}
-              </span>
-              <span className="whitespace-pre">
-                {tokens.length === 0
-                  ? "\u00a0"
-                  : tokens.map((tok, ti) => (
-                      <span key={ti} className={TOKEN_CLASS[tok.kind]}>
-                        {tok.text}
-                      </span>
-                    ))}
-              </span>
-            </div>
-          );
-        })}
+        {lines.map((line, i) => (
+          <div key={i} className="flex px-3 hover:bg-panel-2/40">
+            <span
+              aria-hidden="true"
+              className="select-none text-faint text-right pr-3 shrink-0 tabular-nums"
+              style={{ minWidth: `${maxDigits + 2}ch` }}
+            >
+              {startLine + i}
+            </span>
+            <span className="whitespace-pre">
+              {line === ""
+                ? "\u00a0"
+                : tokenizeCodeLine(line, path).map((tok, ti) => (
+                    <span key={ti} className={TOKEN_CLASS[tok.kind]}>
+                      {tok.text}
+                    </span>
+                  ))}
+            </span>
+          </div>
+        ))}
       </code>
     </pre>
   );
 }
 
-export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPanelProps) {
+function Refs({
+  title,
+  items,
+  limit,
+  onOpen,
+}: {
+  title: string;
+  items: CodeRef[];
+  limit?: number;
+  onOpen: (name: string) => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <section>
+      <h4 className="text-[11px] font-medium text-muted mb-1">
+        {title} ({items.length === limit ? `first ${limit}` : items.length})
+      </h4>
+      <ul className="space-y-1">
+        {items.map((r, i) => {
+          const name = r.symbol_name || r.called_symbol;
+          const place = r.start_line ? `${r.rel_path}:${r.start_line}` : r.rel_path;
+          return (
+            <li key={i}>
+              <button
+                type="button"
+                onClick={() => onOpen(r.symbol_name || r.rel_path)}
+                className="w-full text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer wrap-anywhere"
+              >
+                {name ? (
+                  <>
+                    {name} <span className="text-muted">{place}</span>
+                  </>
+                ) : (
+                  place
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export default function CodeGraphPanel({
+  token,
+  repoKey,
+  treeId,
+}: {
+  token: string | null;
+  repoKey: string;
+  treeId: string;
+}) {
   const [mode, setMode] = useState<GraphMode>("files");
-  const [prefixInput, setPrefixInput] = useState("");
-  const [appliedPrefix, setAppliedPrefix] = useState("");
-  const [graphResp, setGraphResp] = useState<CheckoutGraphResponse | null>(null);
-  const [loadingGraph, setLoadingGraph] = useState(false);
+  const [folderInput, setFolderInput] = useState("");
+  const [folder, setFolder] = useState("");
+  const [graph, setGraph] = useState<{ nodes: GraphNode[]; links: GraphLink[] } | null>(null);
+  const [loadingGraph, setLoadingGraph] = useState(true);
   const [graphError, setGraphError] = useState<string | null>(null);
 
   const [inspectInput, setInspectInput] = useState("");
-  const [inspectData, setInspectData] = useState<InspectResponse | null>(null);
-  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspection, setInspection] = useState<Inspection | null>(null);
+  const [inspecting, setInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const fgRef = useRef<ForceGraphRef | undefined>(undefined);
+  const inspectorRef = useRef<HTMLElement | null>(null);
+  const fgRef = useRef<{ zoomToFit: (ms?: number, padding?: number) => void } | undefined>(undefined);
   const [canvasSize, setCanvasSize] = useState({ width: 640, height: 560 });
   const [expanded, setExpanded] = useState(false);
   // One in-flight request per kind: a newer click aborts the older one (lib/latestRequest.ts).
@@ -232,29 +262,26 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
   const fitPending = useRef(false);
 
   useEffect(() => {
-    const graph = graphReq.current;
     const inspect = inspectReq.current;
-    return () => {
-      graph.cancel();
-      inspect.cancel();
-    };
+    return () => inspect.cancel();
   }, []);
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const obs = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const w = Math.floor(rect.width);
-      const h = Math.floor(rect.height);
-      if (w > 120 && h > 120) {
-        setCanvasSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
-      }
+    if (!el) return;
+    const obs = new ResizeObserver(([entry]) => {
+      const width = Math.floor(entry.contentRect.width);
+      const height = Math.floor(entry.contentRect.height);
+      if (width > 120 && height > 120) setCanvasSize({ width, height });
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, [expanded]);
+  }, []);
+
+  // The canvas keeps its old centre when it gets narrower, which leaves the graph outside of it.
+  useEffect(() => {
+    fgRef.current?.zoomToFit(300, 36);
+  }, [canvasSize]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -265,118 +292,89 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [expanded]);
 
-  const loadGraph = useCallback(
-    async (nextMode: GraphMode, nextPrefix: string) => {
-      if (!token) return;
-      const signal = graphReq.current.start();
-      setLoadingGraph(true);
-      setGraphError(null);
-      try {
-        const params = new URLSearchParams({ mode: nextMode, limit: "220" });
-        if (nextPrefix.trim()) params.set("path_prefix", nextPrefix.trim());
-        const res = await jwtFetch(
-          `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/graph?${params}`,
-          token,
-          { signal },
-        );
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          if (!signal.aborted) setGraphError(body.detail || `Failed to load code graph (${res.status}).`);
-          return;
-        }
-        const data: CheckoutGraphResponse = await res.json();
-        if (signal.aborted) return;
-        fitPending.current = true;
-        setGraphResp(data);
-      } catch (err) {
-        if (!isAbortError(err) && !signal.aborted) setGraphError("Could not load checkout code graph.");
-      } finally {
-        if (!signal.aborted) setLoadingGraph(false);
-      }
-    },
-    [token, repoKey, treeId],
-  );
+  // Below 1280 px the details open under the graph, out of sight of the click that asked for them.
+  useEffect(() => {
+    if (inspection || inspectError) inspectorRef.current?.scrollIntoView({ block: "nearest" });
+  }, [inspection, inspectError]);
+
+  const loadGraph = useCallback(async () => {
+    const signal = graphReq.current.start();
+    setLoadingGraph(true);
+    setGraphError(null);
+    try {
+      const params = new URLSearchParams({ mode, limit: String(NODE_LIMIT), path_prefix: folder });
+      const next = await codeRequest<{ nodes: GraphNode[]; links: GraphLink[] }>(
+        token,
+        `/code/${encodeURIComponent(repoKey)}/${encodeURIComponent(treeId)}/graph?${params}`,
+        "load the graph",
+        { signal },
+      );
+      if (signal.aborted) return;
+      fitPending.current = true;
+      setGraph(next);
+    } catch (err) {
+      if (signal.aborted) return;
+      setGraph(null);
+      setGraphError((err as Error).message);
+    }
+    setLoadingGraph(false);
+  }, [token, repoKey, treeId, mode, folder]);
 
   useEffect(() => {
-    let active = true;
-    const timer = window.setTimeout(() => {
-      if (active) void loadGraph(mode, appliedPrefix);
-    }, 0);
+    const request = graphReq.current;
+    const timer = window.setTimeout(() => void loadGraph(), 0);
     return () => {
-      active = false;
       window.clearTimeout(timer);
+      request.cancel();
     };
-  }, [mode, appliedPrefix, loadGraph]);
+  }, [loadGraph]);
 
-  const runInspect = useCallback(
-    async (symbolOrPath: string) => {
-      const clean = symbolOrPath.trim();
-      if (!token || !clean) return;
-      const signal = inspectReq.current.start();
-      setInspectInput(clean);
-      setInspectLoading(true);
-      setInspectError(null);
-      try {
-        const res = await jwtFetch("/code/inspect", token, {
-          signal,
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            repo_key: repoKey,
-            tree_id: treeId,
-            symbol: clean,
-            include_memory: true,
-            limit: 4,
-          }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          if (!signal.aborted) setInspectError(body.detail || `Inspect failed (${res.status}).`);
-          return;
-        }
-        const data: InspectResponse = await res.json();
-        if (!signal.aborted) setInspectData(data);
-      } catch (err) {
-        if (!isAbortError(err) && !signal.aborted) setInspectError("Could not inspect symbol.");
-      } finally {
-        if (!signal.aborted) setInspectLoading(false);
-      }
-    },
-    [token, repoKey, treeId],
-  );
+  const inspect = async (name: string) => {
+    const symbol = name.trim();
+    if (!symbol) return;
+    const signal = inspectReq.current.start();
+    setInspectInput(symbol);
+    setInspecting(true);
+    setInspectError(null);
+    try {
+      const next = await codeRequest<Inspection>(token, "/code/inspect", `look up "${symbol}"`, {
+        signal,
+        body: { repo_key: repoKey, tree_id: treeId, symbol, limit: DEFINITION_LIMIT },
+      });
+      if (signal.aborted) return;
+      setInspection(next);
+    } catch (err) {
+      if (signal.aborted) return;
+      setInspection(null);
+      setInspectError((err as Error).message);
+    }
+    setInspecting(false);
+  };
+
+  const closeInspector = () => {
+    // Without the cancel, a response still in flight would open it again.
+    inspectReq.current.cancel();
+    setInspecting(false);
+    setInspection(null);
+    setInspectError(null);
+  };
 
   const simData = useMemo(() => {
-    if (!graphResp) return { nodes: [] as SimNode[], links: [] as SimLink[] };
-    const known = new Set(graphResp.nodes.map((n) => n.id));
-    const usable = graphResp.links.filter((l) => known.has(l.source) && known.has(l.target));
-    const deg = new Map<string, number>();
-    for (const n of graphResp.nodes) deg.set(n.id, 0);
-    for (const l of usable) {
-      deg.set(l.source, (deg.get(l.source) ?? 0) + 1);
-      deg.set(l.target, (deg.get(l.target) ?? 0) + 1);
+    const nodes = new Map(graph?.nodes.map((n) => [n.id, { ...n, val: 0 }]));
+    const links = (graph?.links ?? [])
+      .filter((l) => nodes.has(l.source as string) && nodes.has(l.target as string))
+      .map((l) => ({ ...l }));
+    for (const l of links) {
+      nodes.get(l.source as string)!.val++;
+      nodes.get(l.target as string)!.val++;
     }
-    const nodes: SimNode[] = graphResp.nodes.map((n) => {
-      const d = deg.get(n.id) ?? 0;
-      return {
-        ...n,
-        degree: d,
-        color: KIND_COLOR[n.symbol_kind] ?? "#e4e4e7",
-        val: Math.max(1.5, Math.min(8, 1.5 + Math.sqrt(d) * 1.4)),
-      };
-    });
-    const links: SimLink[] = usable.map((l) => ({ ...l }));
-    return { nodes, links };
-  }, [graphResp]);
+    for (const n of nodes.values()) n.val = Math.min(8, 1.5 + Math.sqrt(n.val) * 1.4);
+    return { nodes: [...nodes.values()], links };
+  }, [graph]);
 
-  const handlePrefixSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    setAppliedPrefix(prefixInput.trim());
-  };
-
-  const handleInspectSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (inspectInput.trim()) void runInspect(inspectInput);
-  };
+  const nodeKinds = [...new Set(simData.nodes.map((n) => n.symbol_kind))];
+  const linkKinds = [...new Set(simData.links.map((l) => l.kind))];
+  const inspectorOpen = inspection !== null || inspectError !== null;
 
   return (
     <>
@@ -385,28 +383,29 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
           type="button"
           className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm cursor-default"
           onClick={() => setExpanded(false)}
-          aria-label="Exit fullscreen graph"
+          aria-label="Exit full screen"
         />
       )}
       <div
         className={
           expanded
-            ? "fixed inset-4 z-50 bg-panel border border-line rounded-2xl shadow-2xl p-5 flex flex-col gap-3.5 overflow-hidden"
-            : "p-5 space-y-4"
+            ? "fixed inset-2 sm:inset-4 z-50 bg-panel border border-line rounded-2xl shadow-2xl p-4 sm:p-5 flex flex-col gap-3 overflow-y-auto"
+            : "p-4 sm:p-5 space-y-3"
         }
       >
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex bg-panel-2 border border-line rounded-lg p-0.5">
             {(
               [
-                ["files", "File dependencies"],
-                ["symbols", "Symbol call graph"],
+                ["files", "Files", "Which file imports or calls which"],
+                ["symbols", "Symbols", "Which function calls which, and which type implements what"],
               ] as const
-            ).map(([key, label]) => (
+            ).map(([key, label, title]) => (
               <button
                 key={key}
                 type="button"
+                title={title}
+                aria-pressed={mode === key}
                 onClick={() => setMode(key)}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                   mode === key ? "bg-ink text-canvas" : "text-muted hover:text-ink"
@@ -417,473 +416,293 @@ export default function CodeGraphPanel({ token, repoKey, treeId }: CodeGraphPane
             ))}
           </div>
 
-          <form onSubmit={handlePrefixSubmit} className="flex items-center gap-1.5">
-            <input
-              type="text"
-              aria-label="Filter code graph by path prefix"
-              value={prefixInput}
-              onChange={(e) => setPrefixInput(e.target.value)}
-              placeholder="Path prefix (e.g. internal/agent)"
-              className="h-8 w-52 bg-panel-2 border border-line rounded-lg px-2.5 text-xs font-mono text-ink focus:border-line-strong"
-            />
-            <button type="submit" className="btn-second h-8 px-2.5 text-xs cursor-pointer">
-              Filter
-            </button>
-          </form>
-        </div>
-
-        {graphResp && (
-          <div className="flex items-center gap-3 text-[11px] text-muted">
-            <span className="tabular-nums">
-              <strong className="text-ink font-semibold">{graphResp.counts.node_count}</strong> nodes{" "}
-              <span className="text-emerald-400/90">counted</span>
-            </span>
-            <span className="text-faint">/</span>
-            <span className="tabular-nums">
-              <strong className="text-ink font-semibold">{graphResp.counts.edge_count}</strong> edges{" "}
-              <span className="text-emerald-400/90">counted</span>
-            </span>
+          <div className="flex gap-2 ml-auto sm:ml-0 sm:order-last">
             <button
               type="button"
               onClick={() => fgRef.current?.zoomToFit(350, 36)}
-              title="Fit graph to view"
-              aria-label="Fit graph to view"
-              className="p-1.5 rounded-md bg-panel-2 border border-line text-muted hover:text-ink cursor-pointer"
+              title="Fit the graph to the view"
+              aria-label="Fit the graph to the view"
+              className="btn-second size-8 flex items-center justify-center cursor-pointer"
             >
               <Crosshair className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => {
-                setExpanded((v) => !v);
-                window.setTimeout(() => fgRef.current?.zoomToFit(300, 36), 180);
-              }}
-              title={expanded ? "Exit fullscreen (Esc)" : "Expand graph to fullscreen"}
-              aria-label={expanded ? "Exit fullscreen" : "Expand graph to fullscreen"}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-panel-2 border border-line text-muted hover:text-ink cursor-pointer"
+              onClick={() => setExpanded((v) => !v)}
+              title={expanded ? "Exit full screen (Esc)" : "Full screen"}
+              aria-label={expanded ? "Exit full screen" : "Full screen"}
+              className="btn-second size-8 flex items-center justify-center cursor-pointer"
             >
-              {expanded ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5" />
-                  <span>Exit</span>
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5" />
-                  <span>Expand</span>
-                </>
-              )}
+              {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
           </div>
-        )}
-      </div>
 
-      {/* Direct symbol/file inspector search bar */}
-      <form
-        onSubmit={handleInspectSubmit}
-        className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-2"
-      >
-        <div className="relative">
-          <Search
-            aria-hidden="true"
-            className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted pointer-events-none"
-          />
-          <input
-            type="search"
-            aria-label="Inspect symbol callers, callees, and related memory facts"
-            value={inspectInput}
-            onChange={(e) => setInspectInput(e.target.value)}
-            placeholder="Inspect symbol or file (click any graph node, or type e.g. sync_files)…"
-            className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs font-mono text-ink focus:border-line-strong"
-          />
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              setFolder(cleanPathPrefix(folderInput));
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <input
+              type="search"
+              aria-label="Show only this folder"
+              maxLength={1024}
+              value={folderInput}
+              onChange={(e) => {
+                setFolderInput(e.target.value);
+                if (!e.target.value) setFolder("");
+              }}
+              placeholder="Folder (optional)"
+              className="h-8 w-40 bg-panel-2 border border-line rounded-lg px-2.5 text-xs text-ink focus:border-line-strong"
+            />
+            <button type="submit" className="btn-second h-8 px-2.5 text-xs cursor-pointer">
+              Show
+            </button>
+          </form>
+
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              void inspect(inspectInput);
+            }}
+            className="flex items-center gap-1.5 flex-1 min-w-64"
+          >
+            <input
+              type="search"
+              aria-label="Look up a function, type or file"
+              maxLength={512}
+              value={inspectInput}
+              onChange={(e) => setInspectInput(e.target.value)}
+              placeholder="Function, type or file name"
+              className="h-8 flex-1 min-w-0 bg-panel-2 border border-line rounded-lg px-2.5 text-xs text-ink focus:border-line-strong"
+            />
+            <button
+              type="submit"
+              disabled={inspecting || !inspectInput.trim()}
+              className="btn-accent h-8 px-3 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+            >
+              {inspecting && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+              Look up
+            </button>
+          </form>
         </div>
-        <button
-          type="submit"
-          disabled={inspectLoading || !inspectInput.trim()}
-          className="btn-accent h-8 px-3.5 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
-        >
-          {inspectLoading ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <GitFork className="w-3.5 h-3.5" />
-          )}
-          <span>Inspect</span>
-        </button>
-      </form>
 
-      {graphError && (
         <div
-          role="alert"
-          className="flex items-start gap-2 text-xs bg-red-500/10 border border-red-500/25 text-red-400 rounded-lg px-3 py-2"
-        >
-          <AlertCircle className="w-4 h-4 shrink-0 mt-px" />
-          <span>{graphError}</span>
-        </div>
-      )}
-
-      <div
-        className={`grid grid-cols-1 ${
-          inspectData || inspectError
-            ? expanded
-              ? "lg:grid-cols-[minmax(0,1fr)_440px]"
-              : "xl:grid-cols-[minmax(0,1fr)_380px]"
-            : ""
-        } gap-4 ${expanded ? "flex-1 min-h-0 items-stretch" : "items-start"}`}
-      >
-        {/* 2D Force Graph Canvas */}
-        <div
-          ref={containerRef}
-          aria-busy={loadingGraph}
-          className={`relative bg-canvas border border-line rounded-xl overflow-hidden ${
-            expanded ? "h-full min-h-[420px]" : "min-h-[560px] h-[calc(100vh-310px)] max-h-[760px]"
+          className={`grid grid-cols-1 gap-4 ${inspectorOpen ? "xl:grid-cols-[minmax(0,1fr)_380px]" : ""} ${
+            expanded ? "flex-1 xl:min-h-0" : "items-start"
           }`}
         >
-          {loadingGraph && !graphResp ? (
-            <div className="h-full flex items-center justify-center gap-2 text-xs text-muted">
-              <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none text-ink" />
-              Building AST code graph…
-            </div>
-          ) : simData.nodes.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-xs text-muted px-6 text-center gap-1">
-              <span>No structural nodes matched in this checkout.</span>
-              <span className="text-[11px] text-faint">
-                Sync source files via kode CLI or index a local folder above to populate imports and call edges.
-              </span>
-            </div>
-          ) : (
-            <Suspense
-              fallback={
-                <div className="h-full flex items-center justify-center text-xs text-muted">
-                  Loading graph renderer…
-                </div>
-              }
-            >
-              <ForceGraph2D
-                ref={fgRef as never}
-                width={canvasSize.width}
-                height={canvasSize.height}
-                backgroundColor="#09090b"
-                graphData={simData}
-                nodeRelSize={4}
-                nodeColor={(n) => (n as SimNode).color}
-                nodeLabel={(n) => {
-                  const sn = n as SimNode;
-                  const meta = sn.symbol_name
-                    ? `${sn.symbol_kind} ${sn.symbol_name} (${sn.rel_path}:${sn.start_line})`
-                    : sn.rel_path;
-                  return `<div class="float-tooltip-kap"><div style="font-weight:600;color:#fafafa">${esc(sn.label)}</div><div style="font-family:monospace;font-size:11px;margin-top:2px">${esc(meta)}</div></div>`;
-                }}
-                linkColor={(l) => {
-                  const kind = (l as SimLink).kind;
-                  if (kind === "implements") return "rgba(52, 211, 153, 0.48)";
-                  if (kind === "calls") return "rgba(34, 211, 238, 0.42)";
-                  return "rgba(161, 161, 170, 0.35)";
-                }}
-                linkWidth={(l) => Math.min(3, 1 + Math.log2((l as SimLink).weight || 1))}
-                linkDirectionalArrowLength={4.5}
-                linkDirectionalArrowRelPos={1}
-                linkLabel={(l) => `<div class="float-tooltip-kap">${esc((l as SimLink).label)}</div>`}
-                onEngineStop={() => {
-                  if (!fitPending.current) return;
-                  fitPending.current = false;
-                  fgRef.current?.zoomToFit(400, 36);
-                }}
-                onNodeClick={(n) => {
-                  const sn = n as SimNode;
-                  void runInspect(sn.symbol_name || sn.rel_path);
-                }}
-                nodeCanvasObjectMode={() => "after"}
-                nodeCanvasObject={(n, ctx, globalScale) => {
-                  if (globalScale < 1.05) return;
-                  const sn = n as SimNode;
-                  if (sn.x === undefined || sn.y === undefined) return;
-                  // 11 px on screen at every zoom level; a floor in graph units grew without bound.
-                  const fontSize = 11 / globalScale;
-                  ctx.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-                  ctx.textAlign = "center";
-                  ctx.textBaseline = "top";
-                  ctx.fillStyle = "#c4c4cc";
-                  ctx.fillText(sn.label, sn.x, sn.y + 6);
-                }}
-              />
-            </Suspense>
-          )}
-
-          {/* A refetch keeps the current graph on screen, so say that a new one is coming. */}
-          {loadingGraph && graphResp && (
-            <div
-              role="status"
-              className="absolute left-1/2 top-3 -translate-x-1/2 px-3 py-1.5 rounded-full bg-panel/95 border border-line text-[11px] text-ink-2 flex items-center gap-1.5 pointer-events-none"
-            >
-              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-              Loading {mode === "files" ? "file dependencies" : "symbol call graph"}…
-            </div>
-          )}
-
-          {/* Subtle bottom-left legend */}
-          <div className="absolute left-3 bottom-3 px-2.5 py-1.5 rounded-lg bg-panel/90 border border-line text-[10px] font-mono text-muted flex items-center gap-3 pointer-events-none">
-            <span>IMPORTS (zinc)</span>
-            <span className="text-cyan-300">CALLS (cyan)</span>
-            <span className="text-emerald-400">IMPLEMENTS (emerald)</span>
-            <span>Click node to inspect</span>
-          </div>
-        </div>
-
-        {/* Symbol & Cross-Linked Memory Inspector */}
-        {(inspectData || inspectError) && (
-          <aside
-            className={`bg-panel-2/60 border border-line rounded-xl overflow-hidden flex flex-col ${
-              expanded ? "h-full min-h-0" : "min-h-[560px] max-h-[calc(100vh-310px)]"
+          <div
+            ref={containerRef}
+            aria-busy={loadingGraph}
+            className={`relative bg-canvas border border-line rounded-xl overflow-hidden ${
+              expanded ? "h-full min-h-[420px]" : "h-[calc(100vh-310px)] min-h-[420px] max-h-[760px]"
             }`}
           >
-            <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between gap-2 bg-panel">
-              <div className="min-w-0">
-                <span className="text-[11px] font-medium text-muted block">
-                  Symbol &amp; Memory Inspector
-                </span>
-                <span className="font-mono text-xs font-semibold text-ink truncate block">
-                  {inspectData?.query ?? inspectInput}
-                </span>
+            {simData.nodes.length > 0 ? (
+              <Suspense fallback={null}>
+                <ForceGraph2D
+                  ref={fgRef as never}
+                  width={canvasSize.width}
+                  height={canvasSize.height}
+                  backgroundColor="#09090b"
+                  graphData={simData}
+                  nodeRelSize={NODE_SIZE}
+                  nodeColor={(n) => nodeColor((n as GraphNode).symbol_kind)}
+                  nodeLabel={(n) => {
+                    const { symbol_name, symbol_kind, rel_path, start_line } = n as GraphNode;
+                    return symbol_name
+                      ? `<b>${esc(`${symbol_kind} ${symbol_name}`)}</b><br>${esc(`${rel_path}:${start_line}`)}`
+                      : esc(rel_path);
+                  }}
+                  linkColor={(l) => LINK_COLOR[(l as GraphLink).kind]}
+                  linkWidth={(l) => Math.min(3, 1 + Math.log2((l as GraphLink).weight || 1))}
+                  linkDirectionalArrowLength={4.5}
+                  linkDirectionalArrowRelPos={1}
+                  linkLabel={(l) => {
+                    const { source, target, kind, weight } = l as GraphLink;
+                    const times = weight > 1 ? ` (${weight} calls)` : "";
+                    return esc(`${(source as GraphNode).label} ${kind} ${(target as GraphNode).label}${times}`);
+                  }}
+                  onEngineStop={() => {
+                    if (!fitPending.current) return;
+                    fitPending.current = false;
+                    fgRef.current?.zoomToFit(400, 36);
+                  }}
+                  onNodeClick={(n) => {
+                    const { symbol_name, rel_path } = n as GraphNode;
+                    void inspect(symbol_name || rel_path);
+                  }}
+                  nodeCanvasObjectMode={() => "after"}
+                  nodeCanvasObject={(n, ctx, globalScale) => {
+                    if (globalScale < 1.05) return;
+                    const { x, y, val, label } = n as GraphNode;
+                    if (x === undefined || y === undefined) return;
+                    // 11 px on screen at every zoom level; a floor in graph units grew without bound.
+                    ctx.font = `${11 / globalScale}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "top";
+                    ctx.fillStyle = "#c4c4cc";
+                    ctx.fillText(label, x, y + Math.sqrt(val ?? 1) * NODE_SIZE + 3 / globalScale);
+                  }}
+                />
+              </Suspense>
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-muted px-6 text-center">
+                {graphError ? (
+                  <>
+                    <ErrorNote>{graphError}</ErrorNote>
+                    <button
+                      type="button"
+                      onClick={() => void loadGraph()}
+                      className="btn-second px-3 py-1.5 text-xs cursor-pointer"
+                    >
+                      Try again
+                    </button>
+                  </>
+                ) : loadingGraph ? null : folder ? (
+                  `Nothing in the folder "${folder}". Check its path, or empty the field to see everything.`
+                ) : (
+                  `This checkout has no ${mode === "files" ? "files" : "functions or types"} to draw.`
+                )}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  // Without the cancel, a response still in flight would reopen the inspector.
-                  inspectReq.current.cancel();
-                  setInspectLoading(false);
-                  setInspectData(null);
-                  setInspectError(null);
-                }}
-                aria-label="Close inspector"
-                className="p-1 text-muted hover:text-ink rounded cursor-pointer"
+            )}
+
+            {loadingGraph && (
+              <div
+                role="status"
+                className="absolute left-1/2 top-3 -translate-x-1/2 px-3 py-1.5 rounded-full bg-panel/95 border border-line text-[11px] text-ink-2 flex items-center gap-1.5 whitespace-nowrap pointer-events-none"
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                Loading the graph…
+              </div>
+            )}
 
-            <div className="p-3.5 space-y-3.5 overflow-y-auto text-xs">
-              {inspectError && (
-                <div className="text-red-400 bg-red-500/10 border border-red-500/25 rounded-lg px-2.5 py-2">
-                  {inspectError}
-                </div>
-              )}
+            {simData.nodes.length > 0 && (
+              <div className="absolute left-3 bottom-3 max-w-[calc(100%-1.5rem)] px-2.5 py-1.5 rounded-lg bg-panel/90 border border-line text-[11px] text-muted flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none">
+                {nodeKinds.length > 1 &&
+                  nodeKinds.map((kind) => (
+                    <span key={kind} className="flex items-center gap-1.5">
+                      <span className="size-2 rounded-full" style={{ background: nodeColor(kind) }} />
+                      {kind}
+                    </span>
+                  ))}
+                {linkKinds.map((kind) => (
+                  <span key={kind} className="flex items-center gap-1.5">
+                    <span className="w-4 h-0.5" style={{ background: LINK_COLOR[kind] }} />
+                    {kind}
+                  </span>
+                ))}
+                <span>Select a {mode === "files" ? "file" : "symbol"} for details</span>
+              </div>
+            )}
+          </div>
 
-              {inspectData && (
-                <>
-                  {/* Related Temporal Memory Facts (Query-time Cross-Link) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-muted">
-                      <span className="inline-flex items-center gap-1">
-                        <History className="w-3 h-3" aria-hidden="true" />
-                        Linked Memory Facts
-                      </span>
-                      <span className="tabular-nums">{inspectData.related_facts.length}</span>
-                    </div>
-                    {inspectData.related_facts.length === 0 ? (
-                      <p className="text-[11px] text-faint">
-                        No temporal memory facts mention this symbol or file yet.
+          {inspectorOpen && (
+            <aside
+              ref={inspectorRef}
+              aria-label="Details"
+              className={`bg-panel-2/60 border border-line rounded-xl overflow-hidden flex flex-col ${
+                expanded ? "max-xl:max-h-[420px] xl:min-h-0" : "max-h-[max(420px,calc(100vh-310px))]"
+              }`}
+            >
+              <div className="px-3.5 py-2 border-b border-line flex items-center justify-between gap-2 bg-panel">
+                <h3 className="min-w-0 font-mono text-xs font-semibold text-ink wrap-anywhere">
+                  {inspection?.query ?? inspectInput}
+                </h3>
+                <button
+                  type="button"
+                  onClick={closeInspector}
+                  aria-label="Close details"
+                  className="p-1.5 text-muted hover:text-ink rounded cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="p-3.5 space-y-3.5 overflow-y-auto text-xs">
+                {inspectError && <ErrorNote>{inspectError}</ErrorNote>}
+                {inspection && (
+                  <>
+                    {inspection.definitions.length === 0 && (
+                      <p className="text-muted leading-relaxed">
+                        No function, type or file in this checkout has this name. Check the spelling, or
+                        describe what it does under Search code.
                       </p>
-                    ) : (
-                      <ul className="space-y-1.5">
-                        {inspectData.related_facts.map((fact) => (
-                          <li
-                            key={fact.uuid}
-                            className="bg-panel border border-line rounded-lg px-2.5 py-2 space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                              <span
-                                className={
-                                  fact.active ? "text-emerald-400" : "text-amber-300"
-                                }
-                              >
-                                {fact.active ? "active" : "historical"}
-                              </span>
-                              <span className="text-faint truncate">{fact.name}</span>
-                            </div>
-                            <p className="text-[11px] text-ink-2 leading-relaxed">{fact.fact}</p>
-                          </li>
-                        ))}
-                      </ul>
                     )}
-                  </div>
+                    {inspection.related_facts.length > 0 && (
+                      <section>
+                        <h4 className="text-[11px] font-medium text-muted mb-1">
+                          Facts that mention it ({inspection.related_facts.length})
+                        </h4>
+                        <ul className="space-y-1">
+                          {inspection.related_facts.map((f) => (
+                            <li
+                              key={f.uuid}
+                              className="bg-panel border border-line rounded-lg px-2.5 py-2 text-ink-2 leading-relaxed"
+                            >
+                              {!f.active && <span className="text-amber-300">No longer true: </span>}
+                              {f.fact}
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                    <Refs title="Called by" items={inspection.callers} limit={NEIGHBOR_LIMIT} onOpen={inspect} />
+                    <Refs title="Calls" items={inspection.callees} limit={NEIGHBOR_LIMIT} onOpen={inspect} />
+                    <Refs title="Implements" items={inspection.implements} limit={NEIGHBOR_LIMIT} onOpen={inspect} />
+                    <Refs
+                      title="Implemented by"
+                      items={inspection.implemented_by}
+                      limit={NEIGHBOR_LIMIT}
+                      onOpen={inspect}
+                    />
+                    <Refs
+                      title="Imports"
+                      items={inspection.imports.map((rel_path) => ({ rel_path }))}
+                      onOpen={inspect}
+                    />
+                    <Refs
+                      title="Imported by"
+                      items={inspection.imported_by.map((rel_path) => ({ rel_path }))}
+                      onOpen={inspect}
+                    />
+                    {inspection.definitions.length > 0 && (
+                      <section>
+                        <h4 className="text-[11px] font-medium text-muted mb-1">
+                          Code{inspection.definitions.length === DEFINITION_LIMIT && ` (first ${DEFINITION_LIMIT} places)`}
+                        </h4>
+                        <ul className="space-y-2">
+                          {inspection.definitions.map((d) => (
+                            <li key={d.chunk_id} className="border border-line rounded-lg overflow-hidden">
+                              <p className="px-3 py-1.5 font-mono text-[11px] text-ink wrap-anywhere" title={d.signature}>
+                                {d.rel_path}:{d.start_line}-{d.end_line}
+                              </p>
+                              <CodeSnippet content={d.content} path={d.rel_path} startLine={d.start_line} />
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                    {inspection.definitions.length > 0 && inspection.related_facts.length === 0 && (
+                      <p className="text-muted">No fact in memory mentions it.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            </aside>
+          )}
+        </div>
 
-                  {/* Implements & Implemented By */}
-                  {(inspectData.implements?.length ?? 0) > 0 && (
-                    <div className="space-y-1">
-                      <span className="text-[11px] font-medium text-muted block">
-                        Implements ({inspectData.implements?.length})
-                      </span>
-                      <div className="flex flex-col gap-1">
-                        {inspectData.implements?.map((imp, idx) => (
-                          <button
-                            key={`impl:${imp.rel_path}:${imp.start_line}:${idx}`}
-                            type="button"
-                            onClick={() => void runInspect(imp.symbol_name || imp.rel_path)}
-                            className="text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer flex items-center gap-1.5"
-                          >
-                            <GitFork className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span className="truncate">
-                              {imp.symbol_name}{" "}
-                              <span className="text-muted">
-                                ({imp.rel_path}:{imp.start_line})
-                              </span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {(inspectData.implemented_by?.length ?? 0) > 0 && (
-                    <div className="space-y-1">
-                      <span className="text-[11px] font-medium text-muted block">
-                        Implemented by ({inspectData.implemented_by?.length})
-                      </span>
-                      <div className="flex flex-col gap-1">
-                        {inspectData.implemented_by?.map((imp, idx) => (
-                          <button
-                            key={`implby:${imp.rel_path}:${imp.start_line}:${idx}`}
-                            type="button"
-                            onClick={() => void runInspect(imp.symbol_name || imp.rel_path)}
-                            className="text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer flex items-center gap-1.5"
-                          >
-                            <GitFork className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span className="truncate">
-                              {imp.symbol_name}{" "}
-                              <span className="text-muted">
-                                ({imp.rel_path}:{imp.start_line})
-                              </span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Callers & Callees */}
-                  {inspectData.callers.length > 0 && (
-                    <div className="space-y-1">
-                      <span className="text-[11px] font-medium text-muted block">
-                        Callers ({inspectData.callers.length})
-                      </span>
-                      <div className="flex flex-col gap-1">
-                        {inspectData.callers.map((c, idx) => (
-                          <button
-                            key={`${c.rel_path}:${c.start_line}:${idx}`}
-                            type="button"
-                            onClick={() => void runInspect(c.symbol_name || c.rel_path)}
-                            className="text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer flex items-center gap-1.5"
-                          >
-                            <ArrowLeft className="w-3 h-3 text-cyan-300 shrink-0" />
-                            <span className="truncate">
-                              {c.symbol_name || "<top>"}{" "}
-                              <span className="text-muted">
-                                ({c.rel_path}:{c.start_line})
-                              </span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {inspectData.callees.length > 0 && (
-                    <div className="space-y-1">
-                      <span className="text-[11px] font-medium text-muted block">
-                        Callees ({inspectData.callees.length})
-                      </span>
-                      <div className="flex flex-col gap-1">
-                        {inspectData.callees.map((c, idx) => (
-                          <button
-                            key={`${c.rel_path}:${c.start_line}:${idx}`}
-                            type="button"
-                            onClick={() => void runInspect(c.symbol_name || c.rel_path)}
-                            className="text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer flex items-center gap-1.5"
-                          >
-                            <ArrowRight className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span className="truncate">
-                              {c.symbol_name || c.called_symbol}{" "}
-                              <span className="text-muted">
-                                ({c.rel_path}:{c.start_line})
-                              </span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* File Imports & Imported By */}
-                  {(inspectData.imports.length > 0 || inspectData.imported_by.length > 0) && (
-                    <div className="space-y-1.5">
-                      {inspectData.imports.length > 0 && (
-                        <div>
-                          <span className="text-[11px] font-medium text-muted block mb-1">
-                            Imports ({inspectData.imports.length})
-                          </span>
-                          <div className="flex flex-wrap gap-1">
-                            {inspectData.imports.map((imp) => (
-                              <button
-                                key={imp}
-                                type="button"
-                                onClick={() => void runInspect(imp)}
-                                className="px-2 py-0.5 rounded bg-panel border border-line hover:border-line-strong font-mono text-[10px] text-ink-2 cursor-pointer"
-                              >
-                                {imp}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {inspectData.imported_by.length > 0 && (
-                        <div>
-                          <span className="text-[11px] font-medium text-muted block mb-1">
-                            Imported by ({inspectData.imported_by.length})
-                          </span>
-                          <div className="flex flex-wrap gap-1">
-                            {inspectData.imported_by.map((imp) => (
-                              <button
-                                key={imp}
-                                type="button"
-                                onClick={() => void runInspect(imp)}
-                                className="px-2 py-0.5 rounded bg-panel border border-line hover:border-line-strong font-mono text-[10px] text-ink-2 cursor-pointer"
-                              >
-                                {imp}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Definitions */}
-                  {inspectData.definitions.length > 0 && (
-                    <div className="space-y-2">
-                      <span className="text-[11px] font-medium text-muted block">
-                        Definitions ({inspectData.definitions.length})
-                      </span>
-                      {inspectData.definitions.map((d) => (
-                        <div key={d.chunk_id} className="space-y-1">
-                          <div className="font-mono text-[11px] text-ink truncate" title={d.signature}>
-                            {d.rel_path}:{d.start_line}-{d.end_line}
-                          </div>
-                          <SnippetBlock
-                            content={d.content}
-                            pathOrLang={d.rel_path}
-                            startLine={d.start_line}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </aside>
+        {graph && (
+          <p className="text-[11px] text-muted">
+            {simData.nodes.length} {mode} and {simData.links.length} connections (counted).
+            {simData.nodes.length === NODE_LIMIT &&
+              " One picture holds no more, so some may be missing. Enter a folder above to see it completely."}
+          </p>
         )}
       </div>
-    </div>
     </>
   );
 }

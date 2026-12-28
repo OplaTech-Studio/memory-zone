@@ -15,7 +15,6 @@ import {
   X,
 } from "lucide-react";
 import type { TabKey } from "@/types";
-import { projectColor } from "@/lib/projectId";
 
 const SIDEBAR_WIDTH = 224;
 
@@ -23,39 +22,28 @@ export const NAV: { label: string; items: { tab: TabKey; icon: React.ElementType
   {
     label: "Memory",
     items: [
-      { tab: "graph", icon: Waypoints, label: "Graph", hint: "Explore entities and how they connect" },
-      { tab: "memories", icon: ListTree, label: "Facts", hint: "Every extracted relationship, auditable" },
-      { tab: "episodes", icon: ScrollText, label: "Episodes", hint: "Raw ingested source logs" },
-      { tab: "knowledge", icon: BookOpen, label: "Knowledge Base", hint: "Documents your agents can read" },
-      { tab: "sagas", icon: History, label: "Sagas", hint: "Rolling session summaries" },
-      { tab: "communities", icon: Orbit, label: "Communities", hint: "Clusters of related entities" },
+      { tab: "graph", icon: Waypoints, label: "Graph", hint: "What your agents know, drawn as a map" },
+      { tab: "memories", icon: ListTree, label: "Facts", hint: "What your agents know, and where it comes from" },
+      { tab: "episodes", icon: ScrollText, label: "Episodes", hint: "What agents and people sent, word for word" },
+      { tab: "knowledge", icon: BookOpen, label: "Knowledge Base", hint: "Documents your agents learn from" },
+      { tab: "sagas", icon: History, label: "Sagas", hint: "A short summary of each session and document" },
+      { tab: "communities", icon: Orbit, label: "Communities", hint: "Groups of things that belong together, summed up" },
     ],
   },
   {
     label: "Code",
     items: [
-      { tab: "code", icon: FileCode2, label: "Code Index", hint: "Synced repository checkouts and semantic code search" },
+      { tab: "code", icon: FileCode2, label: "Code Index", hint: "Your repositories, searchable by meaning" },
     ],
   },
   {
     label: "Workspace",
     items: [
-      { tab: "keys", icon: KeyRound, label: "API Keys & Connect", hint: "Connect kode CLI and MCP clients" },
-      { tab: "projects", icon: FolderCog, label: "Projects", hint: "Create, rename, flush, delete" },
+      { tab: "keys", icon: KeyRound, label: "API Keys & Connect", hint: "Give an agent access to this memory" },
+      { tab: "projects", icon: FolderCog, label: "Projects", hint: "One memory for each codebase or topic" },
     ],
   },
 ];
-
-function Dot({ id, size = 7 }: { id: string; size?: number }) {
-  const c = projectColor(id);
-  return (
-    <span
-      aria-hidden="true"
-      className="rounded-full shrink-0"
-      style={{ width: size, height: size, backgroundColor: c }}
-    />
-  );
-}
 
 interface SidebarProps {
   activeTab: TabKey;
@@ -111,7 +99,7 @@ export default function Sidebar({
             <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted">
               {section.label}
             </div>
-            {section.items.map(({ tab, icon: Icon, label }) => {
+            {section.items.map(({ tab, icon: Icon, label, hint }) => {
               const active = activeTab === tab;
               return (
                 <button
@@ -119,6 +107,7 @@ export default function Sidebar({
                   type="button"
                   onClick={() => select(tab)}
                   aria-current={active ? "page" : undefined}
+                  title={hint}
                   className={`relative w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
                     active
                       ? "bg-panel-3 text-ink font-medium"
@@ -153,7 +142,7 @@ export default function Sidebar({
         <button
           type="button"
           onClick={handleLogout}
-          className="p-1.5 rounded-md text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+          className="p-1.5 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer shrink-0"
           title="Sign out"
           aria-label="Sign out"
         >
@@ -188,5 +177,3 @@ export default function Sidebar({
     </>
   );
 }
-
-export { SIDEBAR_WIDTH, Dot };

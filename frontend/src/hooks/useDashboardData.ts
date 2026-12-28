@@ -1,8 +1,16 @@
 "use client";
 
-import { useState, useCallback, useMemo } from "react";
-import { API_BASE } from "@/lib/api";
-import type { MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
+import { useState, useCallback, useEffect, useMemo } from "react";
+import { API_BASE, NO_CONNECTION, jwtFetch } from "@/lib/api";
+import {
+  describeRebuild,
+  describeRefusal,
+  describeResult,
+  lookPause,
+  type Rebuild,
+  type RebuildJob,
+} from "@/lib/communityRebuild";
+import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
 
 const EMPTY_STATS: Stats = {
   entity_count: 0,
@@ -18,6 +26,12 @@ const EMPTY_STATS: Stats = {
   retrieval_tokens_per_call: null,
 };
 
+/** A look at the rebuild that takes longer than this counts as unanswered. */
+const LOOK_TIMEOUT_MS = 20_000;
+
+/** Where the browser keeps the job of a running rebuild, so a reload or a detour finds it again. */
+const rebuildKey = (projectId: string) => `community_rebuild:${projectId}`;
+
 export function useDashboardData(
   authToken: string | null,
   projectId: string,
@@ -28,11 +42,16 @@ export function useDashboardData(
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [stats, setStats] = useState<Stats>(EMPTY_STATS);
   const [loading, setLoading] = useState(false);
+  /** The facts or the episodes could not be loaded, which is not the same as having none. */
+  const [failed, setFailed] = useState(false);
 
   const [sagasList, setSagasList] = useState<any[]>([]);
-  const [communitiesList, setCommunitiesList] = useState<any[]>([]);
   const [runningSagas, setRunningSagas] = useState(false);
-  const [buildingCommunities, setBuildingCommunities] = useState(false);
+  // By project, so an answer that arrives after a switch lands where it belongs. A list that
+  // could not be loaded is null, which is not "none".
+  const [communities, setCommunities] = useState<Record<string, Community[] | null>>({});
+  const [rebuilds, setRebuilds] = useState<Record<string, Rebuild | undefined>>({});
+  const [rebuildLooks, setRebuildLooks] = useState(0);
 
   const [lineageData, setLineageData] = useState<{
     edge: any;
@@ -60,28 +79,38 @@ export function useDashboardData(
     [stats.retrieval_calls, stats.retrieval_tokens_per_call, stats.retrieval_tokens],
   );
 
-  const fetchSagasAndCommunities = useCallback(async () => {
-    const headers = { Authorization: `Bearer ${authToken}` };
+  const fetchSagas = useCallback(async () => {
     try {
-      const sagasRes = await fetch(`${API_BASE}/projects/${projectId}/sagas`, { headers });
-      if (sagasRes.ok) {
-        const data = await sagasRes.json();
-        setSagasList(data.sagas || []);
-      }
-      const commRes = await fetch(`${API_BASE}/projects/${projectId}/communities`, { headers });
-      if (commRes.ok) {
-        const data = await commRes.json();
-        setCommunitiesList(data.communities || []);
-      }
+      const res = await jwtFetch(`/projects/${projectId}/sagas`, authToken);
+      if (res.ok) setSagasList((await res.json()).sagas || []);
     } catch (err) {
-      console.error("Error loading sagas/communities:", err);
+      console.error("Error loading sagas:", err);
     }
+  }, [projectId, authToken]);
+
+  /** Loads the communities and returns how many there are, or null when they cannot be loaded. */
+  const fetchCommunities = useCallback(async (): Promise<number | null> => {
+    let list: Community[] | null = null;
+    try {
+      const res = await jwtFetch(`/projects/${projectId}/communities`, authToken);
+      if (res.ok) list = (await res.json()).communities || [];
+    } catch (err) {
+      console.error("Error loading communities:", err);
+    }
+    setCommunities((all) => ({ ...all, [projectId]: list }));
+    return list && list.length;
   }, [projectId, authToken]);
 
   const fetchData = useCallback(async () => {
     if (!authToken || !projectId) return;
 
     setLoading(true);
+    setFailed(false);
+    // How a rebuild ended was said about the list that is loaded anew now. One that is still
+    // looked for has its job in the browser.
+    if (!localStorage.getItem(rebuildKey(projectId))) {
+      setRebuilds((all) => ({ ...all, [projectId]: undefined }));
+    }
     const headers = { Authorization: `Bearer ${authToken}` };
 
     try {
@@ -91,7 +120,7 @@ export function useDashboardData(
         setStats(data.stats);
       } else {
         setStats(EMPTY_STATS);
-        showNotice("Could not load stats for this project.");
+        showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
       }
 
       const memRes = await fetch(`${API_BASE}/projects/${projectId}/memories`, { headers });
@@ -106,22 +135,28 @@ export function useDashboardData(
         }));
         setEntities(entitiesList);
         setEdges(mappedEdges);
+      } else {
+        setFailed(true);
       }
 
       const epRes = await fetch(`${API_BASE}/projects/${projectId}/episodes`, { headers });
       if (epRes.ok) {
         const data = await epRes.json();
         setEpisodes(data.episodes || []);
+      } else {
+        setFailed(true);
       }
 
-      await fetchSagasAndCommunities();
+      await fetchSagas();
+      await fetchCommunities();
     } catch (err) {
-      console.error("Error fetching context lake data. Checking auth...", err);
-      showNotice("Could not reach the server.");
+      setFailed(true);
+      console.error("Error loading project data:", err);
+      showNotice(NO_CONNECTION);
     } finally {
       setLoading(false);
     }
-  }, [projectId, authToken, fetchSagasAndCommunities, showNotice]);
+  }, [projectId, authToken, fetchSagas, fetchCommunities, showNotice]);
 
   const handleRunSagas = useCallback(async () => {
     setRunningSagas(true);
@@ -132,38 +167,81 @@ export function useDashboardData(
       });
       if (res.ok) {
         const data = await res.json();
-        showNotice(data.message || "Sagas run completed successfully!");
+        showNotice(
+          data.total > 0
+            ? `Sagas with a summary: ${data.summarized} of ${data.total}.`
+            : "There are no sagas to summarize yet.",
+        );
         fetchData();
       } else {
-        showNotice("Failed to run sagas.");
+        showNotice("Could not summarize the sagas. Try again in a few minutes.");
       }
     } catch {
-      showNotice("Network error running Sagas.");
+      showNotice(NO_CONNECTION);
     } finally {
       setRunningSagas(false);
     }
   }, [projectId, authToken, fetchData, showNotice]);
 
-  const handleBuildCommunities = useCallback(async () => {
-    setBuildingCommunities(true);
-    try {
-      const res = await fetch(`${API_BASE}/projects/${projectId}/communities/build`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        showNotice(data.message || "Communities built successfully!");
-        fetchData();
-      } else {
-        showNotice("Failed to build communities.");
+  // Follows the rebuild of the project on screen, whichever tab is open, until it is over or
+  // there is no point in going on. Leaving the project or signing out ends it; coming back
+  // finds the job again.
+  useEffect(() => {
+    const jobId = authToken && projectId ? localStorage.getItem(rebuildKey(projectId)) : null;
+    if (!jobId) return;
+    const left = new AbortController();
+    void (async () => {
+      const began = Date.now();
+      let misses = 0;
+      while (!left.signal.aborted) {
+        let job: RebuildJob | "gone" | null = null;
+        try {
+          const res = await jwtFetch(`/memory/jobs/${jobId}`, authToken, {
+            signal: AbortSignal.any([left.signal, AbortSignal.timeout(LOOK_TIMEOUT_MS)]),
+          });
+          if (res.ok) job = (await res.json()).job;
+          else if (res.status === 404) job = "gone";
+        } catch {
+          // No answer, which describeRebuild counts.
+        }
+        if (left.signal.aborted) return;
+        misses = job ? 0 : misses + 1;
+
+        const waited = Date.now() - began;
+        let rebuild = describeRebuild(job, waited, misses);
+        if (rebuild.phase === "done" || rebuild.phase === "failed") {
+          localStorage.removeItem(rebuildKey(projectId));
+          const found = await fetchCommunities();
+          if (rebuild.phase === "done") rebuild = describeResult(found);
+        }
+        setRebuilds((all) => ({ ...all, [projectId]: rebuild }));
+        if (rebuild.phase !== "working") return;
+        await new Promise((resolve) => setTimeout(resolve, lookPause(waited)));
       }
-    } catch {
-      showNotice("Network error building communities.");
-    } finally {
-      setBuildingCommunities(false);
+    })();
+    return () => left.abort();
+  }, [authToken, projectId, fetchCommunities, rebuildLooks]);
+
+  const handleBuildCommunities = useCallback(async () => {
+    const say = (rebuild: Rebuild) => setRebuilds((all) => ({ ...all, [projectId]: rebuild }));
+    say({ phase: "working", text: "Asking the server…" });
+    // A rebuild that may still be going on is looked at again, not started twice.
+    if (!localStorage.getItem(rebuildKey(projectId))) {
+      try {
+        const res = await jwtFetch(`/projects/${projectId}/communities/build`, authToken, { method: "POST" });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          say(describeRefusal(res.status, body.detail));
+          return;
+        }
+        localStorage.setItem(rebuildKey(projectId), body.job_id);
+      } catch {
+        say({ phase: "failed", text: NO_CONNECTION });
+        return;
+      }
     }
-  }, [projectId, authToken, fetchData, showNotice]);
+    setRebuildLooks((n) => n + 1);
+  }, [projectId, authToken]);
 
   const handleFetchLineage = useCallback(async (edgeUuid: string) => {
     try {
@@ -174,10 +252,10 @@ export function useDashboardData(
         const data = await res.json();
         setLineageData({ edge: data.edge, episodes: data.episodes });
       } else {
-        showNotice("Failed to retrieve lineage information.");
+        showNotice("Could not load where this comes from. Try again.");
       }
     } catch {
-      showNotice("Network error retrieving lineage.");
+      showNotice(NO_CONNECTION);
     }
   }, [authToken, showNotice]);
 
@@ -188,49 +266,47 @@ export function useDashboardData(
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        showNotice("Fact relationship deleted successfully.");
+        showNotice("Fact deleted.");
         fetchData();
       } else {
-        showNotice("Failed to delete this fact.");
+        showNotice("Could not delete this fact. Try again.");
       }
     } catch {
-      showNotice("Network error deleting fact.");
+      showNotice(NO_CONNECTION);
     }
   }, [authToken, fetchData, showNotice]);
 
   const handleInvalidateEdge = useCallback(async (uuid: string) => {
-    if (!confirm("Mark this fact as no longer true? It stays in the graph for history but drops from current-state search.")) return;
     try {
       const res = await fetch(`${API_BASE}/edges/${uuid}/invalidate`, {
         method: "POST",
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        showNotice("Fact invalidated (marked no longer true).");
+        showNotice("Fact marked as no longer true.");
         fetchData();
       } else {
-        showNotice("Failed to invalidate this fact.");
+        showNotice("Could not mark this fact as no longer true. Try again.");
       }
     } catch {
-      showNotice("Network error invalidating fact.");
+      showNotice(NO_CONNECTION);
     }
   }, [authToken, fetchData, showNotice]);
 
   const handleDeleteEpisode = useCallback(async (uuid: string) => {
-    if (!confirm("Deleting this episode will clean up associated facts that only belong to this interaction. Proceed?")) return;
     try {
       const res = await fetch(`${API_BASE}/episodes/${uuid}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        showNotice("Episode deleted. Graphiti is garbage collecting facts.");
-        setTimeout(() => fetchData(), 2000);
+        showNotice("Episode deleted, with the facts first learned from it.");
+        fetchData();
       } else {
-        showNotice("Failed to delete this episode.");
+        showNotice("Could not delete this episode. Try again.");
       }
     } catch {
-      showNotice("Network error deleting episode.");
+      showNotice(NO_CONNECTION);
     }
   }, [authToken, fetchData, showNotice]);
 
@@ -252,10 +328,11 @@ export function useDashboardData(
     episodes,
     stats,
     loading,
+    failed,
     sagasList,
-    communitiesList,
+    communitiesList: communities[projectId] ?? null,
+    rebuild: rebuilds[projectId],
     runningSagas,
-    buildingCommunities,
     lineageData,
     setLineageData,
     ledgerSearch,

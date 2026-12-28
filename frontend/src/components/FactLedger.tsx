@@ -1,16 +1,60 @@
 "use client";
 
-import { Search, Info, Trash2, Database, CalendarX } from "lucide-react";
+import { useState } from "react";
+import { CalendarX, FileText, Search, Trash2 } from "lucide-react";
 
+import ConfirmDialog from "@/components/ConfirmDialog";
+import { endedAt, type FactEnd } from "@/lib/factDates";
+import { formatDate } from "@/lib/formatDate";
 import type { MemoryFact } from "@/types";
 
 interface FactLedgerProps {
   ledgerSearch: string;
   setLedgerSearch: (v: string) => void;
-  filteredEdges: MemoryFact[];
+  filteredEdges: (MemoryFact & FactEnd)[];
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
   handleDeleteEdge: (edgeUuid: string) => Promise<void>;
   handleInvalidateEdge: (edgeUuid: string) => Promise<void>;
+  /** Facts the project has beyond the ones that were loaded for this list. */
+  notListed?: number;
+  loading?: boolean;
+  failed?: boolean;
+}
+
+/** What a view of the memory says while it has nothing to show. */
+export function NothingToShow({
+  what,
+  loading,
+  failed,
+}: {
+  what: string;
+  loading?: boolean;
+  failed?: boolean;
+}) {
+  const link = "text-ink underline underline-offset-2 decoration-line-strong hover:decoration-ink";
+  return (
+    <div role="status" className="px-5 py-14 text-center text-sm text-muted leading-relaxed">
+      {loading ? (
+        <p>Loading {what}…</p>
+      ) : failed ? (
+        <p>Could not load the {what}. Click Refresh at the top to try again.</p>
+      ) : (
+        <>
+          <p className="font-medium text-ink">No {what} yet</p>
+          <p className="mt-1">
+            <a href="?tab=keys" className={link}>Connect an agent</a> or{" "}
+            <a href="?tab=knowledge" className={link}>upload a document</a>, and {what} show up here.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Marks a fact that has ended; nothing for one that holds. */
+export function NoLongerTrue({ fact }: { fact: FactEnd }) {
+  const ended = endedAt(fact);
+  return ended && <p className="text-xs text-amber-400">No longer true since {formatDate(ended)}</p>;
 }
 
 export default function FactLedger({
@@ -20,110 +64,152 @@ export default function FactLedger({
   handleFetchLineage,
   handleDeleteEdge,
   handleInvalidateEdge,
+  notListed = 0,
+  loading,
+  failed,
 }: FactLedgerProps) {
+  const [asking, setAsking] = useState<{ what: "end" | "delete"; fact: MemoryFact } | null>(null);
+  const ending = asking?.what === "end";
+  const count = filteredEdges.length;
+
+  const action =
+    "inline-flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-muted transition-colors cursor-pointer";
+  const filterBy = (text: string) => (
+    <button
+      type="button"
+      onClick={() => setLedgerSearch(text)}
+      title={`Show only facts with ${text}`}
+      className="text-left text-ink-2 hover:text-ink hover:underline underline-offset-2 cursor-pointer"
+    >
+      {text}
+    </button>
+  );
+
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
-      <div className="px-5 py-4 border-b border-line flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-ink">Fact ledger</h2>
-          <p className="text-xs text-muted mt-0.5">
-            Extracted entity relationships with lineage and temporal invalidation
-          </p>
-        </div>
-
-        <div className="relative w-full sm:w-72">
-          <Search
-            aria-hidden="true"
-            className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted pointer-events-none"
-          />
-          <input
-            type="search"
-            aria-label="Filter facts"
-            value={ledgerSearch}
-            onChange={(e) => setLedgerSearch(e.target.value)}
-            placeholder="Filter facts…"
-            className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs text-ink focus:border-line-strong transition-colors"
-          />
-        </div>
-      </div>
-
-      {filteredEdges.length > 0 ? (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-line text-xs font-medium text-muted bg-panel-2/40">
-                <th className="py-2.5 pl-5 pr-4 font-medium">Subject</th>
-                <th className="py-2.5 pr-4 font-medium">Relation</th>
-                <th className="py-2.5 pr-4 font-medium">Object</th>
-                <th className="py-2.5 pr-4 font-medium">Fact</th>
-                <th className="py-2.5 pr-5 text-right font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line text-xs text-ink-2">
-              {filteredEdges.map((edge) => (
-                <tr
-                  key={edge.uuid}
-                  className="hover:bg-panel-2/70 transition-colors"
-                >
-                  <td className="py-3 pl-5 pr-4 font-medium text-ink whitespace-nowrap">
-                    {edge.source_node_name}
-                  </td>
-                  <td className="py-3 pr-4 whitespace-nowrap">
-                    <span className="px-2 py-0.5 bg-panel-3 border border-line-strong text-ink-2 font-mono text-[11px] rounded-md">
-                      {edge.name}
-                    </span>
-                  </td>
-                  <td className="py-3 pr-4 font-medium text-ink whitespace-nowrap">
-                    {edge.target_node_name}
-                  </td>
-                  <td
-                    className="py-3 pr-4 text-muted max-w-md truncate"
-                    title={edge.fact}
-                  >
-                    {edge.fact}
-                  </td>
-                  <td className="py-3 pr-5 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        onClick={() => handleFetchLineage(edge.uuid)}
-                        className="p-1.5 text-muted hover:text-ink hover:bg-panel-3 rounded-md transition-colors cursor-pointer"
-                        title="View source lineage"
-                        aria-label={`View source lineage for ${edge.source_node_name} ${edge.name} ${edge.target_node_name}`}
-                      >
-                        <Info className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleInvalidateEdge(edge.uuid)}
-                        className="p-1.5 text-muted hover:text-amber-400 hover:bg-amber-500/10 rounded-md transition-colors cursor-pointer"
-                        title="Mark fact no longer true (temporal invalidation)"
-                        aria-label={`Invalidate fact ${edge.source_node_name} ${edge.name} ${edge.target_node_name}`}
-                      >
-                        <CalendarX className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteEdge(edge.uuid)}
-                        className="p-1.5 text-muted hover:text-red-400 hover:bg-red-500/10 rounded-md transition-colors cursor-pointer"
-                        title="Delete relationship"
-                        aria-label={`Delete fact ${edge.source_node_name} ${edge.name} ${edge.target_node_name}`}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="py-14 flex flex-col items-center justify-center text-center">
-          <Database className="w-6 h-6 text-faint mb-2" aria-hidden="true" />
-          <p className="text-xs text-muted">No matching facts.</p>
+      {(count > 0 || ledgerSearch) && (
+        <div className="px-5 py-3 border-b border-line flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="relative w-full sm:w-80">
+            <Search
+              aria-hidden="true"
+              className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted pointer-events-none"
+            />
+            <input
+              type="search"
+              aria-label="Filter facts"
+              value={ledgerSearch}
+              onChange={(e) => setLedgerSearch(e.target.value)}
+              placeholder="Filter by word, entity or label…"
+              className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs text-ink focus:border-line-strong transition-colors"
+            />
+          </div>
+          {count > 0 && (
+            <p role="status" className="text-xs text-muted">
+              {count.toLocaleString("en")} {count === 1 ? "fact" : "facts"}
+              {ledgerSearch && " with this"}
+              {notListed > 0 &&
+                `. ${notListed.toLocaleString("en")} more are not in this list, search memory to find them.`}
+            </p>
+          )}
         </div>
       )}
+
+      {count > 0 ? (
+        <ul className="divide-y divide-line">
+          {filteredEdges.map((fact) => {
+            const ended = endedAt(fact) !== null;
+            return (
+              <li
+                key={fact.uuid}
+                className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-start lg:justify-between gap-x-8 gap-y-2 hover:bg-panel-2/60 transition-colors"
+              >
+                <div className="min-w-0 max-w-3xl space-y-1.5">
+                  <p className={`text-sm leading-relaxed break-words ${ended ? "text-muted" : "text-ink"}`}>
+                    {fact.fact}
+                  </p>
+                  <NoLongerTrue fact={fact} />
+                  <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs text-muted">
+                    <span className="flex flex-wrap items-baseline gap-x-2">
+                      {filterBy(fact.source_node_name)}
+                      <span className="text-[11px]">{fact.name}</span>
+                      {filterBy(fact.target_node_name)}
+                    </span>
+                    <span>saved {formatDate(fact.created_at)}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-x-1 -ml-2 lg:ml-0 lg:-mt-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleFetchLineage(fact.uuid)}
+                    aria-label={`Source of: ${fact.fact}`}
+                    title="Show where this fact comes from"
+                    className={`${action} hover:text-ink hover:bg-panel-3`}
+                  >
+                    <FileText aria-hidden="true" className="w-3.5 h-3.5" />
+                    Source
+                  </button>
+                  {!ended && (
+                    <button
+                      type="button"
+                      onClick={() => setAsking({ what: "end", fact })}
+                      aria-label={`Mark as no longer true: ${fact.fact}`}
+                      title="For what was true and has changed. It stays in the history."
+                      className={`${action} hover:text-amber-400 hover:bg-amber-500/10`}
+                    >
+                      <CalendarX aria-hidden="true" className="w-3.5 h-3.5" />
+                      Mark as no longer true
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAsking({ what: "delete", fact })}
+                    aria-label={`Delete: ${fact.fact}`}
+                    title="For what was never true. It is removed for good."
+                    className={`${action} hover:text-red-400 hover:bg-red-500/10`}
+                  >
+                    <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : ledgerSearch ? (
+        <div role="status" className="px-5 py-14 text-center text-sm text-muted leading-relaxed">
+          <p className="font-medium text-ink">No fact here has “{ledgerSearch}” in it</p>
+          <p className="mt-1">
+            The search at the top also finds facts by their meaning.{" "}
+            <button
+              type="button"
+              onClick={() => setLedgerSearch("")}
+              className="text-ink underline underline-offset-2 decoration-line-strong hover:decoration-ink cursor-pointer"
+            >
+              Clear the filter
+            </button>
+          </p>
+        </div>
+      ) : (
+        <NothingToShow what="facts" loading={loading} failed={failed} />
+      )}
+
+      <ConfirmDialog
+        open={asking !== null}
+        onClose={() => setAsking(null)}
+        onConfirm={() => {
+          if (asking) (ending ? handleInvalidateEdge : handleDeleteEdge)(asking.fact.uuid);
+          setAsking(null);
+        }}
+        title={ending ? "Mark this fact as no longer true?" : "Delete this fact for good?"}
+        message={
+          ending
+            ? `“${asking?.fact.fact}” It stays in the history with today as its end, and agents that find it are told so. You cannot take this back.`
+            : `“${asking?.fact.fact}” It is gone from the history too, so delete only what was never true. For what was true once, choose “Mark as no longer true”. You cannot take this back.`
+        }
+        confirmLabel={ending ? "Mark as no longer true" : "Delete fact"}
+        variant={ending ? "warning" : "danger"}
+      />
     </div>
   );
 }

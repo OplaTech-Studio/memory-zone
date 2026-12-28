@@ -45,3 +45,26 @@ export async function jwtFetch(
   }
   return res;
 }
+
+/** What every view says when fetch() itself fails. */
+export const NO_CONNECTION = "Could not reach the server. Check your connection and try again.";
+
+/**
+ * Error texts the API writes for the programs that call it, and what a person reads instead.
+ * An empty one says nothing at all, so the caller's own sentence is shown.
+ */
+const FOR_PROGRAMS: [string, string][] = [
+  ["internal error", ""],
+  ["Graphiti engine", "The server is still starting. Try again in a minute."],
+  ["Graph data was deleted but", "Only a part was deleted. Do the same again to delete the rest."],
+];
+
+/**
+ * The reason a request failed, for a person. Most `detail` texts say what to do next and are
+ * shown as they are; `fallback` stands in where there is none, or a list of field errors.
+ */
+export function errorText(detail: unknown, fallback: string): string {
+  if (typeof detail !== "string" || !detail) return fallback;
+  const known = FOR_PROGRAMS.find(([start]) => detail.startsWith(start));
+  return known ? known[1] || fallback : detail;
+}

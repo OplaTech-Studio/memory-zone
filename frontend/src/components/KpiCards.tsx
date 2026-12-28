@@ -1,6 +1,5 @@
 "use client";
 
-
 import type { Stats, RetrievalCostMetrics } from "@/types";
 
 interface KpiCardsProps {
@@ -10,47 +9,49 @@ interface KpiCardsProps {
   overlay?: boolean;
 }
 
-// Every figure says how it was obtained (see AGENTS.md): counted = exact rows, measured = the
-// model endpoint's usage field, estimated = characters/4. Do not add a savings figure here.
-const SOURCE_STYLE = {
-  counted: "text-emerald-400/90",
-  measured: "text-sky-400/90",
-  estimated: "text-amber-400/90",
-} as const;
-
 export default function KpiCards({ stats, retrievalCost, overlay }: KpiCardsProps) {
-  const tiles: {
-    label: string;
-    value: string;
-    source: keyof typeof SOURCE_STYLE;
-    note?: string;
-  }[] = [
-    { label: "Entities", value: stats.entity_count.toLocaleString(), source: "counted" },
-    { label: "Relations", value: stats.relationship_count.toLocaleString(), source: "counted" },
-    { label: "Episodes", value: stats.episode_count.toLocaleString(), source: "counted" },
-    { label: "Build tokens", value: stats.total_tokens_used.toLocaleString(), source: "measured" },
+  const { calls, perCall } = retrievalCost;
+  // Every figure says how it was obtained (see AGENTS.md), once for all that were obtained the
+  // same way. Do not add a savings figure here.
+  const groups: { source: string; how: string; note?: string; items: [string, string][] }[] = [
     {
-      label: "Tokens / read",
-      value: retrievalCost.perCall !== null ? retrievalCost.perCall.toLocaleString() : "—",
+      source: "counted",
+      how: "Exact number of entries in the database",
+      items: [
+        ["Entities", stats.entity_count.toLocaleString("en")],
+        ["Facts", stats.relationship_count.toLocaleString("en")],
+        ["Episodes", stats.episode_count.toLocaleString("en")],
+      ],
+    },
+    {
+      source: "measured",
+      how: "Reported by the language model that turns episodes into facts",
+      items: [["Tokens to build memory", stats.total_tokens_used.toLocaleString("en")]],
+    },
+    {
       source: "estimated",
-      note:
-        retrievalCost.calls > 0
-          ? `over ${retrievalCost.calls.toLocaleString()} read${retrievalCost.calls === 1 ? "" : "s"}`
-          : "never read yet",
+      how: "Worked out from the length of the text an agent was given",
+      note: calls > 0 ? `over ${calls.toLocaleString("en")} read${calls === 1 ? "" : "s"}` : "not read yet",
+      items: [["Tokens per read", perCall !== null ? perCall.toLocaleString("en") : "—"]],
     },
   ];
 
   if (overlay) {
     return (
       <section
-        aria-label="Project memory metrics"
-        className="glass rounded-xl inline-flex flex-wrap items-center divide-x divide-line max-w-full"
+        aria-label="Size of this memory"
+        className="glass rounded-xl w-fit max-w-full flex flex-wrap items-center gap-y-0.5 py-1.5"
       >
-        {tiles.map(({ label, value, source }) => (
-          <div key={label} className="px-3 py-1.5 flex items-baseline gap-2">
-            <span className="text-[11px] text-muted">{label}</span>
-            <span className="text-[13px] font-semibold tabular-nums text-ink">{value}</span>
-            <span className={`text-[10px] ${SOURCE_STYLE[source]}`}>{source}</span>
+        {groups.map(({ source, how, items }) => (
+          <div key={source} className="px-3 flex flex-wrap items-baseline gap-x-3">
+            {items.map(([label, value]) => (
+              <span key={label} className="text-[11px] text-muted">
+                {label} <span className="ml-0.5 text-[13px] font-semibold tabular-nums text-ink">{value}</span>
+              </span>
+            ))}
+            <span title={how} className="text-[11px] text-muted">
+              {source}
+            </span>
           </div>
         ))}
       </section>
@@ -59,21 +60,28 @@ export default function KpiCards({ stats, retrievalCost, overlay }: KpiCardsProp
 
   return (
     <section
-      aria-label="Project memory metrics"
-      className="bg-panel border border-line rounded-xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-line overflow-hidden"
+      aria-label="Size of this memory"
+      className="bg-panel border border-line rounded-xl grid grid-cols-2 lg:grid-cols-[2fr_1fr_1fr] overflow-hidden"
     >
-      {tiles.map(({ label, value, source, note }) => (
-        <div key={label} className="px-4 py-3 flex flex-col justify-between gap-1 min-w-0">
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-muted truncate">{label}</span>
-            <span className={`${SOURCE_STYLE[source]} shrink-0`}>{source}</span>
-          </div>
-          <div className="flex items-baseline gap-2 min-w-0">
-            <span className="text-lg font-semibold tabular-nums text-ink leading-tight">
-              {value}
-            </span>
-            {note && <span className="text-[11px] text-muted truncate">{note}</span>}
-          </div>
+      {groups.map(({ source, how, note, items }, i) => (
+        <div
+          key={source}
+          className={`px-4 py-3 space-y-1 border-line ${
+            i === 0 ? "col-span-2 lg:col-span-1 border-b lg:border-b-0" : i === 1 ? "lg:border-l" : "border-l"
+          }`}
+        >
+          <dl className={items.length > 1 ? "grid grid-cols-3 gap-3" : undefined}>
+            {items.map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-xs text-muted">{label}</dt>
+                <dd className="text-lg font-semibold tabular-nums text-ink leading-tight">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <p title={how} className="text-[11px] text-muted">
+            {source}
+            {note && `, ${note}`}
+          </p>
         </div>
       ))}
     </section>

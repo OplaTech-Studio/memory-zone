@@ -1,7 +1,7 @@
 // Self-check: node --experimental-strip-types src/lib/projectId.check.ts
 // Cases mirror the backend's app/test_groups.py so the two rules can't drift apart.
 import assert from "node:assert";
-import { isValidProjectId, toProjectId } from "./projectId.ts";
+import { isValidProjectId, projectIdFromName, shortProjectName, toProjectId } from "./projectId.ts";
 
 // What the backend rejects (app/test_groups.py).
 assert.equal(isValidProjectId("qc agent"), false, "a space must be rejected");
@@ -23,6 +23,14 @@ assert.equal(toProjectId("a__b__c"), "a_b_c");
 // The invariant that matters: anything non-empty typed in becomes something the backend takes.
 for (const messy of ["my app", "qc.agent", "proj__x", "  ", "!!!", "___", "Tên Dự Án", "a/b\\c"]) {
   assert.equal(isValidProjectId(toProjectId(messy)), true, `toProjectId("${messy}") must be valid`);
+}
+
+assert.equal(projectIdFromName("  Blog Backend! "), "blog-backend");
+assert.equal(projectIdFromName("???"), "", "a name without a usable character has no id");
+
+assert.equal(shortProjectName("github.com/acme/shop"), "acme/shop");
+for (const kept of ["Blog Backend", "acme/shop", "v1.2/notes", "example.com"]) {
+  assert.equal(shortProjectName(kept), kept);
 }
 
 console.log("projectId.check.ts OK");

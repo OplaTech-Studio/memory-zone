@@ -18,7 +18,7 @@ globalThis.fetch = (async (url: string, init: Init) => {
   return { status: nextStatus, ok: nextStatus < 400 } as Response;
 }) as unknown as typeof fetch;
 
-const { normalizeApiBase, jwtFetch, mcpUrl, SESSION_EXPIRED_EVENT } = await import(
+const { normalizeApiBase, jwtFetch, mcpUrl, errorText, SESSION_EXPIRED_EVENT } = await import(
   "./api.ts"
 );
 
@@ -57,5 +57,15 @@ assert.deepEqual(fired, [SESSION_EXPIRED_EVENT]);
 nextStatus = 500;
 await jwtFetch("/projects", "tok");
 assert.equal(fired.length, 1, "only 401 signs the user out");
+
+// Texts written for a person pass as they are; the ones for programs do not reach the page.
+assert.equal(errorText("Project not found", "Could not delete the project."), "Project not found");
+assert.equal(errorText("internal error", "Could not delete the project."), "Could not delete the project.");
+assert.match(errorText("Graphiti engine is not initialized yet.", ""), /still starting/);
+const HALF_DONE = "Graph data was deleted but the project's queue rows were not. Retry this call to finish; it is safe to repeat.";
+assert.match(errorText(HALF_DONE, ""), /Do the same again/);
+// FastAPI answers 422 with a list, which React cannot render.
+assert.equal(errorText([{ loc: ["body", "id"], msg: "Field required" }], "Could not create the project."), "Could not create the project.");
+assert.equal(errorText(undefined, "Could not create the project."), "Could not create the project.");
 
 console.log("api.check.ts OK");

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
-import { API_BASE, SESSION_EXPIRED_EVENT } from "@/lib/api";
+import { API_BASE, NO_CONNECTION, SESSION_EXPIRED_EVENT, errorText } from "@/lib/api";
 
 export function useAuth() {
   const [token, setToken] = useState<string | null>(null);
@@ -27,11 +27,11 @@ export function useAuth() {
         localStorage.setItem("username", data.username);
         setLoginPassword("");
       } else {
-        const errData = await res.json();
-        setLoginError(errData.detail || "Invalid credentials");
+        const errData = await res.json().catch(() => ({}));
+        setLoginError(errorText(errData.detail, "Could not sign in. Try again in a few minutes."));
       }
     } catch {
-      setLoginError("Connection failed");
+      setLoginError(NO_CONNECTION);
     }
   }, [loginUsername, loginPassword]);
 
@@ -56,7 +56,7 @@ export function useAuth() {
   useEffect(() => {
     const onExpired = () => {
       handleLogout();
-      setLoginError("Your session expired. Please sign in again.");
+      setLoginError("Your session has expired. Sign in again.");
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);

@@ -1,7 +1,6 @@
 "use client";
 
-import React from "react";
-import { ArrowRight } from "lucide-react";
+import React, { useState } from "react";
 
 interface LoginProps {
   handleLogin: (e: React.FormEvent) => Promise<void>;
@@ -23,6 +22,17 @@ export default function Login({
   setLoginPassword,
   loginError,
 }: LoginProps) {
+  const [signingIn, setSigningIn] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    setSigningIn(true);
+    try {
+      await handleLogin(e);
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
   return (
     <main className="min-h-screen flex items-center justify-center p-6 bg-canvas text-ink font-sans">
       <div className="w-full max-w-[360px] space-y-6">
@@ -38,12 +48,12 @@ export default function Login({
           </div>
           <h1 className="text-xl font-semibold tracking-tight text-ink">Sign in</h1>
           <p className="text-xs text-muted leading-relaxed">
-            Inspect project memory graphs, auditable facts, and uploaded documents.
+            See what your coding agents know, and where it comes from.
           </p>
         </div>
 
         <form
-          onSubmit={handleLogin}
+          onSubmit={submit}
           className="bg-panel border border-line rounded-xl p-5 space-y-4"
         >
           {loginError && (
@@ -60,10 +70,10 @@ export default function Login({
             <input
               type="text"
               required
+              autoFocus
               value={loginUsername}
               onChange={(e) => setLoginUsername(e.target.value)}
               className={field}
-              placeholder="admin"
               autoComplete="username"
             />
           </label>
@@ -76,17 +86,16 @@ export default function Login({
               value={loginPassword}
               onChange={(e) => setLoginPassword(e.target.value)}
               className={field}
-              placeholder="Enter password"
               autoComplete="current-password"
             />
           </label>
 
           <button
             type="submit"
-            className="btn-accent w-full py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
+            disabled={signingIn}
+            className="btn-accent w-full py-2.5 text-sm cursor-pointer disabled:opacity-60"
           >
-            <span>Sign in</span>
-            <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            {signingIn ? "Signing in…" : "Sign in"}
           </button>
         </form>
       </div>

@@ -64,11 +64,11 @@ export type SkipReason = "unsupported" | "vendor" | "boilerplate" | "tiny" | "du
 
 /** Why a file was held back, in words for the person who chose it. */
 export const SKIP_LABELS: Record<SkipReason, string> = {
-  unsupported: "unsupported file type",
-  vendor: "inside a dependency or build folder",
-  boilerplate: "licence or changelog boilerplate",
-  tiny: "too small to hold anything",
-  duplicate: "identical content to another file here",
+  unsupported: "This type cannot be read. Use Markdown, text, PDF, .docx, .pptx or .xlsx.",
+  vendor: "Hidden, or in a folder for dependencies or build output.",
+  boilerplate: "Standard text such as a licence or a changelog.",
+  tiny: "Almost empty.",
+  duplicate: "The same content as another file you chose.",
 };
 
 /** Only these can be overridden — an unsupported type would just come back a 400. */
@@ -96,6 +96,40 @@ export interface SkippedFile extends PickedFile {
 export interface Picked {
   files: PickedFile[];
   skipped: SkippedFile[];
+}
+
+/** One chosen file on its way into memory. */
+export interface UploadItem extends PickedFile {
+  state: "waiting" | "uploading" | "done" | "failed" | "held";
+  /** Send it even if memory holds the same bytes. */
+  force: boolean;
+  /** Why it was not uploaded. */
+  note?: string;
+  /** The button that sends it after all. Without one, sending it again changes nothing. */
+  again?: "Upload anyway" | "Try again" | "Upload";
+  replaced?: boolean;
+}
+
+/** What became of an upload, in one sentence. The reasons stand with the files. */
+export function uploadSummary(items: UploadItem[]): string {
+  if (items.length === 0) return "There are no files in what you chose.";
+  const count = (state: UploadItem["state"]) => items.filter((i) => i.state === state).length;
+  if (count("held") === items.length) return "Nothing was uploaded.";
+
+  const done = count("done");
+  const replaced = items.filter((i) => i.replaced).length;
+  const all = replaced === done;
+  return (
+    [
+      { n: done, what: all ? "uploaded in place of an older version" : "uploaded" },
+      { n: all ? 0 : replaced, what: "of them in place of an older version" },
+      { n: count("failed"), what: "could not be uploaded" },
+      { n: count("held"), what: "left out" },
+    ]
+      .filter(({ n }) => n > 0)
+      .map(({ n, what }, i) => `${n}${i === 0 ? ` file${n === 1 ? "" : "s"}` : ""} ${what}`)
+      .join(", ") + "."
+  );
 }
 
 function lastSegment(path: string): string {

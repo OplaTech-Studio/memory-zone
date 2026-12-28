@@ -1,11 +1,12 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { jwtFetch } from "@/lib/api";
+import { NO_CONNECTION, jwtFetch } from "@/lib/api";
 import type { ApiKey } from "@/types";
 
 export function useApiKeys(token: string | null, showNotice: (msg: string) => void) {
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -18,7 +19,9 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
         const data = await res.json();
         setApiKeys(data || []);
       }
+      setLoadFailed(!res.ok);
     } catch (err) {
+      setLoadFailed(true);
       console.error("Error loading keys:", err);
     }
   }, [token]);
@@ -38,34 +41,44 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
         setOneTimeSecret(data.raw_key);
         setCopied(false);
         fetchApiKeys();
+      } else {
+        showNotice("Could not create the key. Try again.");
       }
-    } catch (err) {
-      console.error("Error generating API key:", err);
+    } catch {
+      showNotice(NO_CONNECTION);
     }
-  }, [token, newKeyName, fetchApiKeys]);
+  }, [token, newKeyName, fetchApiKeys, showNotice]);
 
   const handleRevokeKey = useCallback(async (id: string) => {
     if (!token) return;
-    if (!confirm("Are you sure you want to revoke this API Key? Agents using this key will immediately be blocked.")) return;
+    if (!confirm("Revoke this key? Agents that use it lose access within a minute. This cannot be undone.")) return;
     try {
       const res = await jwtFetch(`/api-keys/${id}`, token, { method: "DELETE" });
       if (res.ok) {
-        showNotice("API Key revoked successfully.");
+        showNotice("Key revoked.");
         fetchApiKeys();
+      } else {
+        showNotice("Could not revoke the key. Try again.");
       }
-    } catch (err) {
-      console.error("Error revoking API key:", err);
+    } catch {
+      showNotice(NO_CONNECTION);
     }
   }, [token, fetchApiKeys, showNotice]);
 
-  const handleCopyToClipboard = useCallback((text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    showNotice("Key copied to clipboard!");
+  const handleCopyToClipboard = useCallback(async (text: string) => {
+    try {
+      // Absent on a page served over plain http, and the key is shown only this once.
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      showNotice("Key copied.");
+    } catch {
+      showNotice("Could not copy the key. Select it and copy it by hand.");
+    }
   }, [showNotice]);
 
   return {
     apiKeys,
+    loadFailed,
     newKeyName,
     setNewKeyName,
     oneTimeSecret,

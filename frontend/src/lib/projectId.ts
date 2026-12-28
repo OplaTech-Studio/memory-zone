@@ -18,9 +18,12 @@ export function toProjectId(raw: string): string {
     .replace(/_{2,}/g, "_"); // "__" is the reserved agent separator
 }
 
-/** A stable colour per project, so the same project looks the same everywhere it appears. */
-export function projectColor(id: string): string {
-  let h = 0;
-  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 360;
-  return `hsl(${h} 70% 58%)`;
+/** The id a new project gets from its name: "Blog Backend" -> "blog-backend". */
+export function projectIdFromName(name: string): string {
+  return toProjectId(name.trim().toLowerCase()).replace(/^-+|-+$/g, "");
+}
+
+/** A repository's name without its host: "github.com/acme/shop" -> "acme/shop". */
+export function shortProjectName(name: string): string {
+  return name.replace(/^[\w-]+(\.[\w-]+)+\/(?=[^/\s]+\/)/, "");
 }

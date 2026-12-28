@@ -1,10 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import { Plus, Pencil, Check, X, Eraser, Trash2, ArrowRight } from "lucide-react";
+import { formatDate } from "@/lib/formatDate";
 import type { Project } from "@/types";
-import { toProjectId } from "@/lib/projectId";
-import { Dot } from "./Sidebar";
+import { projectIdFromName, toProjectId } from "@/lib/projectId";
 import ConfirmDialog from "./ConfirmDialog";
 
 interface ProjectsPanelProps {
@@ -13,30 +12,38 @@ interface ProjectsPanelProps {
   setProjectId: (id: string) => void;
   createProject: (id: string, name: string) => Promise<Project | null>;
   renameProject: (id: string, name: string) => Promise<unknown>;
-  flushProject: (id: string) => Promise<{ deleted?: { graph_nodes?: Record<string, number> } } | null>;
+  flushProject: (id: string) => Promise<unknown>;
   deleteProject: (id: string) => Promise<unknown>;
   showNotice: (msg: string) => void;
+  /** The list could not be read, so an empty one does not mean that there are no projects. */
+  loadFailed?: boolean;
 }
 
 const inputCls =
   "bg-panel-2 border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:border-line-strong transition-colors";
+const rowActionCls =
+  "px-2 py-1 rounded-md text-xs text-ink-2 hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer";
+const rowDangerCls =
+  "px-2 py-1 rounded-md text-xs text-ink-2 hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer";
 
 export default function ProjectsPanel(props: ProjectsPanelProps) {
   const [newName, setNewName] = useState("");
   const [newId, setNewId] = useState("");
   const [idTouched, setIdTouched] = useState(false);
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
-  const [confirm, setConfirm] = useState<{ kind: "flush" | "delete"; project: Project } | null>(null);
+  const [confirm, setConfirm] = useState<{ kind: "clear" | "delete"; project: Project } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const derivedId = idTouched ? newId : toProjectId(newName.trim().toLowerCase()).replace(/^-+|-+$/g, "");
+  const derivedId = idTouched ? newId : projectIdFromName(newName);
+  // The server answers a taken id with the project that has it, which would look like a new one.
+  const taken = props.projects.find((p) => p.id === derivedId);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!derivedId) return;
+    if (!derivedId || taken) return;
     const created = await props.createProject(derivedId, newName.trim());
     if (created) {
-      props.showNotice(`Project "${created.name}" ready.`);
+      props.showNotice(`Project "${created.name}" created and opened.`);
       props.setProjectId(created.id);
       setNewName("");
       setNewId("");
@@ -53,36 +60,24 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
     if (!confirm) return;
     const { kind, project } = confirm;
     setBusy(true);
-    try {
-      if (kind === "flush") {
-        const body = await props.flushProject(project.id);
-        if (body) {
-          const total = Object.values(body.deleted?.graph_nodes ?? {}).reduce((a, b) => a + b, 0);
-          props.showNotice(`Memory of "${project.name}" flushed — ${total} graph nodes deleted.`);
-        }
-      } else if (await props.deleteProject(project.id)) {
-        props.showNotice(`Project "${project.name}" deleted.`);
-        if (project.id === props.projectId) {
-          const next = props.projects.find((p) => p.id !== project.id);
-          props.setProjectId(next?.id ?? "");
-        }
-      }
-    } finally {
-      setBusy(false);
-      setConfirm(null);
+    const done = await (kind === "clear" ? props.flushProject(project.id) : props.deleteProject(project.id));
+    setBusy(false);
+    if (!done) return; // the notice says why, and the dialog stays for another try
+    setConfirm(null);
+    if (kind === "clear") {
+      props.showNotice(`Memory of "${project.name}" cleared.`);
+      return;
+    }
+    props.showNotice(`Project "${project.name}" deleted.`);
+    if (project.id === props.projectId) {
+      props.setProjectId(props.projects.find((p) => p.id !== project.id)?.id ?? "");
     }
   };
 
   return (
     <div className="space-y-5">
       <form onSubmit={handleCreate} className="bg-panel border border-line rounded-xl p-5 space-y-3.5">
-        <div>
-          <h2 className="text-sm font-semibold text-ink">New project</h2>
-          <p className="text-xs text-muted mt-0.5">
-            One project per codebase or topic. Agents select it with the{" "}
-            <code className="font-mono text-ink-2">X-Zep-Project-Id</code> header.
-          </p>
-        </div>
+        <h2 className="text-sm font-semibold text-ink">New project</h2>
         <div className="flex flex-wrap gap-2.5 items-start">
           <div className="flex-1 min-w-[200px]">
             <label htmlFor="new-project-name" className="block text-[11px] font-medium text-muted mb-1">
@@ -99,11 +94,12 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
           </div>
           <div className="flex-1 min-w-[180px]">
             <label htmlFor="new-project-id" className="block text-[11px] font-medium text-muted mb-1">
-              Identifier
+              Id
             </label>
             <input
               id="new-project-id"
               required
+              aria-describedby="new-project-id-note"
               value={derivedId}
               onChange={(e) => {
                 setIdTouched(true);
@@ -112,118 +108,115 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
               placeholder="e.g. blog-backend"
               className={`${inputCls} w-full font-mono`}
             />
-            <p className="text-[11px] text-muted pt-1">
-              Letters, digits, - and _. Fixed after creation.
+            <p id="new-project-id-note" className={`text-[11px] pt-1 ${taken ? "text-amber-300" : "text-muted"}`}>
+              {taken
+                ? `"${taken.name}" already has this id. Choose another one.`
+                : "Agents find the project by this id. It cannot be changed later."}
             </p>
           </div>
-          <div className="pt-5">
-            <button type="submit" className="btn-accent px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer">
-              <Plus className="w-3.5 h-3.5" /> Create
+          <div className="pt-[20.5px]">
+            <button
+              type="submit"
+              disabled={!!taken}
+              className="btn-accent px-3.5 py-[7px] text-xs cursor-pointer disabled:opacity-40"
+            >
+              Create project
             </button>
           </div>
         </div>
       </form>
 
       <div className="bg-panel border border-line rounded-xl overflow-hidden">
-        <div className="px-5 py-3 border-b border-line text-xs font-medium text-muted bg-panel-2/40">
-          {props.projects.length} project{props.projects.length === 1 ? "" : "s"}
-        </div>
         {props.projects.length === 0 ? (
-          <p className="text-center py-12 text-xs text-muted">No projects yet. Create one above.</p>
+          <p className="text-center py-12 px-5 text-xs text-muted">
+            {props.loadFailed
+              ? "Could not load the projects. Click Refresh at the top to try again."
+              : "No projects yet. Name the first one above, or connect an agent: kode creates its own."}
+          </p>
         ) : (
           <ul className="divide-y divide-line">
             {props.projects.map((p) => {
               const isEditing = editing?.id === p.id;
               const isCurrent = p.id === props.projectId;
               return (
-                <li key={p.id} className="flex items-center gap-3 px-5 py-3 hover:bg-panel-2/60 transition-colors">
-                  <Dot id={p.id} size={8} />
-                  <div className="flex-1 min-w-0">
+                <li key={p.id} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-5 py-3">
+                  <div className="grow basis-52 min-w-0">
                     {isEditing ? (
                       <div className="flex items-center gap-1.5">
                         <input
                           autoFocus
-                          aria-label={`Rename project ${p.name}`}
+                          aria-label={`New name for ${p.name}`}
                           value={editing.name}
                           onChange={(e) => setEditing({ id: p.id, name: e.target.value })}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") handleRename();
                             if (e.key === "Escape") setEditing(null);
                           }}
-                          className={`${inputCls} py-1`}
+                          className={`${inputCls} flex-1 min-w-0 max-w-80 py-1`}
                         />
                         <button
                           type="button"
                           onClick={handleRename}
-                          aria-label="Save project name"
-                          className="p-1.5 text-emerald-400 hover:bg-emerald-500/10 rounded-md transition-colors cursor-pointer"
-                          title="Save"
+                          disabled={!editing.name.trim()}
+                          className={`${rowActionCls} disabled:opacity-40`}
                         >
-                          <Check className="w-3.5 h-3.5" />
+                          Save
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditing(null)}
-                          aria-label="Cancel rename"
-                          className="p-1.5 text-muted hover:text-ink hover:bg-panel-3 rounded-md transition-colors cursor-pointer"
-                          title="Cancel"
-                        >
-                          <X className="w-3.5 h-3.5" />
+                        <button type="button" onClick={() => setEditing(null)} className={rowActionCls}>
+                          Cancel
                         </button>
                       </div>
                     ) : (
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-ink truncate">{p.name}</span>
+                        <span className="text-[13px] font-semibold text-ink break-words min-w-0">{p.name}</span>
                         {isCurrent && (
-                          <span className="text-[11px] font-medium text-ink-2 bg-panel-3 border border-line-strong px-1.5 py-0.5 rounded">
-                            Active
+                          <span className="text-[11px] font-medium text-ink-2 bg-panel-3 border border-line-strong px-1.5 py-0.5 rounded shrink-0">
+                            Open now
                           </span>
                         )}
                       </div>
                     )}
-                    <div className="text-[11px] text-muted font-mono truncate mt-0.5">
-                      {p.id} · created {new Date(p.created_at).toLocaleDateString()}
-                    </div>
+                    <p className="text-[11px] text-muted break-words mt-0.5">
+                      <span className="font-mono">{p.id}</span>
+                      {" · "}
+                      <span className="whitespace-nowrap">created {formatDate(p.created_at)}</span>
+                    </p>
                   </div>
                   {!isEditing && (
-                    <div className="flex items-center gap-0.5 shrink-0">
+                    <div className="flex items-center gap-0.5 -ml-2 sm:ml-0">
                       {!isCurrent && (
                         <button
                           type="button"
                           onClick={() => props.setProjectId(p.id)}
-                          aria-label={`Switch to project ${p.name}`}
-                          className="p-1.5 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer"
-                          title="Open"
+                          aria-label={`Open ${p.name}`}
+                          className={rowActionCls}
                         >
-                          <ArrowRight className="w-3.5 h-3.5" />
+                          Open
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={() => setEditing({ id: p.id, name: p.name })}
-                        aria-label={`Rename project ${p.name}`}
-                        className="p-1.5 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer"
-                        title="Rename"
+                        aria-label={`Rename ${p.name}`}
+                        className={rowActionCls}
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        Rename
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirm({ kind: "flush", project: p })}
-                        aria-label={`Flush memory for ${p.name}`}
-                        className="p-1.5 rounded-md text-muted hover:text-amber-400 hover:bg-amber-500/10 transition-colors cursor-pointer"
-                        title="Flush memory (keep project)"
+                        onClick={() => setConfirm({ kind: "clear", project: p })}
+                        aria-label={`Clear memory of ${p.name}`}
+                        className={rowDangerCls}
                       >
-                        <Eraser className="w-3.5 h-3.5" />
+                        Clear memory
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirm({ kind: "delete", project: p })}
-                        aria-label={`Delete project ${p.name}`}
-                        className="p-1.5 rounded-md text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer"
-                        title="Delete project"
+                        aria-label={`Delete ${p.name}`}
+                        className={rowDangerCls}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete
                       </button>
                     </div>
                   )}
@@ -238,15 +231,24 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
         open={!!confirm}
         onClose={() => setConfirm(null)}
         onConfirm={handleConfirm}
-        title={confirm?.kind === "delete" ? "Delete project" : "Flush project memory"}
+        title={
+          confirm?.kind === "delete"
+            ? `Delete ${confirm.project.name}?`
+            : `Clear the memory of ${confirm?.project.name}?`
+        }
         message={
           confirm?.kind === "delete"
-            ? `Permanently delete "${confirm.project.name}" (${confirm.project.id}) and all of its memory and documents. This cannot be undone.`
-            : `Permanently delete ALL memory of "${confirm?.project.name}" — every episode, entity, fact, community and knowledge-base document. The project itself is kept. This cannot be undone.`
+            ? `Deleted: all facts, entities, episodes, summaries and documents, the code index, the usage numbers, and the conversations and plans that kode shares between your machines.
+
+There is no backup. If an agent still sends its code here, the project comes back, empty.`
+            : `Deleted: all facts, entities, episodes, summaries and documents.
+
+Kept: the project, its code index, its usage numbers, and the conversations and plans that kode shares between your machines.
+
+There is no backup: kode drops its copies too at the next sync.`
         }
-        confirmLabel={confirm?.kind === "delete" ? "Delete" : "Flush memory"}
+        confirmLabel={confirm?.kind === "delete" ? "Delete project" : "Clear memory"}
         loading={busy}
-        variant="danger"
       />
     </div>
   );

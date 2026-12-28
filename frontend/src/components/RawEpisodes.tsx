@@ -1,68 +1,107 @@
 "use client";
 
-import { Trash2, FileText } from "lucide-react";
+import { useState } from "react";
+import { Trash2 } from "lucide-react";
 
+import ConfirmDialog from "@/components/ConfirmDialog";
+import { NothingToShow } from "@/components/FactLedger";
+import { formatDate } from "@/lib/formatDate";
 import type { Episode } from "@/types";
 
 interface RawEpisodesProps {
   episodes: Episode[];
   handleDeleteEpisode: (uuid: string) => Promise<void>;
+  /** Older episodes the project has beyond the ones that were loaded for this list. */
+  notListed?: number;
+  loading?: boolean;
+  failed?: boolean;
+}
+
+/** Who sent an episode and when, and its words with their line breaks. */
+export function EpisodeEntry({ episode }: { episode: Episode }) {
+  const [open, setOpen] = useState(false);
+  const long = episode.content.length > 900 || episode.content.split("\n").length > 8;
+  return (
+    <div className="w-full min-w-0 max-w-3xl space-y-1.5">
+      <p className="text-xs text-muted break-words">
+        <span title={episode.source_description}>{episode.name}</span> ·{" "}
+        <span title={`Episode ${episode.uuid}`}>{formatDate(episode.created_at)}</span>
+      </p>
+      <p
+        className={`text-sm text-ink leading-relaxed whitespace-pre-wrap break-words ${
+          long && !open ? "line-clamp-8" : ""
+        }`}
+      >
+        {episode.content}
+      </p>
+      {long && (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="text-xs text-ink-2 hover:text-ink underline underline-offset-2 decoration-line-strong cursor-pointer"
+        >
+          {open ? "Show less" : "Show the whole episode"}
+        </button>
+      )}
+    </div>
+  );
 }
 
 export default function RawEpisodes({
   episodes,
   handleDeleteEpisode,
+  notListed = 0,
+  loading,
+  failed,
 }: RawEpisodesProps) {
+  const [deleting, setDeleting] = useState<Episode | null>(null);
+
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
-      <div className="px-5 py-4 border-b border-line">
-        <h2 className="text-sm font-semibold text-ink">Source episodes</h2>
-        <p className="text-xs text-muted mt-0.5">
-          Raw ingested logs. Deleting an episode cascades to facts derived exclusively from it.
-        </p>
-      </div>
-
       {episodes.length > 0 ? (
-        <ul className="divide-y divide-line">
-          {episodes.map((ep) => (
-            <li
-              key={ep.uuid}
-              className="px-5 py-4 flex justify-between items-start gap-4 hover:bg-panel-2/60 transition-colors"
-            >
-              <div className="space-y-1.5 min-w-0">
-                <div className="flex items-center gap-2.5 flex-wrap text-xs">
-                  <span className="px-1.5 py-0.5 bg-panel-3 border border-line rounded font-mono text-[11px] text-ink-2">
-                    {ep.uuid.substring(0, 8)}
-                  </span>
-                  <span className="font-medium text-ink">{ep.name}</span>
-                  <span className="text-muted">
-                    {new Date(ep.created_at).toLocaleString()}
-                  </span>
-                </div>
-                <p className="text-xs text-ink-2 leading-relaxed">{ep.content}</p>
-                <p className="text-[11px] text-muted">
-                  Source: <span className="text-ink-2">{ep.source_description}</span>
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => handleDeleteEpisode(ep.uuid)}
-                className="p-1.5 text-muted hover:text-red-400 hover:bg-red-500/10 rounded-md transition-colors cursor-pointer shrink-0"
-                title="Delete episode and derived facts"
-                aria-label={`Delete episode ${ep.name}`}
+        <>
+          <p className="px-5 py-3 border-b border-line text-xs text-muted leading-relaxed">
+            {episodes.length.toLocaleString("en")} {episodes.length === 1 ? "episode" : "episodes"}, newest
+            first. Facts are taken from what is said in them.
+            {notListed > 0 &&
+              ` ${notListed.toLocaleString("en")} older ones are not in this list, search memory to find them.`}
+          </p>
+          <ul className="divide-y divide-line">
+            {episodes.map((ep) => (
+              <li
+                key={ep.uuid}
+                className="px-5 py-4 flex flex-col sm:flex-row sm:justify-between items-start gap-x-4 gap-y-2 hover:bg-panel-2/60 transition-colors"
               >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </li>
-          ))}
-        </ul>
+                <EpisodeEntry episode={ep} />
+                <button
+                  type="button"
+                  onClick={() => setDeleting(ep)}
+                  aria-label={`Delete episode ${ep.name}, ${formatDate(ep.created_at)}`}
+                  className="inline-flex items-center gap-1.5 -ml-2 sm:ml-0 sm:-mr-2 sm:-mt-1.5 px-2 py-1.5 rounded-md text-xs text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+                >
+                  <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : (
-        <div className="py-14 flex flex-col items-center justify-center text-center">
-          <FileText className="w-6 h-6 text-faint mb-2" aria-hidden="true" />
-          <p className="text-xs text-muted">No episodes recorded yet.</p>
-        </div>
+        <NothingToShow what="episodes" loading={loading} failed={failed} />
       )}
+
+      <ConfirmDialog
+        open={deleting !== null}
+        onClose={() => setDeleting(null)}
+        onConfirm={() => {
+          if (deleting) handleDeleteEpisode(deleting.uuid);
+          setDeleting(null);
+        }}
+        title="Delete this episode for good?"
+        message={`The facts that were first taken from “${deleting?.name}” of ${formatDate(deleting?.created_at)} are deleted with it, even if a later episode says the same. You cannot take this back.`}
+        confirmLabel="Delete episode and its facts"
+      />
     </div>
   );
 }

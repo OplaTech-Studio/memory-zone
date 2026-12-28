@@ -1,12 +1,13 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { jwtFetch } from "@/lib/api";
+import { NO_CONNECTION, errorText, jwtFetch } from "@/lib/api";
 import type { Project } from "@/types";
 
 /** The project list and every change to it. Each mutation re-fetches the list. */
 export function useProjects(token: string | null, showNotice: (msg: string) => void) {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [listState, setListState] = useState<"loading" | "ready" | "failed">("loading");
 
   const fetchProjects = useCallback(async (): Promise<Project[]> => {
     if (!token) return [];
@@ -15,11 +16,13 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
       if (res.ok) {
         const data: Project[] = (await res.json()) || [];
         setProjects(data);
+        setListState("ready");
         return data;
       }
     } catch (err) {
       console.error("Error loading projects:", err);
     }
+    setListState("failed");
     return [];
   }, [token]);
 
@@ -30,13 +33,13 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
         const res = await jwtFetch(path, token, init);
         const body = await res.json().catch(() => ({}));
         if (!res.ok) {
-          showNotice(body.detail || failMsg);
+          showNotice(errorText(body.detail, failMsg));
           return null;
         }
         await fetchProjects();
         return body;
       } catch {
-        showNotice(`Network error: ${failMsg.toLowerCase()}`);
+        showNotice(NO_CONNECTION);
         return null;
       }
     },
@@ -49,7 +52,7 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, name: name || id }),
-      }, "Failed to create project"),
+      }, "Could not create the project. Try again."),
     [mutate],
   );
 
@@ -59,7 +62,7 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name }),
-      }, "Failed to rename project"),
+      }, "Could not rename the project. Try again."),
     [mutate],
   );
 
@@ -68,16 +71,16 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
   const flushProject = useCallback(
     async (id: string) =>
       mutate(`/projects/${id}/memory?confirm=${encodeURIComponent(id)}`, { method: "DELETE" },
-        "Failed to flush project memory"),
+        "Could not clear the memory of this project. Try again."),
     [mutate],
   );
 
   const deleteProject = useCallback(
     async (id: string) =>
       mutate(`/projects/${id}?confirm=${encodeURIComponent(id)}`, { method: "DELETE" },
-        "Failed to delete project"),
+        "Could not delete the project. Try again."),
     [mutate],
   );
 
-  return { projects, fetchProjects, createProject, renameProject, flushProject, deleteProject };
+  return { projects, listState, fetchProjects, createProject, renameProject, flushProject, deleteProject };
 }

@@ -1,36 +1,40 @@
 "use client";
 
 import { History, RefreshCw } from "lucide-react";
+import { formatDate } from "@/lib/formatDate";
 
 interface SagaItem {
   uuid: string;
   name: string;
   summary: string | null;
-  created_at: string;
+  created_at: string | null;
   last_summarized_at: string | null;
+  episodes_linked: number;
 }
 
 interface SagasViewProps {
-  projectId: string;
   handleRunSagas: () => Promise<void>;
   runningSagas: boolean;
   sagasList: SagaItem[];
+  /** The list could not be loaded, which is not the same as having none. */
+  failed: boolean;
 }
 
 export default function SagasView({
   handleRunSagas,
   runningSagas,
   sagasList,
+  failed,
 }: SagasViewProps) {
+  const summarized = sagasList.filter((saga) => saga.summary).length;
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
       <div className="px-5 py-4 border-b border-line flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-ink">Sagas</h2>
-          <p className="text-xs text-muted mt-0.5">
-            Rolling session summaries built from grouped episodes.
-          </p>
-        </div>
+        <p className="text-xs text-muted leading-relaxed">
+          {sagasList.length > 0
+            ? `${summarized} of ${sagasList.length} have a summary.`
+            : "Made from the sessions and documents of this project."}
+        </p>
 
         <button
           type="button"
@@ -46,7 +50,7 @@ export default function SagasView({
           ) : (
             <>
               <History className="w-3.5 h-3.5" />
-              <span>Run summarization</span>
+              <span>Summarize sagas</span>
             </>
           )}
         </button>
@@ -55,36 +59,29 @@ export default function SagasView({
       {sagasList.length > 0 ? (
         <ul className="divide-y divide-line">
           {sagasList.map((saga) => (
-            <li
-              key={saga.uuid}
-              className="px-5 py-4 space-y-2.5 hover:bg-panel-2/60 transition-colors"
-            >
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-xs font-semibold text-ink">{saga.name}</span>
-                <span className="text-[11px] text-muted font-mono">{saga.uuid}</span>
-              </div>
-              <div className="bg-panel-2 border border-line rounded-lg p-3 text-xs text-ink-2 leading-relaxed">
+            <li key={saga.uuid} className="px-5 py-4">
+              <p className="max-w-3xl text-pretty text-[13px] leading-relaxed text-ink">
                 {saga.summary || (
                   <span className="text-muted">
-                    Not summarized yet. Run summarization above to generate a rolling summary.
+                    {saga.episodes_linked === 0
+                      ? "Nothing to summarize, because it has no episodes."
+                      : "No summary yet. Click Summarize sagas to write one."}
                   </span>
                 )}
-              </div>
-              <div className="flex items-center justify-between flex-wrap gap-2 text-[11px] text-muted">
-                <span>Created {new Date(saga.created_at).toLocaleString()}</span>
-                <span>
-                  Last summarized:{" "}
-                  {saga.last_summarized_at
-                    ? new Date(saga.last_summarized_at).toLocaleString()
-                    : "Never"}
-                </span>
-              </div>
+              </p>
+              <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
+                <span className="break-all">{saga.name.replace(/^doc__/, "Document ")}</span>
+                {saga.created_at && <span>Started {formatDate(saga.created_at)}</span>}
+                {saga.last_summarized_at && <span>Summarized {formatDate(saga.last_summarized_at)}</span>}
+              </p>
             </li>
           ))}
         </ul>
       ) : (
         <div className="px-5 py-14 text-center text-xs text-muted">
-          No sagas found for this project. Ingest episodes with a session identifier to create one.
+          {failed
+            ? "Could not load the sagas. Click Refresh at the top to try again."
+            : "No sagas yet. One starts when an agent saves a conversation, or when you add a document."}
         </div>
       )}
     </div>
