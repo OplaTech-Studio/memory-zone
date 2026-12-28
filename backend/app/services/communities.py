@@ -6,6 +6,7 @@
   A rebuild in one project emptied all the others, and one that failed left none.
 - It embeds the name that the model gave a community, also when that is empty. Embedding
   providers refuse an empty text, so one community without a name ended the whole rebuild.
+- It asks for a sentence as the name. All of them began with "This summary describes".
 - An entity without a summary tells the model nothing, and those of the facts that agents store
   themselves (``POST /facts``, no LLM involved) have none.
 
@@ -14,13 +15,42 @@ Here the new communities are complete before the old ones of the project go.
 
 import asyncio
 
+from graphiti_core.prompts.models import Message
 from graphiti_core.utils.maintenance import community_operations
+from pydantic import BaseModel, Field
 
 # Communities that are summarized at the same time. Each asks the model several times over, and
 # providers refuse bursts.
 _AT_ONCE = 3
 # Facts that stand in for the summary an entity does not have.
 _FACTS_PER_ENTITY = 5
+# A longer name is a sentence after all.
+_MAX_NAME = 60
+
+
+class Topic(BaseModel):
+    name: str = Field(description="The topic in two to five words, not a sentence")
+
+
+async def _name_topic(llm_client, summary: str) -> str:
+    answer = await llm_client.generate_response(
+        [
+            Message(role="system", content="You name topics for a table of contents."),
+            Message(
+                role="user",
+                content="Name the topic of this text in two to five words, in the language of the text. "
+                "Name the thing itself, such as \"Refunds and payments\". No sentence, and no words "
+                f"about the text.\n\n{summary}",
+            ),
+        ],
+        response_model=Topic,
+        prompt_name="communities.name_topic",
+    )
+    return (answer.get("name") or "").strip().rstrip(".")
+
+
+# build_community looks it up in its module when it is called.
+community_operations.generate_summary_description = _name_topic
 
 
 async def rebuild_communities(graphiti, group_ids: list[str]) -> int:
@@ -36,7 +66,7 @@ async def rebuild_communities(graphiti, group_ids: list[str]) -> int:
                 entity.summary = " ".join([f"{entity.name}.", *facts.get(entity.uuid, [])])
         async with gate:
             node, edges = await community_operations.build_community(graphiti.llm_client, cluster)
-            if not node.name.strip():
+            if not 0 < len(node.name) <= _MAX_NAME:
                 node.name = max(cluster, key=lambda e: len(facts.get(e.uuid, []))).name
             await node.generate_name_embedding(graphiti.embedder)
         return node, edges

@@ -59,15 +59,16 @@ class _Driver:
 class _Model:
     """Answers like a model that was given nothing to say when a summary is empty."""
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, name: str = "") -> None:
         self.fail = fail
+        self.name = name
         self.asked: list[str] = []
 
     async def generate_response(self, messages, **kw):
         if self.fail:
             raise RuntimeError("the provider is away")
         self.asked.append(str(messages[-1].content))
-        return {"summary": "what they have in common", "description": ""}
+        return {"summary": "what they have in common", "name": self.name}
 
 
 class _Embedder:
@@ -99,6 +100,15 @@ def check_rebuild() -> None:
         print("1 OK  a rebuild replaces the communities of its own project only, the old ones last")
         assert "Refunds are allowed within 14 days." in model.asked[0], model.asked[0]
         print("1 OK  an entity without a summary is described by its facts")
+
+        sentence = "This summary describes how the shop gives money back to its customers."
+        for name, want in (("Refunds and payments.", "Refunds and payments"), (sentence, "refund")):
+            driver = _Driver({a.uuid: ["Refunds go through Stripe."]})
+            graphiti = SimpleNamespace(driver=driver, llm_client=_Model(name=name), embedder=_Embedder())
+            asyncio.run(rebuild_communities(graphiti, ["mine"]))
+            names = [p["name"] for q, p in driver.queries if "Community" in q and "name" in p]
+            assert names == [want], names
+        print("1 OK  a community has the name of its topic, or of its main entity")
 
         driver, model = _Driver({}), _Model(fail=True)
         graphiti = SimpleNamespace(driver=driver, llm_client=model, embedder=_Embedder())

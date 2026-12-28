@@ -37,7 +37,7 @@ class Model:
     async def generate_response(self, messages, **kw):
         if self.fail:
             raise RuntimeError("the provider is away")
-        return {"summary": "what they have in common", "description": ""}
+        return {"summary": "what they have in common", "name": ""}
 
 
 class Embedder:
