@@ -369,6 +369,13 @@ clips | noi dung nhay cam ai duyet | c45
 editor | mau chu dao cua giao dien la gi | e11
 editor | ban nhap luu o dau khi mat mang | e35
 """,
+    # Both ways to set the mark on oa, oe and uy are in use; the facts have the other one.
+    "other place of the mark": """
+bakery | huỷ đơn thì ghi lại ở đâu | b43
+bakery | hoá đơn điện tử phát hành qua bên nào | b06
+ferry | khoá riêng để ký QR nằm ở đâu | f10
+lab | công thức hoá học hiển thị bằng gì | l28
+""",
     # Another word for the same thing, in the same language.
     "other words": """
 bakery | xuất bản phiên bản mới vào ngày nào trong tuần | b50

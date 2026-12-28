@@ -7,6 +7,9 @@ six projects against a real Neo4j 5.26+. Skipped unless MZ_NEO4J_TEST_URI is set
     python -m app.test_search_quality --compare before.json  # both, side by side
     python -m app.test_search_quality --speed                # 100, 1,000 and 10,000 facts too
 
+An older version is measured by copying this file and search_quality_data.py into its app/ and
+running it there with --output. The run fails when the search finds less than FLOORS.
+
 No model takes part. The embedder here gives every text a direction of its own, so no two are
 alike and only the words of a question can find a fact: the least that the search does when
 embeddings add nothing. The app is started the way the server starts it, and asked over HTTP as
@@ -85,23 +88,70 @@ def rows(table: str) -> list[list[str]]:
     return [[cell.strip() for cell in line.split(" | ")] for line in table.strip().splitlines()]
 
 
-def wire_facts(alias: str) -> list[dict]:
+def wire_facts(alias: str, place: str = "") -> list[dict]:
     out = []
     for n, (key, subject, relation, obj, detail) in enumerate(rows(FACTS[alias])):
         key, _, replaced = key.partition(" < ")
         out.append({
-            "id": fact_id(alias, key), "subject": subject, "relation": relation, "object": obj,
+            "id": fact_id(place + alias, key), "subject": subject, "relation": relation, "object": obj,
             "fact": f"{subject} {relation} {obj}: {detail}",
             "valid_at": f"2026-{1 + n // 25:02d}-{1 + n % 25:02d}T09:00:00+00:00",
-            "supersedes": [fact_id(alias, replaced)] if replaced else [], "source": "kode",
+            "supersedes": [fact_id(place + alias, replaced)] if replaced else [], "source": "kode",
         })
     return out
+
+
+def often_changed(alias: str, times: int = 40) -> list[dict]:
+    """One fact that got a new value again and again, as a version or a state does. The last one
+    is the one that holds."""
+    return [{
+        "id": fact_id(alias, f"v{n}"), "subject": "bản phát hành", "relation": "is_at",
+        "object": f"1.{n}.0", "fact": f"bản phát hành is_at 1.{n}.0: bản mới nhất trên production",
+        "valid_at": f"2026-04-{1 + n // 24:02d}T{n % 24:02d}:00:00+00:00", "source": "kode",
+        "supersedes": [fact_id(alias, f"v{n - 1}")] if n else [],
+    } for n in range(times)]
+
+
+CHANGED_OFTEN = {"changed 40 times": """
+often | bản phát hành mới nhất trên production là bản nào | v39
+often | ban phat hanh hien tai | v39
+often | production đang chạy bản phát hành nào | v39
+"""}
+
+
+# What someone pastes before the question. Nothing in it is about the question.
+PASTED = """Sáng nay mình ngồi đọc lại nhật ký của tuần trước rồi viết vài dòng cho cả đội cùng biết.
+Hôm thứ hai trời mưa nên mọi người tới trễ, buổi họp bắt đầu muộn hơn thường lệ và kéo dài tới
+trưa. Sau đó chúng mình ăn bún chả ở quán đầu ngõ, bàn chuyện đi chơi cuối năm, có người muốn ra
+biển, có người thích lên núi, cuối cùng vẫn chưa thống nhất. Buổi chiều mỗi người quay về bàn làm
+nốt phần của mình, tới khoảng năm giờ thì mất nước, cả tòa nhà lục tục kéo nhau về sớm. Hôm sau thì
+bình thường, không có chuyện gì đáng kể ngoài việc cái ghế xoay ở góc phòng bị gãy chân và bác bảo
+vệ mang đi hàn lại giúp. Kể dài dòng vậy để mọi người đỡ thắc mắc vì sao tuần rồi im ắng thế.
+"""
+AFTER_A_LONG_TEXT = {"after a long text": """
+bakery | Còn đây là câu hỏi: invoice_batcher thử lại mấy lần | b07
+ferry | Còn đây là câu hỏi: trẻ em dưới 5 tuổi có được miễn phí không | f19
+clips | Con day la cau hoi: nhac nen lay o dau | c21
+"""}
+
+
+# What a change of the search may not fall below: found first, found in 5.
+FLOORS = {
+    "questions": (0.75, 0.85),
+    "300 facts in one project": (0.72, 0.80),
+    "a fact changed 40 times": (1.0, 1.0),
+    # Not the one without tone marks: after a text that has them it is taken to have them too.
+    "a question after a long text": (0.6, 0.6),
+    "embedder away": (0.75, 0.85),
+    "project with an agent's group": (0.75, 0.85),
+}
 
 
 class Bench:
     def __init__(self, graphiti, client) -> None:
         self.graphiti, self.client = graphiti, client
         self.times: list[float] = []
+        self.errors = 0
 
     async def store(self, project: str, facts: list[dict]) -> None:
         for i in range(0, len(facts), 100):
@@ -110,24 +160,32 @@ class Bench:
             assert r.status_code == 200, (r.status_code, r.text)
 
     async def search(self, project: str, query: str) -> list[str]:
-        """The ids of the facts found, best first. A search that fails finds nothing."""
+        """The ids of the facts found, best first. A search that fails finds nothing, and counts."""
         began = time.perf_counter()
         r = await self.client.post("/memory/search", json={
             "project_id": project, "query": query, "num_results": ASKED_FOR, "current_only": True})
         self.times.append((time.perf_counter() - began) * 1000)
-        return [e["uuid"] for e in r.json()["raw_edges"]] if r.status_code == 200 else []
+        if r.status_code != 200:
+            self.errors += 1
+            return []
+        return [e["uuid"] for e in r.json()["raw_edges"]]
 
-    async def ask(self, questions: dict[str, str]) -> dict[str, dict]:
+    async def ask(
+        self, questions: dict[str, str], place: str = "", before: str = ""
+    ) -> dict[str, dict]:
         """Per question the place of its first answer (0: none), or how much came back for one
-        that has no answer."""
+        that has no answer. ``place`` is a project that holds the facts of all, ``before`` a text
+        in front of each question."""
         out = {}
         for kind, table in questions.items():
             for alias, query, keys in rows(table):
-                found = await self.search(project_id(alias), query)
-                answers = {fact_id(alias, k) for k in keys.split() if k != "-"}
+                errors = self.errors
+                found = await self.search(project_id(place or alias), before + query)
+                answers = {fact_id(place + alias, k) for k in keys.split() if k != "-"}
                 rank = next((n for n, u in enumerate(found, 1) if u in answers), 0)
                 out[f"{alias}: {query}"] = {
-                    "kind": kind, "rank": rank, "extra": 0 if answers else len(found)}
+                    "kind": kind, "rank": rank, "extra": 0 if answers else len(found),
+                    "failed": self.errors - errors}
         return out
 
 
@@ -139,6 +197,8 @@ def summary(asked: dict[str, dict]) -> dict[str, float]:
         out["found first"] = sum(r == 1 for r in ranks) / len(ranks)
         out["found in 5"] = sum(1 <= r <= 5 for r in ranks) / len(ranks)
         out["mean 1/rank"] = sum(1 / r for r in ranks if r) / len(ranks)
+    if failed := sum(a["failed"] for a in asked.values()):
+        out["searches that failed"] = failed
     if extra:
         out["false hits"] = statistics.mean(extra)
     return out
@@ -193,7 +253,7 @@ async def run(speed: bool) -> dict:
     init_db()
     db = SessionLocal()
     seed_defaults(db)
-    aliases = [*FACTS, "speed"]
+    aliases = [*FACTS, "one", "often", "speed"]
     db.add_all([DBProject(id=project_id(a), name=a) for a in aliases])
     db.add(DBAPIKey(hashed_key=hash_api_key("k"), prefix="k", name="k", user_id=1))
     db.commit()
@@ -212,6 +272,10 @@ async def run(speed: bool) -> dict:
     try:
         for alias in FACTS:
             await bench.store(project_id(alias), wire_facts(alias))
+            await bench.store(project_id("one"), wire_facts(alias, "one"))
+        # Each replaces the one before it, which has to be there.
+        for fact in often_changed("often"):
+            await bench.store(project_id("often"), [fact])
         await settle(bench)
         await bench.ask(HELD_OUT)  # the first ones pay for cold caches
         bench.times.clear()
@@ -219,6 +283,9 @@ async def run(speed: bool) -> dict:
         times = {"median ms": statistics.median(bench.times),
                  "95% within ms": percentile(bench.times, 0.95)}
         held_out = await bench.ask(HELD_OUT)
+        in_one = await bench.ask(QUESTIONS, "one")
+        often = await bench.ask(CHANGED_OFTEN)
+        after_text = await bench.ask(AFTER_A_LONG_TEXT, before=PASTED)
 
         embedder.down = True
         logging.disable(logging.ERROR)  # every search says so
@@ -232,8 +299,11 @@ async def run(speed: bool) -> dict:
             await asyncio.to_thread(register_group, project_id(alias), group)
         with_agent = await bench.ask(QUESTIONS)
 
-        report = {"questions": questions, "held out": held_out, "embedder away": no_embedder,
-                  "project with an agent's group": with_agent, "times": times}
+        report = {"questions": questions, "held out": held_out,
+                  "300 facts in one project": in_one, "a fact changed 40 times": often,
+                  "a question after a long text": after_text,
+                  "embedder away": no_embedder, "project with an agent's group": with_agent,
+                  "times": times}
         if speed:
             report["times"].update(await measure_speed(bench))
         return report
@@ -254,8 +324,8 @@ def table_of(report: dict) -> dict[tuple[str, str], float]:
     for kind in QUESTIONS:
         parts[kind] = {q: a for q, a in asked.items() if a["kind"] == kind}
     parts[f"held out ({len(report['held out'])})"] = report["held out"]
-    parts["embedder away"] = report["embedder away"]
-    parts["project with an agent's group"] = report["project with an agent's group"]
+    parts |= {name: part for name, part in report.items()
+              if name not in ("questions", "held out", "times")}
     for part, answers in parts.items():
         for name, value in summary(answers).items():
             out[part, name] = value
@@ -308,6 +378,13 @@ def main() -> None:
         with open(args.output, "w") as f:
             json.dump(report, f, ensure_ascii=False, indent=1)
     show(report, before)
+    worse = []
+    for part, (first, in_five) in FLOORS.items():
+        now = summary(report[part])
+        if now["found first"] < first or now["found in 5"] < in_five or "searches that failed" in now:
+            worse.append(f"{part}: {now}, wanted at least {first} and {in_five}")
+    if worse:
+        sys.exit("\nThe search finds less than it should:\n  " + "\n  ".join(worse))
     print("test_search_quality: OK")
 
 
