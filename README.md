@@ -292,7 +292,7 @@ The dashboard's **API Keys & Connect** page generates these snippets with your k
 
 ## Auto-hooks
 
-For agents without a native client, `GET /hooks/mz_auto_hook.py` serves a single-file Python 3.9+ helper with no dependencies and no credentials inside. It reads `MZ_URL`, `MZ_API_KEY` and `MZ_PROJECT_ID` from the environment or from `~/.config/memory-zone/env`. A repository keeps the project given to `install-git --project-id`, whatever that file says.
+For agents without a native client, `GET /hooks/mz_auto_hook.py` serves a single-file Python 3.9+ helper with no dependencies and no credentials inside. It reads `MZ_URL`, `MZ_API_KEY` and `MZ_PROJECT_ID` from the environment or from `~/.config/memory-zone/env`. A repository keeps the project given to `install-git --project-id`, whatever that file says, also in its linked worktrees. After an update of the script, run `install-git` again. Where git reads hooks from a folder that other repositories share, or that husky manages, it installs nothing and prints the line to add.
 
 ```sh
 mkdir -p ~/.config/memory-zone ~/.local/bin

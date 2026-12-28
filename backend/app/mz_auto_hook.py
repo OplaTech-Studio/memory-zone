@@ -28,6 +28,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -67,12 +68,16 @@ SETTINGS_SUFFIXES = (
 
 # The last one goes by the name in front of the value, see redact_file.
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    (  # with the key behind it: code and documentation name the first line alone
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)+(?:[A-Za-z-]+: [^\n]*\n\s*)*"
+            r"(?:[A-Za-z0-9+/=]|\s|\\n){40,}(?:-----END [A-Z ]*PRIVATE KEY-----)?"
+        ),
         "[REDACTED_PRIVATE_KEY]",
     ),
     (re.compile(r"\b(sk|zp|rk|pk)-[A-Za-z0-9_-]{14,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\b(zp_live|mz_live|ghp|gho|ghs|github_pat|hf)_[A-Za-z0-9_]{14,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(zp_live|mz_live|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{14,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{14,}|xox[abeprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})"), "[REDACTED_TOKEN]"),
     (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']*):[^\s/@\"']+@"), r"\1:[REDACTED]@"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
@@ -80,9 +85,10 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"""(?i)\b([A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE)["']?)"""
-            r"""\s*([:=])\s*("[^"\n]*"|'[^'\n]*'|\S+)"""
+            # On one line, and no list, reference, switch or small number.
+            r"""([ \t]*[:=][ \t]*)(?!(?:true|false|null|none|\d{1,5})\b)(?:(["'])[^"'\n]+\3|[^\s"'{}\[\]|>&*$,][^\s,}\]]*)"""
         ),
-        r"\1\2[REDACTED]",
+        r"\1\2\3[REDACTED]\3",
     ),
 )
 
@@ -439,13 +445,16 @@ def record_git_commit_episode(
         return {"status": "duplicate", "commit": head_sha[:12]}
     # Also those of the time when the server was away. After a rebase or on another branch the
     # last one is no ancestor, and only the newest is told.
-    missed = ""
-    if last and _git_output(root, "merge-base", "--is-ancestor", last, head_sha) is not None:
-        missed = _git_output(
-            root, "rev-list", "--reverse", "--first-parent", f"-{MAX_MISSED_COMMITS}", f"{last}..{head_sha}"
-        ) or ""
+    missed: list[str] = []
+    email = _git_output(root, "log", "-1", "--pretty=format:%ce")  # whoever has just committed
+    if last and email and _git_output(root, "merge-base", "--is-ancestor", last, head_sha) is not None:
+        # Not those of others, which a pull has brought.
+        missed = (_git_output(
+            root, "rev-list", "--reverse", "--first-parent", "--fixed-strings", f"--committer=<{email}>",
+            f"-{MAX_MISSED_COMMITS}", f"{last}..{head_sha}",
+        ) or "").split()
     res: dict[str, Any] = {}
-    for sha in missed.split() or [head_sha]:
+    for sha in [*(s for s in missed if s != head_sha), head_sha]:
         res = _record_commit(cfg, root, sha, transport, timeout)
         if res["status"] != "queued":
             break
@@ -485,6 +494,8 @@ def _record_commit(
             "message": episode,
             "role": "developer",
             "saga": "git-commits",
+            # Hooks of commits in quick succession tell the same one, and the server takes it once.
+            "job_id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{cfg['project_id']}#{head_sha}")),
         },
         transport,
         timeout,
@@ -659,14 +670,23 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
     if git_dir is None:
         raise RuntimeError(f"{repo_dir} is not inside a Git repository")
 
-    if project_id.strip():
-        (common_git_dir(git_dir) / "mz-project").write_text(project_id.strip() + "\n", encoding="utf-8")
+    # Where git looks for them: not in the folder of a linked worktree, and elsewhere with
+    # core.hooksPath. A hook runs in the checkout of the commit, which is $PWD.
+    common = common_git_dir(git_dir).resolve()
+    hooks_dir = (root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")).resolve()
+    if ".husky" in hooks_dir.parts or not any(hooks_dir.is_relative_to(d) for d in (root.resolve(), common)):
+        raise RuntimeError(
+            f"git reads the hooks of this repository from {hooks_dir}, which is shared with others or belongs to "
+            f"husky. Nothing was installed; add this line to your post-commit hook yourself:\n"
+            f'python3 "{(script_path or Path(__file__)).resolve()}" git-post-commit --repo-dir "$PWD" --background || true'
+        )
+
+    # Written down also when it was not given: a linked worktree would get a project of its own.
+    project = load_config(root, project_id)["project_id"]
+    (common / "mz-project").write_text(project + "\n", encoding="utf-8")
 
     self_path = (script_path or Path(__file__)).resolve()
     py = sys.executable or "python3"
-    # Where git looks for them: not in the folder of a linked worktree, and elsewhere with
-    # core.hooksPath (husky). A hook runs in the checkout of the commit, which is $PWD.
-    hooks_dir = root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")
     _upsert_hook_file(
         hooks_dir / "post-commit",
         f'"{py}" "{self_path}" git-post-commit --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
@@ -679,7 +699,7 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
         "status": "installed",
         "git_root": str(root),
         "hooks": [str(hooks_dir / "post-commit"), str(hooks_dir / "post-checkout")],
-        "project_id": project_id.strip() or derive_default_project_id(root, git_dir),
+        "project_id": project,
     }
 
 
@@ -744,6 +764,8 @@ def main(argv: list[str] | None = None) -> int:
                 _spawn_detached(fwd)
                 return 0
             cfg = load_config(Path(args.repo_dir), args.project_id)
+            if any((Path(cfg["git_dir"]) / d).exists() for d in ("rebase-merge", "rebase-apply")):
+                return 0  # each commit of a rebase has been told before
             if not args.no_commit_memory:  # first: it is short, and the code may not get through
                 record_git_commit_episode(cfg)
             sync_code_worktree(cfg)

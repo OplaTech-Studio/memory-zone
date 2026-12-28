@@ -80,8 +80,9 @@ def check_route_and_redaction() -> None:
         ("glpat-", "with glpat-abcdefghij1234567890"),
         ("xoxb-", "xoxb-123456789012-abcdefghijkl"),
         ("AIza", "AIzaSyA1234567890abcdefghijklmnopqrstuv"),
-        ("hf_", "hf_abcdefghijklmnopqrstuvwxyz"),
-        ("MIIE", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"),
+        ("hf_", "hf_" + "abcdefghijklmnopqrstuvwxyzABCDEFGH"),
+        ("MIIE", "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEpAIBAAKCAQEA" * 4 + "\n-----END RSA PRIVATE KEY-----"),
+        ("MIIE", 'key = "-----BEGIN PRIVATE KEY-----\\n' + "MIIEpAIBAAKCAQEA" * 4 + '\\n"'),
     ):
         clean = hook.redact_secrets(text)
         assert secret not in clean and "[REDACTED" in clean, clean
@@ -91,6 +92,13 @@ def check_route_and_redaction() -> None:
     assert "s3cret" not in hook.redact_file("deploy/compose.override.yml", "POSTGRES_PASSWORD: s3cret\nPORT: 5432\n")
     program = "def login(password: str, token=None):\n    api_key = read_key()\n    max_tokens = 4096\n"
     assert hook.redact_file("app/login.py", program) == program
+    marker = 'if "-----BEGIN PRIVATE KEY-----" in text:\n    hf_model_name_or_path = "x"\n'
+    assert hook.redact_file("app/scan.py", marker) == marker, "code that names a key loses the rest of the file"
+    settings = {"password": {"min": 8}, "useToken": True, "token": "abcdefgh", "secret": None, "maxToken": 4096}
+    clean = json.loads(hook.redact_file("a.json", json.dumps(settings, indent=1)))
+    assert clean == {**settings, "token": "[REDACTED]"}, clean
+    chart = "secret:\n  name: app\npassword: ${DB_PASSWORD}\ntoken: abc123def\n"
+    assert hook.redact_file("a.yaml", chart) == chart.replace("abc123def", "[REDACTED]")
     assert "hunter2" not in hook.redact_file("app/db.py", 'URL = "postgres://app:hunter2@db/shop"')
 
     assert hook.is_secret_or_ignored(".env.local") is True
@@ -231,7 +239,9 @@ def check_linked_worktree_and_missed_commits() -> None:
         git("add", ".")
         git("commit", "-qm", "first")
         git("worktree", "add", "-q", str(linked))
-        installed = hook.install_git_hooks(linked, project_id="shop-project")
+        hook.install_git_hooks(linked, project_id="shop-project")
+        installed = hook.install_git_hooks(linked)  # again, as after an update
+        assert installed["project_id"] == "shop-project", installed
         assert Path(installed["hooks"][0]).resolve() == main_dir / ".git" / "hooks" / "post-commit", installed
 
         (linked / "a.go").write_text("package main // linked\n", encoding="utf-8")
@@ -252,6 +262,29 @@ def check_linked_worktree_and_missed_commits() -> None:
         git("commit", "-qam", "back", cwd=linked)
         wait_for(3)
         assert [m.rsplit(": ", 1)[1] for _, m in commits()] == ["away 0", "away 1", "back"], commits()
+
+        # A pull brings the commits of others, which are theirs to tell.
+        sent.clear()
+        for n in range(3):
+            subprocess.run(["git", "-c", "user.name=Mate", "-c", "user.email=mate@example.com", "-c", "core.hooksPath=/dev/null",
+                            "commit", "-q", "--allow-empty", "-m", f"theirs {n}"], cwd=linked, env=env, check=True, capture_output=True)
+        (linked / "a.go").write_text("package main // mine\n", encoding="utf-8")
+        git("commit", "-qam", "mine", cwd=linked)
+        wait_for(1)
+        time.sleep(0.5)
+        assert [m.rsplit(": ", 1)[1] for _, m in commits()] == ["mine"], commits()
+        jobs = [b["job_id"] for p, b in sent if p == "/memory/add"]
+        assert len(jobs) == 1 and jobs[0], jobs
+
+        # A folder of hooks that other repositories share is left alone.
+        shared = home / "hooks"
+        shared.mkdir()
+        subprocess.run(["git", "config", "core.hooksPath", str(shared)], cwd=main_dir, env=env, check=True)
+        try:
+            hook.install_git_hooks(main_dir)
+            raise AssertionError("installed for every repository on the machine")
+        except RuntimeError as e:
+            assert str(shared) in str(e) and not list(shared.iterdir()), e
 
         # What git ignores stays here, also when git does not answer.
         real, hook._git_output = hook._git_output, lambda *a, **kw: None
