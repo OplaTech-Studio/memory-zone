@@ -9,6 +9,9 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
@@ -69,6 +72,26 @@ def check_route_and_redaction() -> None:
     assert "zp_live_secret" not in clean, clean
     assert "AKIAIOSFODNN7EXAMPLE" not in clean, clean
     assert "[REDACTED" in clean, clean
+
+    for secret, text in (
+        ("wJalrXUtnFEMI", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG"),
+        ("two words", 'then set "password": "two words", and go on'),
+        ("hunter2", "postgres://app:hunter2@db.internal:5432/shop"),
+        ("glpat-", "with glpat-abcdefghij1234567890"),
+        ("xoxb-", "xoxb-123456789012-abcdefghijkl"),
+        ("AIza", "AIzaSyA1234567890abcdefghijklmnopqrstuv"),
+        ("hf_", "hf_abcdefghijklmnopqrstuvwxyz"),
+        ("MIIE", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"),
+    ):
+        clean = hook.redact_secrets(text)
+        assert secret not in clean and "[REDACTED" in clean, clean
+    assert hook.redact_secrets("go on") == "go on" and "and go on" in hook.redact_secrets('"password": "x y", and go on')
+
+    # A file with settings loses them too; a program keeps its types and calls.
+    assert "s3cret" not in hook.redact_file("deploy/compose.override.yml", "POSTGRES_PASSWORD: s3cret\nPORT: 5432\n")
+    program = "def login(password: str, token=None):\n    api_key = read_key()\n    max_tokens = 4096\n"
+    assert hook.redact_file("app/login.py", program) == program
+    assert "hunter2" not in hook.redact_file("app/db.py", 'URL = "postgres://app:hunter2@db/shop"')
 
     assert hook.is_secret_or_ignored(".env.local") is True
     assert hook.is_secret_or_ignored("keys/id_ed25519") is True
@@ -155,6 +178,93 @@ def check_git_hooks_and_incremental_sync() -> None:
         ep2 = hook.record_git_commit_episode(cfg, transport=fake_transport)
         assert ep2["status"] == "duplicate" and len(queued("proj-hook-test")) == 1, ep2
     print("ok: git hook installer preserves existing hooks, syncs incrementally, and deduplicates commits")
+
+
+def check_linked_worktree_and_missed_commits() -> None:
+    """The hook as git runs it: a commit in a linked worktree belongs to the same project and has
+    the code of that worktree, and commits of the time without a server are told later."""
+    sent: list[tuple[str, dict]] = []
+    up = {"yes": True}
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if up["yes"]:
+                sent.append((self.path, body))
+            if self.path == "/code/diff":
+                answer = {"missing_or_changed": [f["rel_path"] for f in body["files"]], "extra_on_server": []}
+            else:
+                answer = {"status": "ok"}
+            raw = json.dumps(answer).encode()
+            self.send_response(200 if up["yes"] else 503)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = Path(tempfile.mkdtemp()).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "MZ_", "MEMORY_ZONE_"))}
+    env.update(HOME=str(home), MZ_URL=f"http://127.0.0.1:{server.server_port}", MZ_API_KEY="k")
+    main_dir, linked = home / "shop", home / "shop-fix"
+
+    def git(*args: str, cwd: Path = main_dir) -> None:
+        subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", *args], cwd=cwd, env=env,
+                       check=True, capture_output=True)
+
+    def commits() -> list[tuple[str, str]]:
+        return [(b["project_id"], b["message"].splitlines()[0]) for p, b in sent if p == "/memory/add"]
+
+    def wait_for(count: int) -> None:
+        end = time.monotonic() + 20
+        while len(commits()) < count or not any(p == "/code/index-files" for p, _ in sent):
+            assert time.monotonic() < end, sent
+            time.sleep(0.05)
+
+    try:
+        main_dir.mkdir()
+        git("init", "-q")
+        (main_dir / "a.go").write_text("package main // main\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "first")
+        git("worktree", "add", "-q", str(linked))
+        installed = hook.install_git_hooks(linked, project_id="shop-project")
+        assert Path(installed["hooks"][0]).resolve() == main_dir / ".git" / "hooks" / "post-commit", installed
+
+        (linked / "a.go").write_text("package main // linked\n", encoding="utf-8")
+        git("commit", "-qam", "in the worktree", cwd=linked)
+        wait_for(1)
+        assert commits()[0][0] == "shop-project" and "in the worktree" in commits()[0][1], commits()
+        code = next(b for p, b in sent if p == "/code/index-files")
+        assert code["repo_key"] == "shop-project" and "linked" in code["files"][0]["content"], code
+
+        up["yes"] = False
+        for n in range(2):
+            (linked / "a.go").write_text(f"package main // away {n}\n", encoding="utf-8")
+            git("commit", "-qam", f"away {n}", cwd=linked)
+        time.sleep(1)
+        up["yes"] = True
+        sent.clear()
+        (linked / "a.go").write_text("package main // back\n", encoding="utf-8")
+        git("commit", "-qam", "back", cwd=linked)
+        wait_for(3)
+        assert [m.rsplit(": ", 1)[1] for _, m in commits()] == ["away 0", "away 1", "back"], commits()
+
+        # What git ignores stays here, also when git does not answer.
+        real, hook._git_output = hook._git_output, lambda *a, **kw: None
+        try:
+            hook.collect_worktree_files(main_dir)
+            raise AssertionError("the whole folder was read instead")
+        except RuntimeError:
+            pass
+        finally:
+            hook._git_output = real
+    finally:
+        server.shutdown()
+    print("ok: a linked worktree keeps the project, and commits made without a server are told later")
 
 
 def check_claude_code_hooks() -> None:
@@ -269,6 +379,7 @@ def main() -> None:
     setup_app()
     check_route_and_redaction()
     check_git_hooks_and_incremental_sync()
+    check_linked_worktree_and_missed_commits()
     check_claude_code_hooks()
     check_each_repository_keeps_its_project()
     print("test_hooks: OK")

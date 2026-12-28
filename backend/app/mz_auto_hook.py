@@ -41,6 +41,8 @@ HOOK_MARKER_END = "# --- END memory-zone auto-hook ---"
 # so nobody waits, and a first upload of a large repository must not stop half way.
 INDEX_TIMEOUT = 120.0
 
+MAX_MISSED_COMMITS = 50
+
 SKIP_DIRS = frozenset({
     ".git", "node_modules", ".next", "dist", "build", "out", "target", "vendor",
     ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -59,13 +61,27 @@ SECRET_PATTERNS = (
     "secrets.*", "*service-account*.json", "*service_account*.json", "*.tfstate", "*.tfstate.*",
 )
 
+SETTINGS_SUFFIXES = (
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".json", ".tfvars", ".envrc",
+)
+
+# The last one goes by the name in front of the value, see redact_file.
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
     (re.compile(r"\b(sk|zp|rk|pk)-[A-Za-z0-9_-]{14,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\b(zp_live|mz_live|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{14,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(zp_live|mz_live|ghp|gho|ghs|github_pat|hf)_[A-Za-z0-9_]{14,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{14,}|xox[abeprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']*):[^\s/@\"']+@"), r"\1:[REDACTED]@"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED_BEARER]"),
     (
-        re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD))\s*([:=])\s*(\S+)"),
+        re.compile(
+            r"""(?i)\b([A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE)["']?)"""
+            r"""\s*([:=])\s*("[^"\n]*"|'[^'\n]*'|\S+)"""
+        ),
         r"\1\2[REDACTED]",
     ),
 )
@@ -78,6 +94,15 @@ def redact_secrets(text: str) -> str:
     for pat, repl in _REDACT_RULES:
         out = pat.sub(repl, out)
     return out
+
+
+def redact_file(rel_path: str, text: str) -> str:
+    """The text of a file without secrets. In a program "password: str" and "token = read()" are
+    no secrets, so what stands behind such a name goes only from files with settings."""
+    settings = rel_path.lower().endswith(SETTINGS_SUFFIXES)
+    for pattern, repl in _REDACT_RULES if settings else _REDACT_RULES[:-1]:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def is_secret_or_ignored(rel_path: str) -> bool:
@@ -114,15 +139,18 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _git_output(cwd: Path, *args: str) -> str | None:
+def _git_output(cwd: Path, *args: str, timeout: float = 5.0) -> str | None:
+    # Git names the checkout of a hook in GIT_DIR and the like, which would win over cwd.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         proc = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=timeout,
             check=False,
+            env=env,
         )
         if proc.returncode == 0:
             return proc.stdout.strip()
@@ -148,9 +176,17 @@ def derive_tree_id(root: Path, git_dir: Path | None) -> str:
     return hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:32]
 
 
+def common_git_dir(git_dir: Path) -> Path:
+    """What the checkouts of a repository share: git_dir itself but in a linked worktree."""
+    common = git_dir / "commondir"
+    if not common.is_file():
+        return git_dir
+    return (git_dir / common.read_text(encoding="utf-8", errors="replace").strip()).resolve()
+
+
 def saved_project_id(git_dir: Path | None) -> str:
     """The project that `install --project-id` wrote down for this repository, or nothing."""
-    proj_file = git_dir / "mz-project" if git_dir is not None else None
+    proj_file = common_git_dir(git_dir) / "mz-project" if git_dir is not None else None
     if proj_file is None or not proj_file.is_file():
         return ""
     return proj_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -237,10 +273,14 @@ def collect_worktree_files(root: Path, use_git: bool = True) -> dict[str, tuple[
     """Return ``{rel_path: (sha256_hex, text_content)}`` for eligible source files under ``root``."""
     candidates: list[str] = []
     if use_git:
-        out = _git_output(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        if out is not None:
-            candidates = [p for p in out.split("\x00") if p]
-    if not candidates:
+        out = _git_output(
+            root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", timeout=60.0
+        )
+        if out is None:
+            # Not the folder instead: that would send what the repository ignores.
+            raise RuntimeError(f"git did not list the files of {root}")
+        candidates = [p for p in out.split("\x00") if p]
+    else:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
             rel_dir = os.path.relpath(dirpath, root)
@@ -266,8 +306,9 @@ def collect_worktree_files(root: Path, use_git: bool = True) -> dict[str, tuple[
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        sha = hashlib.sha256(raw).hexdigest()
-        collected[rel] = (sha, text)
+        # The hash is that of the text that is sent, or the server's copy would never match.
+        text = redact_file(rel, text)
+        collected[rel] = (hashlib.sha256(text.encode("utf-8")).hexdigest(), text)
     return collected
 
 
@@ -388,18 +429,39 @@ def record_git_commit_episode(
         return {"status": "skipped"}
 
     root = Path(cfg["root"])
-    git_dir = Path(cfg["git_dir"])
     head_sha = _git_output(root, "rev-parse", "HEAD")
     if not head_sha:
         return {"status": "skipped", "reason": "no HEAD"}
 
-    marker = git_dir / "mz-last-commit"
-    if marker.is_file() and marker.read_text(encoding="utf-8", errors="replace").strip() == head_sha:
+    marker = Path(cfg["git_dir"]) / "mz-last-commit"
+    last = marker.read_text(encoding="utf-8", errors="replace").strip() if marker.is_file() else ""
+    if last == head_sha:
         return {"status": "duplicate", "commit": head_sha[:12]}
+    # Also those of the time when the server was away. After a rebase or on another branch the
+    # last one is no ancestor, and only the newest is told.
+    missed = ""
+    if last and _git_output(root, "merge-base", "--is-ancestor", last, head_sha) is not None:
+        missed = _git_output(
+            root, "rev-list", "--reverse", "--first-parent", f"-{MAX_MISSED_COMMITS}", f"{last}..{head_sha}"
+        ) or ""
+    res: dict[str, Any] = {}
+    for sha in missed.split() or [head_sha]:
+        res = _record_commit(cfg, root, sha, transport, timeout)
+        if res["status"] != "queued":
+            break
+        try:
+            marker.write_text(sha + "\n", encoding="utf-8")
+        except OSError:
+            break
+    return res
 
+
+def _record_commit(
+    cfg: dict[str, str], root: Path, head_sha: str, transport: TransportFn, timeout: float
+) -> dict[str, Any]:
     branch = _git_output(root, "rev-parse", "--abbrev-ref", "HEAD") or "HEAD"
-    meta = _git_output(root, "log", "-1", "--pretty=format:%an%n%s%n%b") or ""
-    stat_txt = _git_output(root, "show", "--stat", "--format=", "HEAD") or ""
+    meta = _git_output(root, "log", "-1", "--pretty=format:%an%n%s%n%b", head_sha) or ""
+    stat_txt = _git_output(root, "show", "--stat", "--format=", head_sha) or ""
     lines = meta.splitlines()
     author = lines[0].strip() if lines else "developer"
     subject = lines[1].strip() if len(lines) > 1 else ""
@@ -428,10 +490,6 @@ def record_git_commit_episode(
         timeout,
     )
     if st_code == 200:
-        try:
-            marker.write_text(head_sha + "\n", encoding="utf-8")
-        except OSError:
-            pass
         return {"status": "queued", "commit": head_sha[:12]}
     return {"status": "error", "code": st_code, "detail": res}
 
@@ -602,18 +660,20 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
         raise RuntimeError(f"{repo_dir} is not inside a Git repository")
 
     if project_id.strip():
-        (git_dir / "mz-project").write_text(project_id.strip() + "\n", encoding="utf-8")
+        (common_git_dir(git_dir) / "mz-project").write_text(project_id.strip() + "\n", encoding="utf-8")
 
     self_path = (script_path or Path(__file__)).resolve()
     py = sys.executable or "python3"
-    hooks_dir = git_dir / "hooks"
+    # Where git looks for them: not in the folder of a linked worktree, and elsewhere with
+    # core.hooksPath (husky). A hook runs in the checkout of the commit, which is $PWD.
+    hooks_dir = root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")
     _upsert_hook_file(
         hooks_dir / "post-commit",
-        f'"{py}" "{self_path}" git-post-commit --repo-dir "{root}" --background >/dev/null 2>&1 || true',
+        f'"{py}" "{self_path}" git-post-commit --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
     )
     _upsert_hook_file(
         hooks_dir / "post-checkout",
-        f'"{py}" "{self_path}" git-post-checkout "$@" --repo-dir "{root}" --background >/dev/null 2>&1 || true',
+        f'"{py}" "{self_path}" git-post-checkout "$@" --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
     )
     return {
         "status": "installed",
@@ -684,9 +744,9 @@ def main(argv: list[str] | None = None) -> int:
                 _spawn_detached(fwd)
                 return 0
             cfg = load_config(Path(args.repo_dir), args.project_id)
-            sync_code_worktree(cfg)
-            if not args.no_commit_memory:
+            if not args.no_commit_memory:  # first: it is short, and the code may not get through
                 record_git_commit_episode(cfg)
+            sync_code_worktree(cfg)
             return 0
 
         if args.cmd == "git-post-checkout":
