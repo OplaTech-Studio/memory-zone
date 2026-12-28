@@ -465,6 +465,8 @@ For a program that keeps its own memory and shares it through this server, the w
 
 A question finds facts by meaning and by its words. For the words it does not matter whether tone marks are typed (`hang doi` finds `hàng đợi`), or how a name from code is spelled (`fix queue`, `fixQueue` and `fix_queue` are the same). While the embedder is out of reach, the words alone find facts: the answer then has `words_only: true`, every `score` is null, and a request with `min_score` gets a `503`.
 
+Each fact also has `sure`. It is `true` for one fact at most, the best one, when it has half of the question's words, or fewer when it lies as much above the middle one of the facts found in `score`. Whoever shows facts that nobody asked for, as an agent does at the start of a turn, shows that one or none: a search always finds something. A question asked in quite other words finds its fact but seldom makes it sure.
+
 | Field | Default | Effect |
 |---|---|---|
 | `num_results` | `10` | Most facts to return |

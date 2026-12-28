@@ -99,6 +99,7 @@ frontend/src/
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change.
 - Searches by words go through `services/search_words.py`, which takes the place of graphiti's four full-text searches at the start. Each full-text index has a `_folded` one beside it that ignores tone marks; the start creates it when it is missing.
+- `sure` marks at most one fact of an answer, the one a client may show unasked (`search_words.is_sure`). A wrong one there costs more than a missing one, so weigh a change of the rule with the "unasked" rows of `app.test_search_quality`, and with more than one embedding model.
 - A search must answer without the embedder: by words alone, with `words_only: true` in the answer.
 - `get_context` must never shorten its answer silently. When it drops items to fit `max_tokens` it appends `[Shortened to fit max_tokens=...: N facts withheld]` so the agent can ask again with a larger budget.
 

@@ -330,6 +330,11 @@ def check_search(facts: dict) -> None:
         "checkout", "uses", "Klarna", live["fact"]), hit
     assert {"valid_at", "invalid_at", "expired_at"} <= hit.keys()
     assert hit["score"] == 1.0, hit["score"]
+    assert not any(e["sure"] for e in body["raw_edges"]), "which card provider could be any"
+    first = search(current_only=True)["raw_edges"][0]
+    for kind, key in (("edges", "raw_edges"), ("hybrid", "edges")):
+        named = search(query=first["fact"], search_type=kind, current_only=True)[key]
+        assert [e["sure"] for e in named] == [True] + [False] * (len(named) - 1), "one at most"
 
     now_true = search(current_only=True, min_score=0.9, num_results=5)
     assert {e["uuid"] for e in now_true["raw_edges"]} == {live["id"]}, now_true

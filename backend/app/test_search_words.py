@@ -111,6 +111,17 @@ def main() -> None:
     assert asyncio.run(merged("how do we prevent selling the same seat twice")) == "1"
     print("8 OK  a hit by chance does not stand before the best one by meaning, a named fact does")
 
+    sure, question = search_words.is_sure, "how do we prevent selling the same seat twice"
+    others = [("x", 0.4), ("y", 0.38), ("z", 0.35), ("w", 0.3)]
+    assert sure("khách đoàn mua vé thế nào", [("khách đoàn needs trên 20 vé", 0.4), *others])
+    assert not sure("python phiên bản mấy", [("phiên bản API is chưa có", 0.3), *others])
+    assert sure(question, [("unique index, seat and sailing", 0.75), *others])
+    assert not sure(question, [("unique index, seat and sailing", 0.55), *others]), "a small lead"
+    assert not sure("chạy lại nhé", [("hoàn tiền requires PIN", 0.5), *others])
+    assert sure("fix_queue", [("fix_queue requeues", None), ("other", None)]), "without an embedder"
+    assert not sure("fix_queue", []) and not sure("?!", [("x", 0.9)])
+    print("9 OK  a fact is sure by the words it has and its lead over the others in meaning")
+
     print("test_search_words: OK")
 
 

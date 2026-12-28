@@ -13,6 +13,7 @@ the look-ups that graphiti makes while it takes in a message.
 import asyncio
 import logging
 import re
+import statistics
 import unicodedata
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -53,6 +54,8 @@ POOL = 10
 # same words somewhere: "python is_pinned_to 3.13" for "python phiên bản mấy". Half the subject
 # counts half.
 SUBJECT_WEIGHT = 1.0
+# What the best fact has to reach to be shown to someone who did not ask for it, see is_sure.
+SURE = 0.5
 
 # Words that a question is made of and that say nothing about what it asks for, longer phrases
 # first. "mà" is not here, as "mã" looks the same without tone marks.
@@ -263,9 +266,8 @@ async def _communities(driver, query, group_ids=None, limit=10):
     return await _find(_COMMUNITIES, driver, query, group_ids, limit)
 
 
-def _weight(words: list[str], text: str) -> float:
-    """What a hit by words counts beside one by meaning: as much when ``text`` has half of what the
-    question asks for, else only its share. One word in common is chance more often than not."""
+def _share(words: list[str], text: str) -> float:
+    """How much of what the question asks for ``text`` has, from 0 to 1."""
     form = str.lower if _marked(words) else _fold
     has = {form(p) for w in _words(text) for p in (w, *_parts(w))}
     asked = {w for run in _without_filler(words) for w in run}
@@ -274,8 +276,32 @@ def _weight(words: list[str], text: str) -> float:
         or all(form(p) in has for p in _parts(w))
         for w in asked
     )
-    share = found / len(asked)
+    return found / len(asked)
+
+
+def _weight(words: list[str], text: str) -> float:
+    """What a hit by words counts beside one by meaning: as much when ``text`` has half of what the
+    question asks for, else only its share. One word in common is chance more often than not."""
+    share = _share(words, text)
     return 1.0 if share >= 0.5 else share
+
+
+def is_sure(query: str, facts: list[tuple[str, float | None]]) -> bool:
+    """Whether the first of the facts found is about the question beyond doubt, so that it can be
+    shown to someone who did not ask for it. ``facts`` are the sentences and their cosines.
+
+    It is when the share of the question's words that it has, plus its lead in cosine over the
+    middle one of the facts found, is at least ``SURE``. The lead and not the cosine: how alike
+    two unrelated texts are is another number with each embedding model. Without an embedder the
+    words decide alone.
+    """
+    words = _words(query)
+    if not words or not facts:
+        return False
+    text, score = facts[0]
+    scores = [s for _, s in facts if s is not None]
+    lead = score - statistics.median(scores) if score is not None else 0.0
+    return _share(words, text) + lead >= SURE
 
 
 async def _facts_by_words_and_meaning(

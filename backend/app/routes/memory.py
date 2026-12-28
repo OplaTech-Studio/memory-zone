@@ -44,6 +44,7 @@ from app.models.schemas import (
 from app.services import code_graph, code_index, reranker
 from app.services.kb import DOC_SAGA_PREFIX, chunk, parse_document, saga_for, slugify
 from app.services.queue import INGEST, KB_DELETE, is_queued, publish
+from app.services.search_words import is_sure
 
 logger = logging.getLogger(__name__)
 
@@ -580,7 +581,9 @@ async def search_memory(
     reranker is, except with ``current_only``.
 
     The facts come best first, by words and meaning together (``best_first: true``): the order
-    says more than ``score``, which knows the meaning only.
+    says more than ``score``, which knows the meaning only. ``sure`` is true for one
+    fact at most, the best one when it is about the question beyond doubt: a client that shows
+    what nobody asked for shows this one or none.
 
     While the embedder is away, the words of the question alone find facts, their ``score`` is
     null and the answer has ``words_only: true``; with ``min_score`` it is a 503.
@@ -613,6 +616,12 @@ async def search_memory(
         details = await _edge_details(graphiti, scoped_edges, vector)
         # An edge without details was deleted between the two queries.
         scoped_edges = [e for e in scoped_edges if e.uuid in details]
+        # Only the first can be: a second one was wrong too often to be worth its tokens.
+        sure = is_sure(
+            req.query, [(f"{e.name} {e.fact}", details[e.uuid]["score"]) for e in scoped_edges]
+        )
+        for n, e in enumerate(scoped_edges):
+            details[e.uuid]["sure"] = sure and n == 0
         if req.min_score is not None:
             scoped_edges = [
                 e for e in scoped_edges
