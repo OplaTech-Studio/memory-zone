@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -41,13 +41,15 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 for f in src/lib/*.check.ts; do node --experimental-strip-types "$f" || exit 1; done
 ```
 
-`app.test_code_neo4j` and `app.test_facts_neo4j` are the integration tests. They skip themselves unless `MZ_NEO4J_TEST_URI` is set. Point them only at a disposable Neo4j 5.26+: the first one recreates the server-wide `code_chunk_vec` index with its own dimension.
+`app.test_code_neo4j`, `app.test_facts_neo4j` and `app.test_search_quality` are the integration tests. They skip themselves unless `MZ_NEO4J_TEST_URI` is set. Point them only at a disposable Neo4j 5.26+: the first one recreates the server-wide `code_chunk_vec` index with its own dimension, the last one the full-text indexes.
 
 ```sh
 export MZ_NEO4J_TEST_URI=bolt://localhost:7688 MZ_NEO4J_TEST_PASSWORD=...
 .venv/bin/python -m app.test_code_neo4j
 .venv/bin/python -m app.test_facts_neo4j
 ```
+
+`app.test_search_quality` measures how often a search finds the fact that answers a question, on invented facts and without a model. Run it before and after a change to the search (`--output before.json`, then `--compare before.json`). Do not look at single results of its held-out questions while you work on the search, and do not tune to them.
 
 `app.test_contract` asks the real app, over HTTP, for the status codes and fields that clients such as `kode` act on. A change that breaks it breaks them.
 
@@ -72,7 +74,7 @@ backend/
     eval_benchmark.py    Offline & live Neo4j retrieval, reranking, and temporal eval harness
     models/              SQLAlchemy schema (SQLite, WAL) and Pydantic models
     routes/              memory, projects, graph, code, hooks, api_keys, auth, health
-    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, kb, queue, fact_log
+    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, search_words, kb, queue, fact_log
 frontend/src/
   app/                   App Router shell and design tokens
   components/            Dashboard views
@@ -96,6 +98,8 @@ frontend/src/
 - `POST /facts` must never call the LLM, and calls the embedder before its first write, so a refused batch leaves nothing behind. The edge's uuid is the client's id. A fact sent without an end date never revives one that has ended.
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change.
+- Searches by words go through `services/search_words.py`, which takes the place of graphiti's four full-text searches at the start. Each full-text index has a `_folded` one beside it that ignores tone marks; the start creates it when it is missing.
+- A search must answer without the embedder: by words alone, with `words_only: true` in the answer.
 - `get_context` must never shorten its answer silently. When it drops items to fit `max_tokens` it appends `[Shortened to fit max_tokens=...: N facts withheld]` so the agent can ask again with a larger budget.
 
 ### Code index

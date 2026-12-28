@@ -463,6 +463,8 @@ For a program that keeps its own memory and shares it through this server, the w
 
 **Search.** `POST /memory/search` with `{"project_id": "my-project", "query": "how do customers pay"}` returns facts in `raw_edges`, best first. Each has `uuid`, `source`, `name` (the relation), `target`, `fact`, `valid_at`, `invalid_at`, `expired_at` and `score`, the cosine similarity of the question and the sentence from 0 to 1 (null for a fact without an embedding).
 
+A question finds facts by meaning and by its words. For the words it does not matter whether tone marks are typed (`hang doi` finds `hàng đợi`), or how a name from code is spelled (`fix queue`, `fixQueue` and `fix_queue` are the same). While the embedder is out of reach, the words alone find facts: the answer then has `words_only: true`, every `score` is null, and a request with `min_score` gets a `503`.
+
 | Field | Default | Effect |
 |---|---|---|
 | `num_results` | `10` | Most facts to return |
