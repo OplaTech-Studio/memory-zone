@@ -113,7 +113,8 @@ class FakeGraph:
                 "uuid": u,
                 "source": self.node_map[self.edge_map[u].source_node_uuid].name,
                 "target": self.node_map[self.edge_map[u].target_node_uuid].name,
-                "similarity": similarity(self.edge_map[u].fact_embedding, kw["vector"]),
+                "similarity": (similarity(self.edge_map[u].fact_embedding, kw["vector"])
+                               if kw["vector"] else None),
             } for u in kw["uuids"]]
         elif "SET e.invalid_at = $t" in query:
             self.edge_map[kw["uuid"]].invalid_at = self.edge_map[kw["uuid"]].expired_at = kw["t"]
@@ -295,10 +296,11 @@ def check_edges() -> None:
 
 
 def check_search(facts: dict) -> None:
-    asked, reranked = [], []
+    asked, reranked, methods = [], [], []
 
     async def fake_search(_clients, _query, group_ids, config, search_filter, query_vector=None):
         asked.append((group_ids, config.limit, search_filter, query_vector))
+        methods.append([m.value for m in config.edge_config.search_methods])
         # The database applies the filter; this stand-in knows only the one under test.
         edges = [e for e in G.edge_map.values()
                  if e.group_id in group_ids and not (search_filter.expired_at and e.expired_at)]
@@ -355,6 +357,21 @@ def check_search(facts: dict) -> None:
     finally:
         mcp_server.httpx.AsyncClient = real
     print("ok: search_memory leaves out expired facts, or shows them with their dates")
+
+    G.embedder_down = True
+    body = search(current_only=True)
+    assert body["words_only"] is True and methods[-1] == ["bm25"], (body.keys(), methods[-1])
+    hit = next(e for e in body["raw_edges"] if e["uuid"] == live["id"])
+    assert hit["score"] is None, "no score can be told without the embedder"
+    assert search(search_type="hybrid")["words_only"] is True
+    call("POST", "/memory/search", 503,
+         json={"project_id": "p1", "query": "which card provider", "min_score": 0.5})
+    context = call("POST", "/memory/context", 200, json={"project_id": "p1", "query": "cards"})
+    assert context["words_only"] is True and live["fact"] in context["context"], context
+    G.embedder_down = False
+    assert methods[0] == ["bm25", "cosine_similarity"], methods[0]
+    assert "words_only" not in search(), "said although the embedder works"
+    print("ok: without the embedder a search goes on by words, and says so")
 
 
 def main() -> None:

@@ -271,6 +271,13 @@ def _dated(edge: dict) -> str:
     return f"{fact} ({since}no longer true since {ends[0][:10]})"
 
 
+# Added to an answer that was found without the embedder.
+WORDS_ONLY = (
+    " (Search by meaning is not available right now: only what shares a word with the query was "
+    "found. Try other words before concluding that memory has nothing.)"
+)
+
+
 @mcp.tool(annotations=READS)
 async def search_memory(
     query: str,
@@ -306,11 +313,12 @@ async def search_memory(
             r = await client.post(f"{ZEP_API_URL}/memory/search", json=payload, headers=headers)
         if r.status_code == 200:
             data = r.json()
+            words_only = WORDS_ONLY if data.get("words_only") else ""
             if search_type == "hybrid":
                 nodes = data.get("nodes", [])
                 edges = data.get("edges", [])
 
-                result = [f"Hybrid Search Results for '{query}':"]
+                result = [f"Hybrid Search Results for '{query}':{words_only}"]
                 if nodes:
                     result.append("\nNodes (Entities):")
                     for n in nodes:
@@ -325,8 +333,8 @@ async def search_memory(
             else:
                 edges = data.get("raw_edges", [])
                 if not edges:
-                    return f"No relevant facts found for '{query}'."
-                return "Retrieved facts:\n" + "\n".join(f"- {_dated(e)}" for e in edges)
+                    return f"No relevant facts found for '{query}'.{words_only}"
+                return f"Retrieved facts:{words_only}\n" + "\n".join(f"- {_dated(e)}" for e in edges)
         return f"Error [{r.status_code}]: {r.text}"
     except Exception as e:
         return f"Failed to query Zep API server: {e}"
@@ -389,6 +397,7 @@ async def get_context(
         body = r.json()
         context = body.get("context") or ""
         budget = body.get("budget") or {}
+        words_only = WORDS_ONLY if body.get("words_only") else ""
 
         # Truncation has to reach the model, not just the HTTP response. This tool used to
         # return the block and nothing else, so an agent asking a hard question could be handed
@@ -405,7 +414,7 @@ async def get_context(
                 f"again with a larger max_tokens (or 0 for no cap) to see them."
             )
         if not context:
-            return f"No relevant context found for '{query}'."
+            return f"No relevant context found for '{query}'.{words_only}"
         if budget.get("truncated"):
             # This line costs roughly 40 tokens and sits OUTSIDE the server's budget, so an
             # agent that asked for N gets N plus about 40 — but only on the calls where
@@ -420,7 +429,7 @@ async def get_context(
                 f"{held} withheld. If that might matter here, call get_context again with a "
                 f"larger max_tokens, or 0 for no cap.]"
             )
-        return context
+        return context + (f"\n\n{words_only.strip()}" if words_only else "")
     except Exception as e:
         return f"Failed to fetch context: {e}"
 

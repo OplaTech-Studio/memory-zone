@@ -35,9 +35,11 @@ from graphiti_core.embedder.client import EmbedderClient  # noqa: E402
 from graphiti_core.llm_client.client import LLMClient  # noqa: E402
 
 from app.auth import hash_api_key  # noqa: E402
+from app.groups import register_group  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import DBAPIKey, DBProject, SessionLocal, init_db  # noqa: E402
 from app.services import code_graph  # noqa: E402
+from app.services.search_words import create_folded_indexes, patch_word_search  # noqa: E402
 
 P1, P2 = (f"facts-{uuid.uuid4().hex[:12]}" for _ in range(2))
 DIM = 64
@@ -97,8 +99,10 @@ async def main() -> None:
     g = Graphiti(URI, os.environ.get("MZ_NEO4J_TEST_USER", "neo4j"),
                  os.environ.get("MZ_NEO4J_TEST_PASSWORD", ""),
                  llm_client=NoLLM(None), embedder=emb, cross_encoder=NoReranker())
+    patch_word_search()
     await g.build_indices_and_constraints()
-    await g.driver.execute_query("CALL db.awaitIndexes(120)")
+    await create_folded_indexes(g.driver)
+    await create_folded_indexes(g.driver)  # the second start of a server finds them
     api.state.graphiti = g
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://t",
                                headers={"Authorization": "Bearer k"})
@@ -249,9 +253,48 @@ async def main() -> None:
         related = await code_graph.find_related_facts(g, P1, ["Adyen"])
         assert adyen["id"] in {f["uuid"] for f in related}, related
         print("8 OK  the facts linked to a code symbol include them")
+
+        # By words alone, over every kind of thing, in a project with an agent's own group.
+        reviewer = f"{P1}__reviewer"
+        register_group(P1, reviewer)
+        await store(fact("Hàng đợi", "is", "fix_queue", "Hàng đợi lỗi nằm trong fix_queue"))
+        await g.driver.execute_query(
+            "CREATE (:Community {uuid: randomUUID(), group_id: $g, name: 'Hàng đợi và worker', "
+            "summary: '', created_at: datetime(), name_embedding: $v}), "
+            "(:Episodic {uuid: randomUUID(), group_id: $r, name: 'x', source: 'text', "
+            "source_description: 'Added by developer: lan', content: 'Hàng đợi của reviewer', "
+            "created_at: datetime(), valid_at: datetime(), entity_edges: []})",
+            g=P1, r=reviewer, v=emb.vector("khác hẳn"))
+        await asyncio.sleep(1)
+        emb.down = True
+        for question in ("hang doi", "hàng đợi"):
+            body = await search(question, search_type="hybrid", current_only=True)
+            assert body["words_only"] is True
+            assert [e["target"] for e in body["edges"]] == ["fix_queue"], body["edges"]
+            assert [n["name"] for n in body["nodes"]] == ["Hàng đợi"], body["nodes"]
+            assert "embedding" not in str(body["nodes"][0]["attributes"]), "sent along for nothing"
+            assert {e["group_id"] for e in body["episodes"]} == {P1, reviewer}, body["episodes"]
+        r = await client.post("/memory/context", json={"project_id": P1, "query": "fixQueue"})
+        assert r.status_code == 200 and "Hàng đợi lỗi" in r.json()["context"], r.text
+        assert (await search("elsewhere"))["raw_edges"] == [], "found in another project"
+        emb.down = False
+        body = await search("hang doi", search_type="hybrid")
+        assert [c["name"] for c in body["communities"]] == ["Hàng đợi và worker"], body["communities"]
+        print("9 OK  words find facts, entities, episodes and communities in all groups")
+
+        for question in (
+            'a AND NOT (b OR c) [1 TO 5] {x} "open ^2 ~3 *? \\', "/etc/passwd: x:0:0 && || !", "...", "___",
+            '{"a.b":[1,2.5,"x_y"],"c-d":null}', "数据库 用 什么", "🙂 ?", "x" * 40_000, "x_" * 9_000,
+            " ".join(f"a{n}.{n}.b.{n}.c.{n}.d" for n in range(2_000)),
+            " ".join(f"some_{n}_long.name{n}OfThing_{n}" for n in range(2_000)),
+            " ".join(f"từ{n} khác{n}" for n in range(5_000)),
+        ):
+            await search(question, search_type="hybrid")
+        print("10 OK  no question is an error, whatever was pasted into it")
     finally:
         await g.driver.execute_query(
-            "MATCH (n) WHERE n.group_id IN $g DETACH DELETE n", g=[P1, P2])
+            "MATCH (n) WHERE n.group_id STARTS WITH $g OR n.group_id = $h DETACH DELETE n",
+            g=P1, h=P2)
         await client.aclose()
         await g.close()
     print("test_facts_neo4j: OK")

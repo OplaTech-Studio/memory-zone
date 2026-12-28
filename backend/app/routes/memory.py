@@ -10,6 +10,7 @@ import anyio.to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from graphiti_core import Graphiti
 from graphiti_core.search.search import search as graphiti_search
+from graphiti_core.search.search_config import SearchConfig, SearchResults
 from graphiti_core.search.search_config_recipes import (
     COMBINED_HYBRID_SEARCH_RRF,
     EDGE_HYBRID_SEARCH_RRF,
@@ -122,6 +123,43 @@ def _only_current(search_filter: SearchFilters | None) -> SearchFilters:
                     comparison_operator=ComparisonOperator.greater_than)],
     ]
     return out
+
+
+async def _search_graph(
+    graphiti: Graphiti, query: str, group_ids: list[str], recipe: SearchConfig, limit: int,
+    search_filter: SearchFilters | None,
+) -> tuple[SearchResults, list[float] | None]:
+    """Search by words and by meaning. Returns the results and the vector of the question.
+
+    Without the embedder there is no vector, and the words alone decide. The question is embedded
+    here and not by graphiti, which ends the search when that fails, and whose caller needs the
+    vector for the scores.
+    """
+    config = copy.deepcopy(recipe)
+    config.limit = limit
+    text = query.replace("\n", " ")[:code_index.MAX_EMBED_INPUT_CHARS]
+    vector = None
+    if text.strip():
+        try:
+            vector = await asyncio.wait_for(
+                graphiti.embedder.create(input_data=[text]),
+                timeout=code_index.QUESTION_EMBED_SECONDS,
+            )
+        except Exception as e:
+            logger.warning("Searching by words only, the embedder is away: %s: %s",
+                           type(e).__name__, e)
+            # graphiti compares communities by vector whatever their configuration says.
+            config.community_config = None
+            for part in (config.edge_config, config.node_config):
+                if part is not None:
+                    part.search_methods = [
+                        m for m in part.search_methods if m.value != "cosine_similarity"
+                    ]
+    results = await graphiti_search(
+        graphiti.clients, query, group_ids, config, search_filter or SearchFilters(),
+        query_vector=vector,
+    )
+    return results, vector
 
 
 # Neo4j maps the cosine from -1..1 to 0..1; search_memory maps it back.
@@ -540,6 +578,9 @@ async def search_memory(
     Facts that are no longer true are included unless ``current_only`` is set. ``min_score``
     leaves out facts below it and facts without a score. No LLM is called; the optional
     reranker is, except with ``current_only``.
+
+    While the embedder is away, the words of the question alone find facts, their ``score`` is
+    null and the answer has ``words_only: true``; with ``min_score`` it is a 503.
     """
     _check_scope(req.project_id, req.agent_id)
     try:
@@ -551,22 +592,17 @@ async def search_memory(
         group_ids = await resolve_group_ids(req.project_id, req.agent_id)
 
         hybrid = req.search_type == "hybrid"
-        search_config = copy.deepcopy(
-            COMBINED_HYBRID_SEARCH_RRF if hybrid else EDGE_HYBRID_SEARCH_RRF
+        results, vector = await _search_graph(
+            graphiti, req.query, group_ids,
+            COMBINED_HYBRID_SEARCH_RRF if hybrid else EDGE_HYBRID_SEARCH_RRF,
+            req.num_results, search_filter,
         )
-        search_config.limit = req.num_results
-        # Embedded here and handed to graphiti, whose own methods would embed it once more: the
-        # scores need the vector as well.
-        query = req.query.replace("\n", " ")[:code_index.MAX_EMBED_INPUT_CHARS]
-        vector = await graphiti.embedder.create(input_data=[query]) if query.strip() else None
-        results = await graphiti_search(
-            graphiti.clients,
-            req.query,
-            group_ids,
-            search_config,
-            search_filter or SearchFilters(),
-            query_vector=vector,
-        )
+        # Said only when it is so. Without it, "nothing found" would read like "not in memory".
+        words_only = {"words_only": True} if vector is None and req.query.strip() else {}
+        if words_only and req.min_score is not None:
+            raise HTTPException(
+                status_code=503, detail="the embedder is away, and min_score needs its scores"
+            )
         scope = lambda items, kind: enforce_scope(  # noqa: E731
             items, req.project_id, f"/memory/search {kind}"
         )
@@ -587,6 +623,7 @@ async def search_memory(
             authors = await _fact_authors(graphiti, scoped_edges, req.project_id)
             return {
                 "status": "success",
+                **words_only,
                 "search_type": "hybrid",
                 # Entities are omitted entirely under a date range rather than returned
                 # unfiltered — they have no validity interval to filter on.
@@ -609,10 +646,13 @@ async def search_memory(
         else:
             return {
                 "status": "success",
+                **words_only,
                 "search_type": "edges",
                 "context": [e.fact for e in scoped_edges],
                 "raw_edges": [{**e.model_dump(), **details[e.uuid]} for e in scoped_edges],
             }
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("Memory search failed")
         raise HTTPException(status_code=500, detail="internal error")
@@ -730,8 +770,6 @@ async def get_context(
     _check_scope(req.project_id, req.agent_id)
     try:
         group_ids = await resolve_group_ids(req.project_id, req.agent_id)
-        search_config = copy.deepcopy(COMBINED_HYBRID_SEARCH_RRF)
-        search_config.limit = req.num_results
         # No communities in the assembled block. A community is a *cluster* of entities, and
         # search_results_to_context_string emits only {community_name, summary} — the member
         # list is dropped. So the reader gets one paragraph covering several entities with no
@@ -740,12 +778,10 @@ async def get_context(
         # their own subject, so they survive assembly; a cluster summary does not.
         # /memory/search still returns communities, where they stay a labelled array the
         # caller can inspect rather than prose going straight into a prompt.
-        search_config.community_config = None
-        results = await graphiti.search_(
-            query=req.query,
-            group_ids=group_ids,
-            search_filter=_build_search_filter(req.start_date, req.end_date),
-            config=search_config,
+        results, vector = await _search_graph(
+            graphiti, req.query, group_ids,
+            COMBINED_HYBRID_SEARCH_RRF.model_copy(update={"community_config": None}),
+            req.num_results, _build_search_filter(req.start_date, req.end_date),
         )
         date_scoped = _apply_date_scope(results, req.start_date, req.end_date)
         # Before assembly, not after: this endpoint returns one opaque string that goes
@@ -781,6 +817,7 @@ async def get_context(
         await anyio.to_thread.run_sync(_record_retrieval, req.project_id, token_estimate)
         return {
             "status": "success",
+            **({"words_only": True} if vector is None and req.query.strip() else {}),
             "context": context,
             "num_results": assembled,  # actual items assembled, not just the requested cap
             "token_estimate": token_estimate,

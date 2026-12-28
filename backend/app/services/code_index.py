@@ -50,6 +50,9 @@ VECTOR_RRF_WEIGHT = 1.15
 MAX_EMBED_INPUT_CHARS = 8192
 EMBED_BATCH_SIZE = 64
 EMBED_TIMEOUT_SECONDS = 60.0
+# One question takes a second or two. When it takes longer than this it is not waited for: an
+# agent at the start of a turn is better off with what the words alone find.
+QUESTION_EMBED_SECONDS = 10.0
 EMBED_BATCH_MIN = 4
 # How many chunks are embedded at once. An embedder on a small machine answers one batch
 # after the other, so a full set of batches can outlast the timeout, and the same sync would
@@ -1013,7 +1016,7 @@ async def search_code(
         try:
             qvecs = await asyncio.wait_for(
                 graphiti.embedder.create_batch([clean_query[:MAX_EMBED_INPUT_CHARS]]),
-                timeout=EMBED_TIMEOUT_SECONDS,
+                timeout=QUESTION_EMBED_SECONDS,
             )
             qvec = [float(x) for x in qvecs[0]]
             await _ensure_vector_index(driver, len(qvec))
