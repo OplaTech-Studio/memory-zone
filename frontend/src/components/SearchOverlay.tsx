@@ -193,6 +193,7 @@ export default function SearchOverlay({
               <input
                 type="date"
                 value={startDate}
+                max={endDate || undefined}
                 onChange={(e) => setStartDate(e.target.value)}
                 className="mt-1 w-full h-8 bg-panel-2 border border-line rounded-md px-2 text-xs focus:border-line-strong"
               />
@@ -202,6 +203,7 @@ export default function SearchOverlay({
               <input
                 type="date"
                 value={endDate}
+                min={startDate || undefined}
                 onChange={(e) => setEndDate(e.target.value)}
                 className="mt-1 w-full h-8 bg-panel-2 border border-line rounded-md px-2 text-xs focus:border-line-strong"
               />
