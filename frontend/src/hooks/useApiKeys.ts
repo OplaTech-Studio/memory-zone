@@ -54,19 +54,17 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
     }
   }, [token, newKeyName, creating, fetchApiKeys, showNotice]);
 
-  const handleRevokeKey = useCallback(async (id: string) => {
-    if (!token) return;
-    if (!confirm("Revoke this key? Agents that use it lose access within a minute. This cannot be undone.")) return;
+  /** Returns whether the key is revoked. */
+  const handleRevokeKey = useCallback(async (id: string): Promise<boolean> => {
     try {
       const res = await jwtFetch(`/api-keys/${id}`, token, { method: "DELETE" });
-      if (res.ok) {
-        showNotice("Key revoked.");
-        fetchApiKeys();
-      } else {
-        showNotice("Could not revoke the key. Try again.");
-      }
+      const gone = res.ok || res.status === 404; // 404: revoked before, in another tab
+      showNotice(gone ? "Key revoked." : "Could not revoke the key. Try again.");
+      if (gone) await fetchApiKeys();
+      return gone;
     } catch {
       showNotice(NO_CONNECTION);
+      return false;
     }
   }, [token, fetchApiKeys, showNotice]);
 

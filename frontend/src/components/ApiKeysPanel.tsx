@@ -1,6 +1,7 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { formatDate } from "@/lib/formatDate";
 import type { ApiKey } from "@/types";
 
@@ -10,7 +11,8 @@ interface ApiKeysPanelProps {
   handleGenerateKey: (e: React.FormEvent) => Promise<void>;
   creating: boolean;
   apiKeys: ApiKey[];
-  handleRevokeKey: (id: string) => Promise<void>;
+  /** Returns whether the key is revoked. */
+  handleRevokeKey: (id: string) => Promise<boolean>;
   /** The list could not be read, so an empty one does not mean that there are no keys. */
   loadFailed?: boolean;
 }
@@ -24,6 +26,9 @@ export default function ApiKeysPanel({
   handleRevokeKey,
   loadFailed = false,
 }: ApiKeysPanelProps) {
+  const [revoking, setRevoking] = useState<ApiKey | null>(null);
+  const [busy, setBusy] = useState(false);
+
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
       <div className="px-5 py-4 border-b border-line">
@@ -74,7 +79,7 @@ export default function ApiKeysPanel({
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleRevokeKey(k.id)}
+                    onClick={() => setRevoking(k)}
                     aria-label={`Revoke the key ${k.name || k.prefix}`}
                     className="px-2 py-1 -mr-2 text-xs text-ink-2 hover:text-red-400 hover:bg-red-500/10 rounded-md transition-colors cursor-pointer shrink-0"
                   >
@@ -96,6 +101,22 @@ export default function ApiKeysPanel({
           </p>
         )}
       </div>
+
+      <ConfirmDialog
+        open={revoking !== null}
+        onClose={() => setRevoking(null)}
+        onConfirm={async () => {
+          if (!revoking) return;
+          setBusy(true);
+          const done = await handleRevokeKey(revoking.id);
+          setBusy(false);
+          if (done) setRevoking(null); // or the notice says why, and the question stays for another try
+        }}
+        title={`Revoke the key ${revoking?.name ? `“${revoking.name}”` : revoking?.prefix}?`}
+        message={`Every agent that uses ${revoking?.prefix} is cut off within a minute. You cannot take this back.`}
+        confirmLabel="Revoke key"
+        loading={busy}
+      />
     </div>
   );
 }
