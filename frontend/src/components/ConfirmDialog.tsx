@@ -52,7 +52,11 @@ export default function ConfirmDialog({
             {title}
           </h2>
         </div>
-        <p id="confirm-dialog-message" className="text-xs text-ink-2 leading-relaxed whitespace-pre-line">
+        {/* A fact can be longer than the window is high; the buttons have to stay in it. */}
+        <p
+          id="confirm-dialog-message"
+          className="text-xs text-ink-2 leading-relaxed whitespace-pre-line break-words max-h-[50vh] overflow-y-auto"
+        >
           {message}
         </p>
         <div className="flex justify-end gap-2 pt-2">
