@@ -298,6 +298,48 @@ def upload(name: str, data: bytes, **form) -> dict:
     return r.json()
 
 
+def check_broken_office_files() -> None:
+    """Broken in the container, or in one part that is read only halfway through. Each is refused with a
+    reason, and none answers 500."""
+    from openpyxl import Workbook
+
+    slide = ('<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+             'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>Plan A</a:t></a:r></a:p></p:sld>')
+    deck = io.BytesIO()
+    with zipfile.ZipFile(deck, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("ppt/slides/slide1.xml", slide)
+        z.writestr("ppt/slides/slide2.xml", slide.replace("Plan A", "Plan B"))
+    assert "Plan B" in kb.parse_document("a.pptx", deck.getvalue())
+    book = Workbook()
+    book.active.append(["Step", "Owner"])
+    sheet = io.BytesIO()
+    book.save(sheet)
+
+    def changed(data: bytes, part: str, change) -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(data)) as whole, zipfile.ZipFile(out, "w") as copy:
+            for item in whole.namelist():
+                copy.writestr(item, change(whole.read(item)) if item == part else whole.read(item))
+        return out.getvalue()
+
+    half = lambda part: part[: len(part) // 2]  # noqa: E731
+    for name, data in (
+        ("crc.pptx", deck.getvalue().replace(b"Plan B", b"Plan X")),
+        ("half.pptx", changed(deck.getvalue(), "ppt/slides/slide2.xml", half)),
+        ("coding.pptx", changed(deck.getvalue(), "ppt/slides/slide1.xml",
+                                lambda part: b'<?xml version="1.0" encoding="bogus"?>' + part)),
+        ("half.xlsx", changed(sheet.getvalue(), "xl/worksheets/sheet1.xml", half)),
+        ("book.xlsx", changed(sheet.getvalue(), "xl/workbook.xml", half)),
+    ):
+        assert "could not be read" in refused(name, data), name
+    r = client.post("/kb/documents", headers=KEY, data={"project_id": "app"},
+                    files={"file": ("crc.pptx", deck.getvalue().replace(b"Plan B", b"Plan X"))})
+    assert r.status_code == 400 and "could not be read" in r.json()["detail"], r.text
+    # Office puts a file with a password into the container of the formats before 2007.
+    for name in ("a.docx", "a.xlsx", "a.pptx"):
+        assert "password" in refused(name, bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 600)
+
+
 def check_documents() -> None:
     refused("broken.pdf", b"%PDF-1.7 nothing more")
     refused("broken.docx", b"PK\x03\x04 nothing more")
@@ -305,9 +347,22 @@ def check_documents() -> None:
     with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("word/document.xml", b"0" * (settings.kb_zip_max_uncompressed_bytes + 1))
     assert "expands to" in refused("bomb.docx", bomb.getvalue())
+    check_broken_office_files()
     note = "# Quy trình\n\nĐổi mật khẩu mỗi 90 ngày."
     for coding in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-8-sig", "utf-8"):
         assert kb.parse_document("a.txt", note.encode(coding)) == note, coding
+    # Most scripts have a control character in every other byte of UTF-16, Chinese and Japanese only
+    # a zero at each end of a line.
+    for text in ("Привет, мир\nвторая строка", "# 支払い規程\n\n返金は財務の承認を二つ必要とします。",
+                 "退款需要两次批准。\n密码每九十天更换一次。\n", "환불에는 두 번의 승인이 필요합니다.\n", "คืนเงิน\nสองครั้ง"):
+        for coding in ("utf-16-le", "utf-16-be", "utf-8"):
+            assert kb.parse_document("a.txt", text.encode(coding)) == text, (coding, text)
+    # What cannot be told is refused, and not kept as a row of question marks. One bad byte is not that.
+    assert "UTF-8" in refused("a.txt", "返金は財務の承認を必要とします".encode("shift_jis"))
+    assert "UTF-8" in refused("a.txt", "Пароль меняют каждые 90 дней".encode("cp1251"))
+    assert kb.parse_document("a.txt", b"One bad byte: \xe9, and the rest of it.").count("\ufffd") == 1
+    log = "\x1b[32mok\x1b[0m \x1b[31mno\x1b[0m\n" * 9
+    assert kb.parse_document("a.txt", log.encode()) == log, "the colours of a terminal"
     for odd in ("\0" + note, note + "\0", "\0" * 300 + note * 9):
         assert note in kb.parse_document("a.txt", odd.encode()), "zero bytes in a text in UTF-8"
     assert (kb.slugify("Đơn.md"), kb.slugify("Đàn.md")) == ("Don", "Dan")

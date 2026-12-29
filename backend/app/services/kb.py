@@ -122,33 +122,57 @@ def parse_document(filename: str, data: bytes) -> str:
     return unicodedata.normalize("NFC", _parse(filename, data))  # as questions are typed
 
 
+# Control characters that no text has, unlike a tab, the end of a line and the colours of a terminal.
+_CONTROLS = bytes(set(range(32)) - set(b"\t\n\r\f\x1b"))
+
+
+def _garbled(text: str) -> bool:
+    return text.count("\ufffd") > len(text) / 10
+
+
+def _decode(data: bytes) -> str:
+    """The text of a plain file, or ValueError when it is in an encoding that cannot be told.
+
+    A mark at the start says that it is not UTF-8: Notepad's "Unicode" is UTF-16. Without the mark a
+    control character in every other byte says the same, which is the first half of the letters of
+    most scripts. Chinese and Japanese have none there, but a zero beside each end of a line."""
+    if data[:4] in (b"\xff\xfe\0\0", b"\0\0\xfe\xff"):
+        return data.decode("utf-32", errors="replace")
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    # replace, not strict: one bad byte in a 200-page document is not a reason to refuse
+    # the other 199, and the replacement character is visible to whoever reads the chunk.
+    text = data.decode("utf-8-sig", errors="replace")
+    some = data[:4096]
+    first, second = (len(half) - len(half.translate(None, _CONTROLS)) for half in (some[::2], some[1::2]))
+    few, many = sorted((first, second))
+    if (many > len(some) / 8 and few < many / 2) or (_garbled(text) and 0 in some):
+        # In the wrong order of the two bytes the letters are strewn over all of Unicode, also where
+        # there are none. When that does not tell, the order is that of the control characters.
+        text = min(
+            (data.decode(order, errors="replace")
+             for order in (("utf-16-le", "utf-16-be") if second > first else ("utf-16-be", "utf-16-le"))),
+            key=lambda t: sum(c == "\ufffd" or unicodedata.category(c) == "Cn" for c in t[:2048]),
+        )
+    if _garbled(text):
+        raise ValueError(
+            "This text is not in UTF-8, and too much of it would be lost. Save it as UTF-8, then upload that."
+        )
+    return text
+
+
 def _parse(filename: str, data: bytes) -> str:
     ext = extension_of(filename)
     if ext in (".md", ".markdown", ".txt"):
-        # replace, not strict: one bad byte in a 200-page document is not a reason to refuse
-        # the other 199, and the replacement character is visible to whoever reads the chunk.
-        # A mark at the start says it is something else: Notepad's "Unicode" is UTF-16.
-        # Without the mark, a zero in every other byte says the same.
-        if data[:4] in (b"\xff\xfe\0\0", b"\0\0\xfe\xff"):
-            coding = "utf-32"
-        elif data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-            coding = "utf-16"
-        else:
-            some = data[:4096]
-            first, second = some[::2].count(0), some[1::2].count(0)
-            few, many = sorted((first, second))
-            coding = "utf-8-sig"
-            if many > len(some) / 8 and few < many / 4:
-                coding = "utf-16-le" if second == many else "utf-16-be"
-        return data.decode(coding, errors="replace")
-    if ext == ".pdf":
-        return _parse_pdf(data)
-    if ext == ".docx":
-        return _parse_docx(data)
-    if ext == ".pptx":
-        return _parse_pptx(data)
-    if ext == ".xlsx":
-        return _parse_xlsx(data)
+        return _decode(data)
+    parser = {".pdf": _parse_pdf, ".docx": _parse_docx, ".pptx": _parse_pptx, ".xlsx": _parse_xlsx}.get(ext)
+    if parser:
+        try:
+            return parser(data)
+        except ValueError:
+            raise
+        except Exception as e:  # each library has many of its own for a broken file, also halfway through
+            raise ValueError(f"This {ext} file could not be read: {type(e).__name__}") from e
     if ext in _LEGACY_OFFICE:
         raise ValueError(
             f"{ext} is the pre-2007 binary Office format, which this service cannot read. "
@@ -166,15 +190,10 @@ def _parse_pdf(data: bytes) -> str:
     except ImportError as e:  # pragma: no cover - deployment problem, not a code path
         raise ValueError("PDF support needs the 'pypdf' package installed") from e
 
-    try:
-        reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise ValueError("This PDF is protected with a password. Save it without one first.")
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
-    except ValueError:
-        raise
-    except Exception as e:  # pypdf has many of its own for a broken file
-        raise ValueError(f"This PDF could not be read: {type(e).__name__}") from e
+    reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted and not reader.decrypt(""):
+        raise ValueError("This PDF is protected with a password. Save it without one first.")
+    pages = [(page.extract_text() or "").strip() for page in reader.pages]
     text = "\n\n".join(p for p in pages if p)
     if not text.strip():
         # The failure that must not be silent. A scanned PDF is a stack of images: extraction
@@ -203,6 +222,11 @@ def _open_ooxml(data: bytes, max_uncompressed: int):
     """
     import zipfile
 
+    if data.startswith(b"\xd0\xcf\x11\xe0"):  # what Office puts around a file with a password
+        raise ValueError(
+            "This file is protected with a password, or it is an older Office format (.doc, .xls, .ppt) "
+            "under a new name. Save it without a password as .docx, .xlsx or .pptx, then upload that."
+        )
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as e:
@@ -256,11 +280,8 @@ def _parse_pptx(data: bytes) -> str:
         )
         out: list[str] = []
         for number, name in slides:
-            try:
-                root = ElementTree.fromstring(archive.read(name))
-            except ElementTree.ParseError:
-                logger.warning("Skipping unreadable slide part %s", name)
-                continue
+            # One that is broken refuses the file: a deck without it would look complete.
+            root = ElementTree.fromstring(archive.read(name))
             lines = []
             for paragraph in root.iter(f"{_DRAWINGML}p"):
                 # One <a:p> is one paragraph; the runs inside it are split by formatting, so a
@@ -328,10 +349,7 @@ def _parse_xlsx(data: bytes) -> str:
     _open_ooxml(data, settings.kb_zip_max_uncompressed_bytes).close()
 
     cap = settings.kb_xlsx_max_rows
-    try:
-        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    except Exception as e:
-        raise ValueError(f"This spreadsheet could not be read: {type(e).__name__}") from e
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
 
     out: list[str] = []
     try:
@@ -468,10 +486,7 @@ def _parse_docx(data: bytes) -> str:
 
     # As for the others: the limit on what it expands to comes before the parser.
     _open_ooxml(data, settings.kb_zip_max_uncompressed_bytes).close()
-    try:
-        document = docx.Document(io.BytesIO(data))
-    except Exception as e:
-        raise ValueError(f"This .docx could not be read: {type(e).__name__}") from e
+    document = docx.Document(io.BytesIO(data))
     out: list[str] = []
     # Walking the body rather than document.paragraphs + document.tables: the convenience
     # lists are separate, so every table would land at the end of the document, detached from
