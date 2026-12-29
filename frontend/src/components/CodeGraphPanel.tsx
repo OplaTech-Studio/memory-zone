@@ -544,7 +544,8 @@ export default function CodeGraphPanel({
                   }}
                   nodeCanvasObjectMode={() => "after"}
                   nodeCanvasObject={(n, ctx, globalScale) => {
-                    if (globalScale < 1.05) return;
+                    // A small graph has room for its names also when all of it is in view.
+                    if (globalScale < (simData.nodes.length <= 40 ? 0.6 : 1.05)) return;
                     const { x, y, val, label } = n as GraphNode;
                     if (x === undefined || y === undefined) return;
                     // 11 px on screen at every zoom level; a floor in graph units grew without bound.
