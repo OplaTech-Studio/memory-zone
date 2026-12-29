@@ -178,8 +178,9 @@ def word_query(words: list[str], group_ids: list[str] | None, fields: tuple[str,
     return "+(" + " ".join(f'group_id:"{g}"' for g in group_ids) + f")^0 {asked}"
 
 
-# What graphiti returns for a hit holds its embedding, and throws it away once it is here. That
-# is most of the time of a search: 1,000 numbers for each of up to 60 hits.
+# What graphiti returns for a fact or an entity holds its embedding, and throws it away once it is
+# here. That is most of the time of a search, with 1,000 numbers for each of up to 60 hits, and more
+# so of a page of 200 facts with their entities: see patch_word_search.
 _FACT_RETURNS = get_entity_edge_return_query(NEO4J).replace(
     "properties(e) AS attributes", "e {.*, fact_embedding: null} AS attributes")
 _ENTITY_RETURNS = get_entity_node_return_query(NEO4J).replace(
@@ -344,7 +345,16 @@ async def _facts_by_words_and_meaning(
 
 def patch_word_search() -> None:
     """Every caller of graphiti's full-text searches resolves them as globals of these modules."""
+    from graphiti_core import edges, nodes
+    from graphiti_core.driver.neo4j.operations import entity_edge_ops, entity_node_ops
     from graphiti_core.search import search, search_utils
+
+    # Whatever reads facts and entities by their ids or a page of a project: the snapshot and the
+    # feed for mirrors, the graph of the dashboard, and what graphiti looks up for a message.
+    for module in (edges, entity_edge_ops):
+        module.get_entity_edge_return_query = lambda _provider: _FACT_RETURNS
+    for module in (nodes, entity_node_ops):
+        module.get_entity_node_return_query = lambda _provider: _ENTITY_RETURNS
 
     # Its searches by meaning, which stay as they are otherwise.
     search_utils.get_entity_edge_return_query = lambda _provider: _FACT_RETURNS

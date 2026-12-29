@@ -13,6 +13,8 @@ import asyncio  # noqa: E402
 import unicodedata  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
+from graphiti_core.driver.neo4j.operations.entity_edge_ops import Neo4jEntityEdgeOperations  # noqa: E402
+from graphiti_core.driver.neo4j.operations.entity_node_ops import Neo4jEntityNodeOperations  # noqa: E402
 from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: E402
 
 from app.services import search_words  # noqa: E402
@@ -127,6 +129,26 @@ def main() -> None:
     assert sure("fix_queue", [("fix_queue requeues", None), ("other", None)]), "without an embedder"
     assert not sure("fix_queue", []) and not sure("?!", [("x", 0.9)])
     print("9 OK  a fact is sure by the words it has and its lead over the others in meaning")
+
+    # graphiti throws the vectors away, and unpacking them took most of the time of these reads.
+    search_words.patch_word_search()
+    seen = []
+
+    class Driver:
+        async def execute_query(self, query, **_params):
+            seen.append(query)
+            return [], None, None
+
+    async def read_all():
+        facts, entities = Neo4jEntityEdgeOperations(), Neo4jEntityNodeOperations()
+        for kind in (facts, entities):
+            await kind.get_by_uuids(Driver(), ["u"])
+            await kind.get_by_group_ids(Driver(), ["p"], 200, "cursor")
+    asyncio.run(read_all())
+    assert len(seen) == 4
+    for query in seen:
+        assert "properties(" not in query and "_embedding: null} AS attributes" in query, query
+    print("10 OK  facts and entities are read without their embeddings")
 
     print("test_search_words: OK")
 
