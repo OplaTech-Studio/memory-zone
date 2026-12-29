@@ -61,6 +61,12 @@ OPTIONAL MATCH (:Episodic {uuid: row.episode})-[m:MENTIONS]->()
 DELETE e, m
 """
 
+# What the episodes of facts that are there already say of where they came from.
+_ORIGINS = """
+MATCH (ep:Episodic) WHERE ep.uuid IN $episodes
+RETURN ep.uuid AS uuid, ep.name AS name, [(s:Saga)-[:HAS_EPISODE]->(ep) | s.name] AS sessions
+"""
+
 _LINK_SESSIONS = """
 UNWIND $rows AS row
 MATCH (ep:Episodic {uuid: row.episode})
@@ -115,6 +121,10 @@ async def _embed(graphiti: Graphiti, texts: list[str]) -> dict[str, list[float]]
     return dict(zip(texts, vectors))
 
 
+def _from(source: str) -> str:
+    return f"Fact from {source} (by "
+
+
 async def store_facts(
     graphiti: Graphiti, project_id: str, facts: list[Fact], username: str
 ) -> list[dict[str, str]]:
@@ -139,6 +149,20 @@ async def _store(
         for n in (await graphiti.nodes.entity.get_by_uuids(sorted(end_uuids)) if end_uuids else [])
     }
 
+    origins: dict[str, dict] = {}
+    if old:
+        res = await graphiti.driver.execute_query(_ORIGINS, episodes=[episode_id(u) for u in old])
+        origins = {r["uuid"]: r for r in res.records}
+
+    def from_elsewhere(f: Fact) -> bool:
+        """Whether the fact names a session or a source that its episode does not have. An episode
+        that somebody deleted stays deleted."""
+        known = origins.get(episode_id(f.id))
+        return known is not None and bool(
+            (f.session_id and f.session_id not in known["sessions"])
+            or (f.source and not known["name"].startswith(_from(f.source)))
+        )
+
     # What each fact needs: nothing, new values on its edge, or an edge between other entities.
     states: dict[str, str] = {}
     placed: list[Fact] = []
@@ -157,7 +181,7 @@ async def _store(
             # No end date says nothing about the end: it must not bring back a fact that was
             # superseded or marked as no longer true here.
             f.invalid_at is not None and f.invalid_at != edge.invalid_at
-        ):
+        ) or from_elsewhere(f):
             states[f.id] = "updated"
             in_place.append(f)
         else:
@@ -222,7 +246,10 @@ async def _store(
     episodes = [
         EpisodicNode(
             uuid=episode_id(f.id),
-            name=f"Fact from {f.source} (by {username})" if f.source else f"Fact from {username}",
+            name=(
+                f"{_from(f.source)}{username})" if f.source
+                else origins.get(episode_id(f.id), {}).get("name") or f"Fact from {username}"
+            ),
             group_id=old[f.id].group_id if f.id in old else project_id,
             source=EpisodeType.text,
             source_description=f"Added by developer: {username}",

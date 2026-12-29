@@ -39,6 +39,7 @@ from app.groups import register_group  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import DBAPIKey, DBProject, SessionLocal, init_db  # noqa: E402
 from app.services import code_graph  # noqa: E402
+from app.services.facts import episode_id  # noqa: E402
 from app.services.search_words import create_folded_indexes, patch_word_search  # noqa: E402
 
 P1, P2 = (f"facts-{uuid.uuid4().hex[:12]}" for _ in range(2))
@@ -350,6 +351,53 @@ async def main() -> None:
         by_hand = await g.driver.execute_query("MATCH (n:Entity {uuid: $u}) RETURN n.summary AS s", u=ledger)
         assert by_hand.records[0]["s"] == "Written by hand", by_hand.records
         print("11 OK  a fact goes when nothing says it any more, and is told no longer")
+
+        # A session and a source that come after the fact.
+        async def origin(f) -> tuple[str, list[str]]:
+            r = await g.driver.execute_query(
+                "MATCH (e:Episodic {uuid: $u}) OPTIONAL MATCH (s:Saga)-[:HAS_EPISODE]->(e) "
+                "RETURN e.name AS name, collect(s.name) AS sessions", u=episode_id(f["id"]))
+            return r.records[0]["name"], sorted(r.records[0]["sessions"])
+
+        late = fact("Ledger", "keeps", "cents", "The ledger keeps whole cents", source="kode")
+        await store(late)
+        emb.requests.clear()
+        assert await store({**late, "session_id": "session-9"}) == ["updated"]
+        assert await store({**late, "session_id": "session-9"}) == ["unchanged"]
+        assert await origin(late) == ("Fact from kode (by admin)", ["session-9"]), await origin(late)
+        assert await store({**late, "session_id": "session-9", "source": "mcp"}) == ["updated"]
+        assert await origin(late) == ("Fact from mcp (by admin)", ["session-9"]), await origin(late)
+        assert await store({**late, "source": None}) == ["unchanged"] and not emb.requests
+        print("12 OK  a session or a source that comes after the fact is taken")
+
+        # A community of two entities tells what the model made of them, until a fact is deleted.
+        keeps = await g.driver.execute_query(
+            "MATCH (a:Entity)-[e:RELATES_TO {uuid: $u}]->(b:Entity) "
+            "CREATE (c:Community {uuid: randomUUID(), group_id: $g, name: 'Money', summary: 'In cents', "
+            "created_at: datetime(), name_embedding: $v}), "
+            "(c)-[:HAS_MEMBER {uuid: randomUUID(), group_id: $g, created_at: datetime()}]->(a), "
+            "(c)-[:HAS_MEMBER {uuid: randomUUID(), group_id: $g, created_at: datetime()}]->(b), "
+            "(:Community {uuid: randomUUID(), group_id: $g, name: 'Beside', summary: 'Stays', "
+            "created_at: datetime(), name_embedding: $v}) RETURN c.uuid AS u",
+            u=late["id"], g=P1, v=emb.vector("money"))
+        assert len(keeps.records) == 1
+
+        async def told_by_communities() -> dict[str, str]:
+            r = await client.get(f"/projects/{P1}/communities")
+            assert r.status_code == 200, r.text
+            return {c["name"]: c["summary"] for c in r.json()["communities"] if c["name"] in ("Money", "Beside")}
+
+        r = await client.post(f"/edges/{late['id']}/invalidate", json={})
+        assert r.status_code == 200 and (await told_by_communities())["Money"] == "In cents"
+        r = await client.delete(f"/episodes/{episode_id(late['id'])}")
+        assert r.status_code == 200, r.text
+        assert await told_by_communities() == {"Money": "", "Beside": "Stays"}, await told_by_communities()
+        print("13 OK  a community does not go on telling a fact that was deleted")
+
+        history = [(await client.get(f"/projects/{P1}/changes?limit=1&offset={n}")).json() for n in range(3)]
+        assert [c["uuid"] for h in history for c in h["changes"]] == [paypal["id"], stripe["id"]], history
+        assert [(h["total"], h["has_more"]) for h in history] == [(2, True), (2, False), (2, False)], history
+        print("14 OK  the history of a project can be read page by page")
     finally:
         await g.driver.execute_query(
             "MATCH (n) WHERE n.group_id STARTS WITH $g OR n.group_id = $h DETACH DELETE n",

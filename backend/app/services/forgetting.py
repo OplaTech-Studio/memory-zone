@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 _ENDS = """
 MATCH (a:Entity)-[e:RELATES_TO]->(b:Entity) WHERE e.uuid IN $uuids
 RETURN e.uuid AS uuid, e.fact AS fact, [a.uuid, b.uuid] AS nodes, coalesce(e.episodes, []) AS episodes,
-       e.expired_at IS NULL AND (e.invalid_at IS NULL OR e.invalid_at > $now) AS current
+       e.expired_at IS NULL AND (e.invalid_at IS NULL OR e.invalid_at > $now) AS current,
+       [(a)<-[:HAS_MEMBER]-(c:Community) | c.uuid] + [(b)<-[:HAS_MEMBER]-(c:Community) | c.uuid] AS communities
 """
 
 # A sentence that another fact still says stays. Where the model has written the summary anew,
@@ -63,6 +64,11 @@ SET s.summary = '', s.last_summarized_at = null
 """
 
 
+# The model made it of what the members say, in its own words, so nobody knows whether it tells a
+# deleted fact. The next rebuild writes a new one.
+_FORGET_COMMUNITIES = "MATCH (c:Community) WHERE c.uuid IN $uuids SET c.summary = ''"
+
+
 async def _facts(graphiti: Graphiti, uuids: Iterable[str]) -> dict[str, dict]:
     from app.services.facts import episode_id
 
@@ -75,15 +81,18 @@ async def _facts(graphiti: Graphiti, uuids: Iterable[str]) -> dict[str, dict]:
             # POST /facts writes to no summary, and what ended before is out of it already.
             "said": (said := any(e != episode_id(r["uuid"]) for e in r["episodes"])),
             "told": r["current"] and said,
+            "communities": r["communities"],
         }
         for r in res.records
     }
 
 
-async def _forget(graphiti: Graphiti, facts: Iterable[dict]) -> None:
+async def _forget(graphiti: Graphiti, facts: Iterable[dict], deleted: bool = False) -> None:
     if not (rows := list(facts)):
         return
     try:
+        if deleted and (uuids := sorted({u for f in rows for u in f["communities"]})):
+            await graphiti.driver.execute_query(_FORGET_COMMUNITIES, uuids=uuids)
         await graphiti.driver.execute_query(
             _FORGET, rows=rows, now=datetime.now(timezone.utc), most=MAX_SUMMARY_CHARS * 2,
         )
@@ -103,10 +112,10 @@ async def forget_ended(graphiti: Graphiti, edge_uuids: Iterable[str], rewrite: b
 
 
 async def delete_facts(graphiti: Graphiti, edge_uuids: list[str]) -> None:
-    """Delete facts, also from the summaries of their entities."""
+    """Delete facts, also from the summaries of their entities and communities."""
     facts = await _facts(graphiti, edge_uuids)
     await graphiti.edges.entity.delete_by_uuids(edge_uuids)
-    await _forget(graphiti, facts.values())
+    await _forget(graphiti, facts.values(), deleted=True)
 
 
 async def remove_episode(graphiti: Graphiti, episode_uuid: str, candidates: Iterable[str]) -> None:
@@ -117,4 +126,4 @@ async def remove_episode(graphiti: Graphiti, episode_uuid: str, candidates: Iter
     await graphiti.driver.execute_query(_FORGET_THREAD, uuid=episode_uuid)
     await graphiti.remove_episode(episode_uuid)
     left = await _facts(graphiti, before)
-    await _forget(graphiti, (f for u, f in before.items() if u not in left))
+    await _forget(graphiti, (f for u, f in before.items() if u not in left), deleted=True)

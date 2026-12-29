@@ -636,6 +636,7 @@ async def get_changes(
     agent_id: str | None = None,
     days: int = Query(30, ge=1, le=3650),
     limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     graphiti: Graphiti = Depends(get_graphiti),
     api_user: DBUser = Depends(verify_caller),
 ):
@@ -651,24 +652,34 @@ async def get_changes(
     ``valid_at``/``invalid_at`` are when the fact itself held; ``expired_at`` is when this
     system learned otherwise. Keeping them distinct is the point: "true until March" and
     "we found out in July" are different answers, and a single timestamp cannot give both.
+
+    ``total`` counts all of them in these ``days``, not only those in this answer. While
+    ``has_more`` is true the next ones come with ``offset`` raised by ``limit``.
     """
     try:
         gids = await resolve_group_ids(project_id, agent_id)
         since = datetime.now(timezone.utc) - timedelta(days=days)
         # Only superseded edges are of interest, so the WHERE does the work in Cypher rather
         # than fetching every edge and filtering in Python.
-        res = await graphiti.driver.execute_query(
-            """
+        ended = """
             MATCH (src:Entity)-[e:RELATES_TO]->(tgt:Entity)
             WHERE e.group_id IN $gids AND e.expired_at IS NOT NULL AND e.expired_at >= $since
+            """
+        counted = await graphiti.driver.execute_query(
+            ended + "RETURN count(e) AS total", gids=gids, since=since,
+        )
+        total = counted.records[0]["total"] if counted.records else 0
+        res = await graphiti.driver.execute_query(
+            ended + """
             RETURN e.uuid AS uuid, e.fact AS fact, e.group_id AS group_id,
                    e.valid_at AS valid_at, e.invalid_at AS invalid_at,
                    e.expired_at AS expired_at, src.name AS source, tgt.name AS target
-            ORDER BY e.expired_at DESC
-            LIMIT $limit
+            ORDER BY e.expired_at DESC, e.uuid
+            SKIP $offset LIMIT $limit
             """,
             gids=gids,
             since=since,
+            offset=offset,
             limit=limit,
         )
 
@@ -683,7 +694,8 @@ async def get_changes(
             "status": "success",
             "since": since.isoformat(),
             "days": days,
-            "total": len(rows),
+            "total": total,
+            "has_more": offset + len(res.records) < total,
             "group_ids": gids,
             "changes": [
                 {

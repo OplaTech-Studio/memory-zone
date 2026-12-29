@@ -424,6 +424,37 @@ def _blocks(parent):
             yield from _blocks(inner)
 
 
+_PAGE_FIELD = re.compile(r"\s*(PAGE|NUMPAGES|SECTIONPAGES)\b")
+
+
+def _headers_and_footers(document) -> list[str]:
+    """What stands above and below the pages, each different line once: most sections have those of
+    the section before, or a copy of them. Page numbers are left out, which make two of one line."""
+    said: list[str] = []
+    for section in document.sections:
+        shown = [section.header, section.footer]
+        if section.different_first_page_header_footer:
+            shown += [section.first_page_header, section.first_page_footer]
+        if document.settings.odd_and_even_pages_header_footer:
+            shown += [section.even_page_header, section.even_page_footer]
+        for part in shown:
+            if part.is_linked_to_previous:  # nothing of its own, and python-docx would make it one
+                continue
+            element = part._element
+            field = ""  # what is filled in where we are
+            for e in element.iter(f"{_W}fldChar", f"{_W}instrText", f"{_W}t"):
+                if e.tag == f"{_W}fldChar":
+                    field = "" if e.get(f"{_W}fldCharType") in ("begin", "end") else field
+                elif e.tag == f"{_W}instrText":
+                    field += e.text or ""
+                elif _PAGE_FIELD.match(field) or any(
+                    _PAGE_FIELD.match(f.get(f"{_W}instr") or "") for f in e.iterancestors(f"{_W}fldSimple")
+                ):
+                    e.text = ""
+            said += _lines(element)
+    return [line for line in dict.fromkeys(said) if any(c.isalnum() for c in line)]
+
+
 def _parse_docx(data: bytes) -> str:
     try:
         import docx
@@ -462,7 +493,8 @@ def _parse_docx(data: bytes) -> str:
                     out.append(" | ".join(cells))
     if not out:
         raise ValueError("This .docx contains no text.")
-    return "\n\n".join(out)
+    # In front, where they are about the document and not about its last heading.
+    return "\n\n".join([*_headers_and_footers(document), *out])
 
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")

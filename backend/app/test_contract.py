@@ -52,6 +52,7 @@ class FakeGraph:
         self.node_map, self.edge_map, self.episode_map = {}, {}, {}
         self.embedded, self.embedder_down, self.writes = 0, False, 0
         self.invalidated = []
+        self.sessions: dict[str, set[str]] = {}  # episode -> the threads it is in
 
         async def find(store, uuids):
             return [store[u].model_copy(deep=True) for u in uuids if u in store]
@@ -125,6 +126,18 @@ class FakeGraph:
             rows = []
         elif query is forgetting._ENDS:
             rows = []  # the entities here have no summaries
+        elif query is facts_service._ORIGINS:
+            rows = [{"uuid": u, "name": self.episode_map[u].name, "sessions": sorted(self.sessions.get(u, ()))}
+                    for u in kw["episodes"] if u in self.episode_map]
+        elif "e.expired_at >= $since" in query:
+            ended = sorted((e for e in self.edge_map.values() if e.group_id in kw["gids"]
+                            and e.expired_at and e.expired_at >= kw["since"]),
+                           key=lambda e: (-e.expired_at.timestamp(), e.uuid))
+            rows = [{"total": len(ended)}] if "count(e)" in query else [
+                {"uuid": e.uuid, "fact": e.fact, "group_id": e.group_id, "valid_at": e.valid_at,
+                 "invalid_at": e.invalid_at, "expired_at": e.expired_at, "source": "", "target": ""}
+                for e in ended[kw["offset"]:][:kw["limit"]]
+            ]
         else:
             raise AssertionError(f"unexpected query: {query}")
         return SimpleNamespace(records=rows)
@@ -138,7 +151,9 @@ class FakeGraph:
         found = []
         for row in rows:
             edge = self.edge_map.get(row.get("uuid"))
-            if query == facts_service._UPDATE_EDGES:
+            if query == facts_service._LINK_SESSIONS:
+                self.sessions.setdefault(row["episode"], set()).add(row["session"])
+            elif query == facts_service._UPDATE_EDGES:
                 self.edge_map[row["uuid"]] = edge.model_copy(update=row["props"])
             elif query == facts_service._EXPIRE_SUPERSEDED:
                 if edge and edge.group_id in kw["gids"] and edge.expired_at is None:
@@ -247,6 +262,50 @@ def check_facts(instance: str) -> dict:
     G.driver.transaction = working
     print("ok: POST /facts answers 200, 404, 409, 422 and 503 as documented")
     return {"stripe": stripe, "adyen": adyen}
+
+
+def check_where_facts_come_from() -> None:
+    """The session and the source of a fact can come later than the fact."""
+    def told(f: dict, **kw) -> tuple:
+        state = store({**f, **kw})["facts"][0]["state"]
+        episode = facts_service.episode_id(f["id"])
+        return state, G.episode_map[episode].name, G.sessions.get(episode, set())
+
+    f = fact("checkout retries twice", object="Payments", source="kode")
+    assert told(f) == ("stored", "Fact from kode (by admin)", set())
+    embedded = G.embedded
+    assert told(f, session_id="s-1") == ("updated", "Fact from kode (by admin)", {"s-1"})
+    assert told(f, session_id="s-1")[0] == "unchanged"
+    assert told(f, session_id="s-1", source="mcp") == ("updated", "Fact from mcp (by admin)", {"s-1"})
+    # What is not said says nothing, as with the end date.
+    assert told(f, source=None)[0] == "unchanged"
+    assert told(f, source=None, session_id="s-2") == (
+        "updated", "Fact from mcp (by admin)", {"s-1", "s-2"})
+    assert G.embedded == embedded, "nothing here needs the embedder"
+    G.episode_map.pop(facts_service.episode_id(f["id"]))
+    assert store({**f, "session_id": "s-3"})["facts"][0]["state"] == "unchanged", (
+        "an episode that somebody deleted came back")
+    call("DELETE", f"/edges/{f['id']}", 200)
+    print("ok: a session or a source that comes later is taken, and one that is left out stays")
+
+
+def check_history() -> None:
+    """GET /projects/{id}/changes can be read to its end."""
+    old = [fact(f"rule {n}", object=f"Rule {n}", invalid_at=T2) for n in range(7)]
+    call("POST", "/projects", 201, json={"id": "history"})
+    store(*old, project="history")
+    seen, offset = [], 0
+    while True:
+        page = call("GET", f"/projects/history/changes?limit=3&offset={offset}", 200)
+        assert page["total"] == 7, page["total"]
+        seen += [c["uuid"] for c in page["changes"]]
+        if not page["has_more"]:
+            break
+        offset += 3
+    assert len(seen) == 7 and set(seen) == {f["id"] for f in old}, seen
+    beyond = call("GET", "/projects/history/changes?offset=50", 200)
+    assert (beyond["total"], beyond["changes"], beyond["has_more"]) == (7, [], False), beyond
+    print("ok: the history says how much there is, and all of it can be read")
 
 
 def check_mirror(instance: str, facts: dict) -> None:
@@ -444,6 +503,8 @@ def main() -> None:
     instance = check_projects()
     check_messages_and_jobs()
     facts = check_facts(instance)
+    check_where_facts_come_from()
+    check_history()
     check_mirror(instance, facts)
     check_edges()
     check_search(facts)
