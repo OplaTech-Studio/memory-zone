@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type FormEvent,
 } from "react";
@@ -64,6 +65,31 @@ interface CodeIndexViewProps {
   showNotice: (msg: string) => void;
   /** Any change of this value loads the page again, for a refresh button outside of it. */
   refreshKey: number;
+}
+
+interface Indexing {
+  projectId: string;
+  /** "Indexed 60 of 90 files"; not there when it is over. */
+  progress?: string;
+  /** Why it did not finish. */
+  problem?: string;
+}
+
+// Outside the component, as the upload of documents: indexing goes on while someone looks at another
+// page of the dashboard, and how it went has to be there when they come back.
+let current: Indexing | null = null;
+const listeners = new Set<() => void>();
+
+function setIndexing(next: Indexing | null) {
+  current = next;
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
 const AGO = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
@@ -354,7 +380,8 @@ export default function CodeIndexView({
   const [reloads, setReloads] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tab, setTab] = useState<"search" | "graph" | "files">("search");
-  const [indexing, setIndexing] = useState<string | null>(null);
+  const indexing = useSyncExternalStore(subscribe, () => current, () => null);
+  const busy = indexing?.progress !== undefined;
   const [toDelete, setToDelete] = useState<CodeTree[]>([]);
   const [deleting, setDeleting] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -384,9 +411,9 @@ export default function CodeIndexView({
       }
     })();
     return () => controller.abort();
-  }, [token, activeProjectId, reloads, refreshKey]);
+  }, [token, activeProjectId, reloads, refreshKey, busy]); // busy: once more when the indexing is over
 
-  // Goes through the effect, because the project may have changed since an upload began.
+  // Goes through the effect, because the project may have changed since.
   const reload = () => setReloads((n) => n + 1);
 
   const handleFolderPicked = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -423,7 +450,11 @@ export default function CodeIndexView({
     const what = `index "${folderName}"`;
     let sent = 0;
     let refused = 0;
-    setIndexing(`Indexing ${countFiles(eligible.length)}`);
+    const say = (progress: string) => setIndexing({ projectId: activeProjectId, progress });
+    const askBeforeClosing = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", askBeforeClosing);
+    say(`Indexing ${countFiles(eligible.length)}`);
+    let problem: string | undefined;
     try {
       // Files that are gone from the folder since it was last indexed go with the last batch.
       const kept = new Set(eligible.map((x) => x.path));
@@ -460,7 +491,7 @@ export default function CodeIndexView({
         );
         sent += batch.length;
         refused += rejected_paths.length;
-        setIndexing(`Indexed ${sent} of ${countFiles(eligible.length)}`);
+        say(`Indexed ${sent} of ${countFiles(eligible.length)}`);
       }
 
       setSelectedId(treeId);
@@ -471,13 +502,12 @@ export default function CodeIndexView({
           (leftOut > 0 ? ` Left out ${leftOut}: other types, dependencies, secrets or too large.` : ""),
       );
     } catch (err) {
-      setActionError(
+      problem =
         (err as Error).message +
-          (sent > 0 ? ` ${sent} of ${countFiles(eligible.length)} are saved. Index the folder again for the rest.` : ""),
-      );
+        (sent > 0 ? ` ${sent} of ${countFiles(eligible.length)} are saved. Index the folder again for the rest.` : "");
     }
-    setIndexing(null);
-    reload();
+    window.removeEventListener("beforeunload", askBeforeClosing);
+    setIndexing(problem ? { projectId: activeProjectId, problem } : null);
   };
 
   const handleDelete = async () => {
@@ -517,15 +547,18 @@ export default function CodeIndexView({
         {...{ webkitdirectory: "" }}
       />
 
-      {indexing && (
+      {busy && (
         <p
           role="status"
           className="flex items-center gap-2 text-xs text-ink-2 bg-panel border border-line rounded-lg px-3 py-2"
         >
           <Loader2 className="w-4 h-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          {indexing}. Keep this page open until all of them are done.
+          {indexing.progress}
+          {indexing.projectId !== activeProjectId && ` for ${nameOf(indexing.projectId)}`}. Keep this browser tab open
+          until all of them are done. You can look at other pages of the dashboard meanwhile.
         </p>
       )}
+      {indexing?.problem && indexing.projectId === activeProjectId && <ErrorNote>{indexing.problem}</ErrorNote>}
       {actionError && <ErrorNote>{actionError}</ErrorNote>}
       {loadError && loadError !== actionError && <ErrorNote>{loadError}</ErrorNote>}
 
@@ -561,7 +594,7 @@ export default function CodeIndexView({
             <button
               type="button"
               onClick={pickFolder}
-              disabled={indexing !== null}
+              disabled={busy}
               className="btn-accent px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
             >
               Index local folder
@@ -704,7 +737,7 @@ export default function CodeIndexView({
                   </p>
                 </details>
                 <div className="flex flex-wrap sm:justify-end gap-x-4 gap-y-2 shrink-0">
-                  <button type="button" onClick={pickFolder} disabled={indexing !== null} className={quiet}>
+                  <button type="button" onClick={pickFolder} disabled={busy} className={quiet}>
                     <FolderUp className="w-3.5 h-3.5" />
                     Index local folder
                   </button>
