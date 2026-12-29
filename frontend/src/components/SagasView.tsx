@@ -6,6 +6,8 @@ import { formatDate } from "@/lib/formatDate";
 interface SagaItem {
   uuid: string;
   name: string;
+  /** "project", or "project__agent" for what one agent sent. */
+  group_id: string;
   summary: string | null;
   created_at: string | null;
   last_summarized_at: string | null;
@@ -72,6 +74,7 @@ export default function SagasView({
               </p>
               <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
                 <span className="break-all">{saga.name.replace(/^doc__/, "Document ")}</span>
+                {saga.group_id.includes("__") && <span>What {saga.group_id.split("__")[1]} sent</span>}
                 {saga.created_at && <span>Started {formatDate(saga.created_at)}</span>}
                 {saga.last_summarized_at && <span>Summarized {formatDate(saga.last_summarized_at)}</span>}
               </p>
