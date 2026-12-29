@@ -47,6 +47,7 @@ from app.models.database import (  # noqa: E402
     DBIngestionJob,
     DBKbDocument,
     DBProject,
+    DBQueueItem,
     DBUser,
     SessionLocal,
     engine,
@@ -488,6 +489,38 @@ def test_delete_queues_the_graph_sweep():
     assert result["doc_id"] == "runbook"
     assert db.query(DBKbDocument).count() == 0
     assert [r["kind"] for r in _queued()][-1] == "kb_delete"
+
+    # The parts that still wait go with it, and with them the text: nobody is told that a job of a
+    # document that is gone is pending. The removal stays, and so does what belongs to others.
+    from app.routes.memory import get_ingestion_job
+    from app.services import queue
+
+    memory_routes.publish = queue.publish
+    try:
+        for project, name in ((PID, "a.md"), (PID, "b.md"), ("proj-b", "a.md")):
+            if db.get(DBProject, project) is None:
+                db.add(DBProject(id=project, name=project))
+                db.commit()
+            out = asyncio.run(upload_document(
+                project_id=project, file=_Upload(name, b"# A\n\none\n\n# B\n\ntwo"),
+                doc_id=None, title=None, force=False, api_user=user, db=db,
+            ))
+            if (project, name) == (PID, "a.md"):
+                jobs = out["job_ids"]
+        db.add(DBIngestionJob(id=jobs[0], status="waiting for quota", group_id=PID, saga=saga_for("a")))
+        db.commit()
+        asyncio.run(delete_document(doc_id="a", project_id=PID, api_user=user, db=db))
+        left = [(r.project_id, r.kind, r.saga) for r in db.query(DBQueueItem).order_by(DBQueueItem.id)]
+        assert left == [(PID, "ingest", saga_for("b"))] * 2 + [("proj-b", "ingest", saga_for("a"))] * 2 + [
+            (PID, "kb_delete", saga_for("a"))], left
+        for job in jobs:
+            try:
+                get_ingestion_job(job_id=job, api_user=user, db=db)
+                raise AssertionError("a job of a deleted document is still told as under way")
+            except HTTPException as e:
+                assert e.status_code == 404, e.status_code
+    finally:
+        memory_routes.publish = _fake_publish
 
     try:
         asyncio.run(delete_document(doc_id="nope", project_id=PID, api_user=user, db=db))

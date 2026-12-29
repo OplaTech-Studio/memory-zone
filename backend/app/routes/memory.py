@@ -579,7 +579,8 @@ def get_ingestion_job(
     after a pause), ``waiting for quota`` (the model provider refuses at the moment),
     ``waiting for the model`` (it, the embedder or Neo4j is away), ``done``
     or ``failed``. ``error`` says why in the three states after a failure. 404 when the server
-    knows nothing of the job: it was never queued here, or its project was flushed.
+    knows nothing of the job: it was never queued here, its project was flushed, or its document
+    was deleted before the job ran.
 
     Once the job is finished, ``edges`` lists the uuids of the facts it created or changed. An
     empty list means that nothing in the message was kept as a fact; null means that this was
@@ -1851,6 +1852,18 @@ async def delete_document(
         project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,
         cutoff=datetime.now(timezone.utc),
     )
+    # The parts that still wait go too. The worker would only drop them, and until it gets there,
+    # which without quota takes days, they keep the text and answer "pending".
+    db.query(DBQueueItem).filter(
+        DBQueueItem.project_id == project_id,
+        DBQueueItem.kind == INGEST,
+        DBQueueItem.saga == saga_for(doc_id),
+    ).delete(synchronize_session=False)
+    db.query(DBIngestionJob).filter(
+        DBIngestionJob.group_id == project_id,
+        DBIngestionJob.saga == saga_for(doc_id),
+        DBIngestionJob.status.notin_(("done", "failed")),
+    ).delete(synchronize_session=False)
     db.query(DBKbDocumentChunk).filter(
         DBKbDocumentChunk.project_id == project_id,
         DBKbDocumentChunk.doc_id == doc_id,
