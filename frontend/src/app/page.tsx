@@ -343,7 +343,8 @@ export default function Dashboard() {
                 <RawEpisodes
                   episodes={data.episodes}
                   handleDeleteEpisode={data.handleDeleteEpisode}
-                  notListed={(data.stats?.episode_count ?? 0) - data.episodes.length}
+                  total={data.stats?.episode_count}
+                  loadOlder={data.hasOlderEpisodes ? data.loadOlderEpisodes : undefined}
                   loading={loading}
                   failed={failed}
                 />

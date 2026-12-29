@@ -18,6 +18,7 @@ import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCost
 // gives them in the order of their ids, and a part of them is a random one. Past this many a browser
 // gets slow, and the page says how many are left out.
 const FACTS_PER_REQUEST = 1000;
+const EPISODES_PER_REQUEST = 100;
 const MOST_REQUESTS = 5;
 
 /** A look at the rebuild that takes longer than this counts as unanswered. */
@@ -34,6 +35,9 @@ export function useDashboardData(
   const [entities, setEntities] = useState<MemoryEntity[]>([]);
   const [edges, setEdges] = useState<MemoryFact[]>([]);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
+  /** Where the older episodes begin; null when all are on screen. */
+  const [olderEpisodes, setOlderEpisodes] = useState<string | null>(null);
+  const episodesShown = useRef(EPISODES_PER_REQUEST);
   /** null while they are not known, which is not the same as 0. The same for the sagas. */
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(false);
@@ -62,6 +66,7 @@ export function useDashboardData(
   const open = useRef(projectId);
   useEffect(() => {
     open.current = projectId;
+    episodesShown.current = EPISODES_PER_REQUEST;
     return () => {
       load.cancel();
       lineage.cancel();
@@ -77,6 +82,7 @@ export function useDashboardData(
     setEntities([]);
     setEdges([]);
     setEpisodes([]);
+    setOlderEpisodes(null);
     setSagasList(null);
     setLineageData(null);
     setFailed(false);
@@ -186,11 +192,13 @@ export function useDashboardData(
       if (!(await fetchMemories(signal)) && !signal.aborted) setFailed(true);
     };
     const loadEpisodes = async () => {
-      const res = await jwtFetch(`/projects/${projectId}/episodes`, authToken, { signal });
+      // As many as are on screen: who went back to an older one and deleted it stays there.
+      const res = await jwtFetch(`/projects/${projectId}/episodes?limit=${episodesShown.current}`, authToken, { signal });
       const body = res.ok ? await res.json() : null;
       if (signal.aborted) return;
       if (!body) return setFailed(true);
       setEpisodes(body.episodes || []);
+      setOlderEpisodes(body.next_cursor ?? null);
     };
 
     try {
@@ -205,6 +213,27 @@ export function useDashboardData(
       if (!signal.aborted) setLoading(false);
     }
   }, [projectId, authToken, fetchMemories, fetchSagas, fetchCommunities, showNotice, load]);
+
+  const loadOlderEpisodes = useCallback(async () => {
+    if (!olderEpisodes) return;
+    try {
+      const res = await jwtFetch(
+        `/projects/${projectId}/episodes?limit=${EPISODES_PER_REQUEST}&cursor=${encodeURIComponent(olderEpisodes)}`,
+        authToken,
+      );
+      const body = res.ok ? await res.json() : null;
+      if (open.current !== projectId) return;
+      if (!body) return showNotice("Could not load older episodes. Try again.");
+      setEpisodes((all) => {
+        const known = new Set(all.map((e) => e.uuid)); // a refresh may have brought them meanwhile
+        return [...all, ...body.episodes.filter((e: Episode) => !known.has(e.uuid))];
+      });
+      setOlderEpisodes(body.next_cursor ?? null);
+      episodesShown.current = Math.min(1000, episodesShown.current + EPISODES_PER_REQUEST); // 1000: the server's limit
+    } catch {
+      showNotice(NO_CONNECTION);
+    }
+  }, [projectId, authToken, olderEpisodes, showNotice]);
 
   const handleRunSagas = useCallback(async () => {
     setRunningSagas(true);
@@ -382,6 +411,8 @@ export function useDashboardData(
     retrievalCost,
     filteredEdges,
     fetchData,
+    hasOlderEpisodes: olderEpisodes !== null,
+    loadOlderEpisodes,
     handleRunSagas,
     handleBuildCommunities,
     handleFetchLineage,

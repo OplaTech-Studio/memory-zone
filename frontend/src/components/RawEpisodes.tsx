@@ -12,8 +12,10 @@ interface RawEpisodesProps {
   episodes: Episode[];
   /** Returns whether it was done. */
   handleDeleteEpisode: (uuid: string) => Promise<boolean>;
-  /** Older episodes the project has beyond the ones that were loaded for this list. */
-  notListed?: number;
+  /** How many the project has; there may be more than are loaded. */
+  total?: number;
+  /** Loads the next older ones; not there when all are. */
+  loadOlder?: () => Promise<void>;
   loading?: boolean;
   failed?: boolean;
 }
@@ -52,22 +54,24 @@ export function EpisodeEntry({ episode }: { episode: Episode }) {
 export default function RawEpisodes({
   episodes,
   handleDeleteEpisode,
-  notListed = 0,
+  total = 0,
+  loadOlder,
   loading,
   failed,
 }: RawEpisodesProps) {
   const [deleting, setDeleting] = useState<Episode | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
 
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
       {episodes.length > 0 ? (
         <>
           <p className="px-5 py-3 border-b border-line text-xs text-muted leading-relaxed">
-            {episodes.length.toLocaleString("en")} {episodes.length === 1 ? "episode" : "episodes"}, newest
-            first. Facts are taken from what is said in them.
-            {notListed > 0 &&
-              ` ${notListed.toLocaleString("en")} older ones are not in this list, search memory to find them.`}
+            {episodes.length.toLocaleString("en")}
+            {loadOlder && total > episodes.length && ` of ${total.toLocaleString("en")}`}{" "}
+            {episodes.length === 1 && !loadOlder ? "episode" : "episodes"}, newest first. Facts are taken from what is
+            said in them.
           </p>
           <ul className="divide-y divide-line">
             {episodes.map((ep) => (
@@ -87,6 +91,22 @@ export default function RawEpisodes({
                 </button>
               </li>
             ))}
+            {loadOlder && (
+              <li className="px-5 py-3.5 text-center">
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={async () => {
+                    setLoadingOlder(true);
+                    await loadOlder();
+                    setLoadingOlder(false);
+                  }}
+                  className="btn-second px-3.5 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  {loadingOlder ? "Loading…" : "Show older episodes"}
+                </button>
+              </li>
+            )}
           </ul>
         </>
       ) : (

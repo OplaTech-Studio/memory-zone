@@ -101,7 +101,9 @@ const ANSWERS: [RegExp, unknown][] = [
   [/\/projects\/two\/memories\?limit=\d+$/, { entities: [{ uuid: "n", name: "N" }], edges: [{ uuid: "old", fact: "f", name: "R", created_at: "2026-01-01", source_node_uuid: "n", target_node_uuid: "m" }], next_cursor: "old|~" }],
   [/\/projects\/two\/memories\?.*cursor=old%7C~$/, { entities: [{ uuid: "m", name: "M" }], edges: [{ uuid: "new", fact: "f", name: "R", created_at: "2026-02-01", source_node_uuid: "m", target_node_uuid: "n" }], next_cursor: null }],
   [/\/memories\?/, { entities: [{ uuid: "n", name: "N" }], edges: [{ uuid: "e", fact: "f", name: "R", source_node_uuid: "n", target_node_uuid: "n" }] }],
-  [/\/episodes$/, { episodes: [{ uuid: "ep" }] }],
+  [/\/projects\/two\/episodes\?limit=\d+$/, { episodes: [{ uuid: "ep2" }], next_cursor: "t|ep2" }],
+  [/\/projects\/two\/episodes\?.*cursor=t%7Cep2$/, { episodes: [{ uuid: "ep2" }, { uuid: "ep1" }], next_cursor: null }],
+  [/\/episodes\?/, { episodes: [{ uuid: "ep" }] }],
   [/\/sagas$/, { sagas: [{ name: "s" }] }],
   [/\/communities$/, { communities: [] }],
   [/\/lineage$/, { edge: { uuid: "e" }, episodes: [] }],
@@ -171,6 +173,9 @@ const release = async (work: Promise<void>) => {
     [["new", "M", "N"], ["old", "N", "M"]],
     "facts beyond the first page are missing, or not the newest first",
   );
+  await page.now.loadOlderEpisodes();
+  assert.deepEqual(page.now.episodes.map((e) => e.uuid), ["ep2", "ep1"], "the older episodes cannot be reached");
+  assert.equal(page.now.hasOlderEpisodes, false);
   open("a");
 
   // The last project is deleted, with everything there and once more while it is loaded.
