@@ -266,8 +266,9 @@ export default function GraphView({
   const onEngineStop = useCallback(() => {
     if (fitted.current) return;
     fitted.current = true;
-    fgRef.current?.zoomToFit(500, 60);
-  }, []);
+    if (selected) focusNode(selected.id);
+    else fgRef.current?.zoomToFit(500, 60);
+  }, [selected, focusNode]);
 
   // 2D: draw our own node — dot, ring when focused, label when zoomed in or relevant.
   const paintNode = useCallback(
