@@ -14,12 +14,15 @@ Pins what a mirroring client (kode) relies on:
 5. Token estimates do not undercount non-ASCII text.
 6. Snapshot and feed name the database they come from, the same one every time, and a new
    database has another name.
+7. A mirror that has read further than a restored backup is told to start over, also when facts
+   were stored after the restore. One that is not further is not, however often the service starts.
 
 Stubs graphiti; needs no Neo4j or LLM.
 """
 
 import asyncio
 import os
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -31,7 +34,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'feed
 
 from app import groups  # noqa: E402
 from app.models.database import (  # noqa: E402
-    Base, DBProject, DBSchemaMark, DBUser, SessionLocal, engine, instance_id,
+    Base, DBFactChange, DBProject, DBSchemaMark, DBUser, SessionLocal, engine, init_db, instance_id,
 )
 from app.routes import projects as proj  # noqa: E402
 from app.routes.memory import _estimate_tokens  # noqa: E402
@@ -239,6 +242,51 @@ def check_instance() -> None:
     print("10 OK  snapshot and feed carry the id of the database, and a new database has a new one")
 
 
+def check_restored_backup() -> None:
+    user = _fresh()
+    g = _FakeGraphiti([_node("a"), _node("b")], [_edge(f"e{i}", "a", "b") for i in range(9)])
+    fact_log.log_edges(PID, ["e0"])  # as a version before this one numbers it
+    first = _feed(g, user)["next_after"]
+    for _ in range(3):
+        init_db()
+        assert _feed(g, user, after=first)["next_after"] == first, "a start alone sent the mirror back"
+    fact_log.log_edges(PID, ["e1"])
+    behind = _feed(g, user, after=first)
+    assert [c["uuid"] for c in behind["changes"]] == ["e1"] and behind["next_after"] > first
+    behind = behind["next_after"]
+
+    def copy(source: str, target: str) -> None:
+        with sqlite3.connect(source) as a, sqlite3.connect(target) as b:
+            a.backup(b)
+        a.close(), b.close()
+
+    live = engine.url.database
+    engine.dispose()
+    copy(live, live + ".backup")
+    fact_log.log_edges(PID, ["e2", "e3"])
+    ahead = _feed(g, user, after=behind)["next_after"]
+    init_db()  # an update in between
+    fact_log.log_edges(PID, ["e4"])
+    further = _feed(g, user, after=ahead)["next_after"]
+    engine.dispose()
+    copy(live + ".backup", live)
+    init_db()
+    fact_log.log_edges(PID, ["e5", "e6", "e7", "e8"])
+    for lost in (ahead, further):
+        page = _feed(g, user, after=lost)
+        assert page["next_after"] < lost, "the mirror is not told to start over"
+        # One that does not know the rule still hears of all that is new.
+        assert {c["uuid"] for c in page["changes"]} == {"e5", "e6", "e7", "e8"}, page
+    page = _feed(g, user, after=behind)
+    assert len(page["changes"]) == 4 and page["next_after"] > further, page
+    fact_log.log_edges(PID, ["e1"])  # the last row of before the start goes, and its number stays good
+    assert _feed(g, user, after=behind)["next_after"] > behind
+    db = SessionLocal()
+    assert db.query(DBFactChange).filter_by(project_id="").count() <= 2, "a row for each start"
+    db.close()
+    print("11 OK a mirror that was ahead of a restored backup starts over, and no other one does")
+
+
 def check_token_estimate() -> None:
     english = "The quick brown fox jumps over the lazy dog " * 10
     assert _estimate_tokens(english) == (len(english) + 3) // 4
@@ -255,4 +303,5 @@ if __name__ == "__main__":
     check_registry()
     check_token_estimate()
     check_instance()
+    check_restored_backup()
     print("\ntest_feed OK")

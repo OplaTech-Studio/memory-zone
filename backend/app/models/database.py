@@ -3,6 +3,7 @@
 import datetime
 import logging
 import os
+import time
 
 from sqlalchemy import (
     Boolean,
@@ -378,6 +379,50 @@ def instance_id() -> str:
         db.close()
 
 
+# The two logs that clients follow by ``seq``, each with the column that keeps where it ended when
+# the service was started, in a row of no project.
+_FOLLOWED = ((DBFactChange, "edge_uuid", {}), (DBWorkItem, "item_id", {"kind": ""}))
+
+
+def number_anew() -> None:
+    """Have each start go on with numbers that no database before it has given.
+
+    A backup has a shorter log. A restored one went on from its end and gave the numbers again that
+    a client had read already, so the client never heard of what they stand for now. The time in
+    milliseconds is beyond all of them, as nothing is written a thousand times a second."""
+    if engine.dialect.name != "sqlite":  # another one counts in a sequence of its own
+        return
+    db = SessionLocal()
+    try:
+        for log, note, more in _FOLLOWED:
+            last = db.query(log).order_by(log.seq.desc()).first()
+            seq = end = last.seq if last else 0
+            if last and not last.project_id:  # nothing was written since the start before
+                end = int(getattr(last, note))
+                db.delete(last)
+                db.flush()
+            now = int(time.time() * 1000)
+            db.add(log(seq=max(now, seq + 1), project_id="", **{note: str(end)}, **more))
+        db.commit()
+    finally:
+        db.close()
+
+
+def end_before(log, after: int) -> int | None:
+    """Where ``log`` ended before a start that came later than ``after``, if ``after`` is beyond that
+    end: then a database gave it that a backup has replaced, and the client has to start over."""
+    note = next(n for followed, n, _ in _FOLLOWED if followed is log)
+    db = SessionLocal()
+    try:
+        end = (
+            db.query(getattr(log, note)).filter(log.project_id == "", log.seq > after)
+            .order_by(log.seq).limit(1).scalar()
+        )
+        return int(end) if end is not None and int(end) < after else None
+    finally:
+        db.close()
+
+
 class DBLoginAttempt(Base):
     """One failed /auth/login, for the rate limiter. Only failures are stored, and a
     successful login deletes the caller's rows."""
@@ -457,6 +502,7 @@ def init_db() -> None:
     _add_job_columns()
     _add_kb_document_columns()
     _add_code_tree_columns()
+    number_anew()
 
 
 def _backup_sqlite(reason: str) -> None:

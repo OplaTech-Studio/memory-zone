@@ -210,14 +210,9 @@ docker run --rm -v memory-zone_app_data:/app_data -v memory-zone_neo4j_data:/neo
 docker compose start
 ```
 
-To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped. Then give the database a new identity, still before the start, so that every client that keeps a copy of the facts reads all of them again. Without this, a client that was ahead of the backup misses the facts stored after the restore:
+To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped. A client that keeps a copy of the facts and was ahead of the backup notices, and reads all of them again.
 
-```sh
-docker run --rm -v memory-zone_app_data:/app_data python:3.11-alpine \
-  python -c "import sqlite3; c = sqlite3.connect('/app_data/memory-zone.db'); c.execute('DELETE FROM instance'); c.commit()"
-```
-
-**Kubernetes.** The image runs unchanged, with three constraints:
+**Kubernetes.** The image runs unchanged, with four constraints:
 
 - Run exactly **one replica** with the `Recreate` strategy. Code syncs are serialized by an in-process lock, and ingestion workers are threads of that process. A second replica, or a rolling update that briefly runs two, breaks both.
 - Use `GET /healthz` for liveness and `GET /health` for readiness. Put the SQLite data directory (`/app/data`) on a persistent volume, and Neo4j on its own StatefulSet.

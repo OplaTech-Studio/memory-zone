@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field
 
 from app.auth import verify_caller
 from app.dependencies import require_project
-from app.models.database import DBUser, DBWorkItem, SessionLocal, instance_id
+from app.models.database import (
+    DBProject, DBUser, DBWorkItem, SessionLocal, end_before, instance_id,
+)
 from app.routes.code import BodyLimitRoute
 from app.services.work import replace_item
 
@@ -56,7 +58,10 @@ def list_work(
     try:
         mine = db.query(DBWorkItem).filter(DBWorkItem.project_id == project_id)
         rows = mine.filter(DBWorkItem.seq > after).order_by(DBWorkItem.seq).limit(limit).all()
-        if rows:
+        restored = end_before(DBWorkItem, after)
+        if restored is not None:
+            next_after = restored
+        elif rows:
             next_after = rows[-1].seq
         else:
             last = mine.order_by(DBWorkItem.seq.desc()).first()

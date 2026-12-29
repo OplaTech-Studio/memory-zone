@@ -16,7 +16,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.auth import verify_caller  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.models.database import Base, DBProject, DBUser, SessionLocal, engine  # noqa: E402
+from app.models.database import (  # noqa: E402
+    Base, DBProject, DBUser, DBWorkItem, SessionLocal, engine, number_anew,
+)
 from app.routes.projects import delete_project, flush_project_memory  # noqa: E402
 from app.services import work  # noqa: E402
 from app.test_flush import _FakeGraphiti  # noqa: E402
@@ -121,6 +123,17 @@ def main() -> None:
     left = {(i["id"], i["deleted"], i["content"]) for i in page["items"]}
     assert ("new", False, "content") in left and len(left) > 2, left
     assert all(d and not c for i, d, c in left if i != "new"), left
+
+    # A machine that has read further than a restored backup is told so, whatever came since.
+    number_anew()
+    backup = put("p", "plan", "in-the-backup")
+    lost = put("p", "plan", "after-it")
+    db.query(DBWorkItem).filter_by(item_id="after-it").delete()
+    db.commit()
+    number_anew()
+    since = put("p", "plan", "since")
+    assert since > lost and changes(after=lost)["next_after"] == backup
+    assert changes(after=backup)["next_after"] == since == changes(after=since)["next_after"]
 
     db.close()
     print("test_work: OK")

@@ -13,6 +13,7 @@ from app.config import settings
 from app.dependencies import get_db, get_graphiti
 from app.groups import SEP, enforce_scope, forget_groups, resolve_group_ids, scope_error
 from app.models.database import (
+    DBFactChange,
     DBIngestionJob,
     DBKbDocument,
     DBKbDocumentChunk,
@@ -21,6 +22,7 @@ from app.models.database import (
     DBQueueItem,
     DBRetrievalStats,
     DBUser,
+    end_before,
     instance_id,
     utcnow,
 )
@@ -359,9 +361,10 @@ async def get_fact_feed(
     from ``after=0``, because changes made before this log existed are not in it. A position is
     only good for the database it came from: start over when ``instance`` changes, and when
     ``next_after`` is below the ``after`` you sent. That is a database restored from a backup,
-    which has the same ``instance`` and a shorter log.
+    which has the same ``instance`` and lacks what came after it.
     """
     try:
+        restored = await asyncio.to_thread(end_before, DBFactChange, after)
         rows = await asyncio.to_thread(read_changes, project_id, after, limit)
         # Only the last row per edge matters; earlier ones describe states already replaced.
         last_seq = {}
@@ -382,7 +385,9 @@ async def get_fact_feed(
             "status": "success",
             "instance": await asyncio.to_thread(instance_id),
             "next_after": (
-                rows[-1][0] if rows else min(after, await asyncio.to_thread(latest_seq, project_id))
+                restored if restored is not None
+                else rows[-1][0] if rows
+                else min(after, await asyncio.to_thread(latest_seq, project_id))
             ),
             "has_more": len(rows) == limit,
             "changes": changes,
