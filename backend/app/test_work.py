@@ -13,6 +13,7 @@ os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
 os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'work.db')}"
 
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import event  # noqa: E402
 
 from app.auth import verify_caller  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -106,6 +107,24 @@ def main() -> None:
         put("p", "plan", f"plan-{n}")
     assert [i["id"] for i in changes()["items"] if i["kind"] == "plan"] == ["plan-2", "plan-3"]
     work.KEEP["plan"] = keep
+
+    # One of those is deleted by the machine that made it: the others have it still, and hear of it.
+    seen = changes()["next_after"]
+    assert api.delete("/projects/p/work/plan/plan-0").json()["seq"] > seen
+    assert [(i["id"], i["deleted"]) for i in changes(after=seen)["items"]] == [("plan-0", True)]
+    assert api.delete("/projects/p/work/plan/plan-0").json()["seq"] is None, "deleted twice"
+    assert api.delete("/projects/none/work/plan/plan-0").json()["seq"] is None
+
+    # To forget many costs no more statements than to forget a few: they hold the lock for writing.
+    for n in range(40):
+        put("q", "summary", f"many-{n}")
+    seen, asked = changes("q")["next_after"], []
+    event.listen(engine, "before_cursor_execute", lambda *a: asked.append(a[2]))
+    assert work.forget_items(db, "q", ("summary",)) == 40 and work.forget_items(db, "q", ("summary",)) == 0
+    db.commit()
+    assert len(asked) < 10, f"{len(asked)} statements"
+    gone = [i["id"] for i in changes("q", after=seen)["items"] if i["deleted"]]
+    assert gone == [f"many-{n}" for n in range(40)], gone
 
     # A flush takes the summaries, which are memory, and says so; a deleted project keeps no
     # content, but tells a machine that comes back after a project of that name was made again.

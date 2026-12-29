@@ -107,12 +107,13 @@ def put_work(
 def delete_work(
     project_id: str, kind: Kind, item_id: str = ItemID, _: DBUser = Depends(verify_caller)
 ):
-    """Delete an item; the other machines hear of it with their next list. One that is not there
-    is no error."""
+    """Delete an item; the other machines hear of it with their next list. One that is deleted
+    already is no error. They hear also of one that is not here: it may be one of the oldest, that
+    were let go, and they still have it."""
     db = SessionLocal()
     try:
         row = _find(db, project_id, kind, item_id)
-        if row is None or row.deleted:
+        if row is not None and row.deleted or db.get(DBProject, project_id) is None:
             return {"seq": None}
     finally:
         db.close()
