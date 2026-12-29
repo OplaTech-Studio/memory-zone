@@ -222,6 +222,7 @@ docker run --rm -v memory-zone_app_data:/app_data python:3.11-alpine \
 - Run exactly **one replica** with the `Recreate` strategy. Code syncs are serialized by an in-process lock, and ingestion workers are threads of that process. A second replica, or a rolling update that briefly runs two, breaks both.
 - Use `GET /healthz` for liveness and `GET /health` for readiness. Put the SQLite data directory (`/app/data`) on a persistent volume, and Neo4j on its own StatefulSet.
 - A stop takes up to twice `GRACEFUL_SHUTDOWN_SECONDS` (10), so the 30 seconds that Kubernetes waits are enough. Raise `terminationGracePeriodSeconds` with it.
+- With a read-only root file system, mount an `emptyDir` at `/tmp`: a document over 1 MiB is kept there while it is uploaded.
 
 ## Connect an Agent
 

@@ -10,6 +10,7 @@ Stubs graphiti and uses SQLite, so it needs no Neo4j or LLM.
 import asyncio
 import hashlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -91,6 +92,69 @@ def check_sign_in() -> str:
         db.commit()
     r = client.post("/auth/login", json={"username": "admin", "password": whole})
     return r.json()["access_token"]
+
+
+def check_half_characters(session: dict) -> None:
+    """A program that cuts a text in the middle of an emoji sends half of it."""
+    half = "a\ud83d"
+    good = {"id": "0" * 8 + "-0000-4000-8000-" + "0" * 12, "subject": "s", "relation": "r", "object": "o",
+            "fact": half, "valid_at": "2026-01-01T00:00:00Z"}
+    for method, path, body, want in (
+        ("POST", "/memory/add", {"project_id": "app", "message": half, "session_id": half}, 200),
+        ("PUT", "/projects/app", {"name": half}, 200),
+        ("PUT", "/projects/app/work/note/half", {"content": half, "meta": {half: [half]}, "title": half}, 200),
+        ("POST", "/kb/documents/diff", {"project_id": "app", "files": [{"path": f"{half}.md"}]}, 200),
+        ("POST", "/api-keys", {"name": half}, 200),
+        ("POST", "/auth/login", {"username": half, "password": half}, 401),
+        ("POST", "/facts", {"project_id": half, "facts": [good]}, 404),
+        ("POST", "/facts", {"project_id": "app", "facts": [{**good, "id": half}]}, 422),
+        ("POST", "/code/diff", {"repo_key": "app", "tree_id": half, "files": []}, 422),
+        ("POST", "/code/diff", {"repo_key": "app", "tree_id": "a" * 32, "files": [{"rel_path": half}]}, 422),
+    ):
+        for kind, text in (("escaped", json.dumps(body).encode()),
+                           ("bytes", json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))):
+            r = client.request(method, path, content=text, headers={**session, "Content-Type": "application/json"})
+            assert r.status_code == want and r.json(), (path, kind, r.status_code, r.text)
+    with SessionLocal() as db:
+        queued = json.loads(db.query(DBQueueItem).order_by(DBQueueItem.id.desc()).first().payload)
+        assert (queued["message"], queued["saga"]) == ("a\ufffd", "a\ufffd"), queued
+        db.query(DBQueueItem).delete()
+        db.commit()
+    whole = client.post("/projects", headers={**KEY, "Content-Type": "application/json"},
+                        content=b'{"id": "emoji", "name": "\\ud83d\\ude00 \\\\ud83d"}').json()
+    assert whole["name"] == "\U0001f600 \\ud83d", whole
+
+    # A path of the code index is not made another one: it is refused, by the name it came with.
+    paths = [half + ".py", "../b.py"]
+    r = client.post("/code/sync", headers={**KEY, "Content-Type": "application/json"}, content=json.dumps({
+        "repo_key": "app", "tree_id": "a" * 32, "deleted_paths": [half],
+        "upserts": [{"rel_path": p, "sha256": "x", "chunks": []} for p in paths],
+    }))
+    assert r.status_code == 200, r.text
+    assert {p["rel_path"] for p in r.json()["rejected_paths"]} >= set(paths), r.json()
+
+
+def check_every_body_has_a_limit() -> None:
+    """A body is read before the key is looked at."""
+    from fastapi.routing import APIRoute
+
+    from app.routes.code import MAX_BODY_BYTES, BodyLimitRoute
+    routes = [r for part in api.routes for r in getattr(part, "original_router", api).routes]
+    takers = [r for r in routes if isinstance(r, APIRoute) and r.body_field]
+    without = [r.path for r in takers if not isinstance(r, BodyLimitRoute)]
+    assert len(takers) > 15 and not without, (len(takers), without)
+    r = client.post("/auth/login", content=b"{}", headers={"Content-Length": str(MAX_BODY_BYTES + 1)})
+    assert r.status_code == 413, r.status_code
+
+
+def check_upload_without_room() -> None:
+    kept, tempfile.tempdir = tempfile.tempdir, str(TMP / "is not there")
+    try:
+        r = client.post("/kb/documents", headers=KEY, data={"project_id": "app"},
+                        files={"file": ("big.txt", b"x" * 1_100_000)})
+    finally:
+        tempfile.tempdir = kept
+    assert r.status_code == 507 and "TMPDIR" in r.json()["detail"], (r.status_code, r.text)
 
 
 def check_revoked_key_stays_revoked(token: str) -> None:
@@ -553,8 +617,11 @@ def check_hook() -> None:
 
 def main() -> None:
     start()
-    check_revoked_key_stays_revoked(check_sign_in())
-    for check in (check_neighbours, check_ids_with_a_path, check_messages, check_documents,
+    token = check_sign_in()
+    check_revoked_key_stays_revoked(token)
+    check_neighbours()
+    check_half_characters({"Authorization": f"Bearer {token}"})
+    for check in (check_every_body_has_a_limit, check_upload_without_room, check_ids_with_a_path, check_messages, check_documents,
                   check_two_uploads_at_once, check_text_in_boxes, check_headers_and_footers, check_large_upload,
                   check_community_forgets, check_other_machines, check_models, check_numbers, check_code,
                   check_facts, check_hook, check_stop):

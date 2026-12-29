@@ -63,7 +63,7 @@ from app.services.search_words import is_sure
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["Memory"])
+router = APIRouter(tags=["Memory"], route_class=BodyLimitRoute)
 
 # What the form of an upload may have beside the file: its other fields, and the lines between them.
 FORM_BYTES = 64 * 1024

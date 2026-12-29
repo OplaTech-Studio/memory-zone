@@ -24,10 +24,11 @@ from app.config import settings
 from app.dependencies import get_db
 from app.models.database import DBLoginAttempt, DBUser
 from app.models.schemas import LoginRequest, Token
+from app.routes.code import BodyLimitRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+router = APIRouter(prefix="/auth", tags=["Authentication"], route_class=BodyLimitRoute)
 
 # Failed-login budget per (client ip, username), stored in the database so it survives a
 # restart. Only failures are stored; a success clears the caller's rows.

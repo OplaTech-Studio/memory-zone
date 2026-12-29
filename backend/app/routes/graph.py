@@ -20,6 +20,7 @@ from app.models.schemas import (
     InvalidateEdgeRequest,
     StoreFactsRequest,
 )
+from app.routes.code import BodyLimitRoute
 from app.services.fact_log import alog_edges, entity_edge_uuids, episode_edge_candidates
 from app.services.forgetting import delete_facts, forget_ended, remove_episode
 from app.services.facts import EmbedderUnavailable, ForeignFact, store_facts
@@ -27,7 +28,7 @@ from app.services.kb import DOC_SAGA_PREFIX, SWEEP_PREFIX
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["Graph"])
+router = APIRouter(tags=["Graph"], route_class=BodyLimitRoute)
 
 
 async def _get_edge(graphiti: Graphiti, edge_uuid: str) -> EntityEdge:

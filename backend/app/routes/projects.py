@@ -25,6 +25,7 @@ from app.models.database import (
     utcnow,
 )
 from app.models.schemas import ProjectCreate, ProjectCreated, ProjectResponse, ProjectUpdate
+from app.routes.code import BodyLimitRoute
 from app.services import code_index
 from app.services.fact_log import hydrate_edges, latest_seq, log_reset, read_changes
 from app.services.queue import COMMUNITIES, publish
@@ -32,7 +33,7 @@ from app.services.work import forget_items
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/projects", tags=["Projects"])
+router = APIRouter(prefix="/projects", tags=["Projects"], route_class=BodyLimitRoute)
 
 
 def _project_response(p: DBProject) -> ProjectResponse:

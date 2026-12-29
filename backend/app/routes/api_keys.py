@@ -7,8 +7,9 @@ from app.auth import get_current_user, hash_api_key
 from app.dependencies import get_db
 from app.models.database import DBAPIKey, DBSchemaMark, DBUser
 from app.models.schemas import APIKeyResponse, CreateKeyRequest
+from app.routes.code import BodyLimitRoute
 
-router = APIRouter(prefix="/api-keys", tags=["API Keys"])
+router = APIRouter(prefix="/api-keys", tags=["API Keys"], route_class=BodyLimitRoute)
 
 
 @router.get("", response_model=list[APIKeyResponse])

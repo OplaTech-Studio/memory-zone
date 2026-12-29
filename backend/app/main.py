@@ -5,9 +5,13 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException
 
 from app.config import settings
 from app.logging_config import RequestIdMiddleware, setup_logging
@@ -17,6 +21,7 @@ setup_logging(level=settings.log_level, json_output=settings.log_json)
 logger = logging.getLogger(__name__)
 
 from app.auth import get_current_user, get_password_hash, hash_api_key, verify_password  # noqa: E402
+from app.dependencies import AnyTextResponse  # noqa: E402
 from app.mcp_app import build_mcp_app  # noqa: E402
 from app.models.database import (  # noqa: E402
     DBAPIKey,
@@ -123,8 +128,25 @@ def create_app() -> FastAPI:
     # The docs need a session token like every other protected route; FastAPI's own unguarded
     # copies are disabled.
     application = FastAPI(
-        title="Memory Zone", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        title="Memory Zone", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
+        default_response_class=AnyTextResponse,
     )
+
+    @application.exception_handler(RequestValidationError)
+    async def invalid(_, exc: RequestValidationError):
+        # As FastAPI answers it, but it repeats the input, which may be a path of any kind.
+        return AnyTextResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+
+    @application.exception_handler(HTTPException)
+    async def refused(request, exc: HTTPException):
+        # A file is put into the temporary directory on its way in. FastAPI calls it an error in
+        # the body when there is none, or when it is full.
+        if exc.status_code == 400 and isinstance(exc.__cause__, OSError):
+            logger.error("An upload could not be kept in the temporary directory: %s", exc.__cause__)
+            exc = HTTPException(status_code=507, detail=(
+                "The server has no room for the file in its temporary directory (TMPDIR, or /tmp). "
+                "The file itself is fine."))
+        return await http_exception_handler(request, exc)
 
     @application.get("/openapi.json", include_in_schema=False)
     def openapi_schema(_: DBUser = Depends(get_current_user)):

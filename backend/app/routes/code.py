@@ -6,7 +6,6 @@ DELETE /code/{repo_key}/{tree_id}. Every call names a checkout by (repo_key, tre
 
 import asyncio
 import logging
-import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
@@ -15,7 +14,7 @@ from graphiti_core import Graphiti
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from app.auth import verify_caller
-from app.dependencies import get_graphiti
+from app.dependencies import WholeTextRequest, get_graphiti, whole_letters as _whole_letters
 from app.groups import scope_error
 from app.models.database import DBUser
 from app.services import code_ast, code_graph, code_index
@@ -52,7 +51,7 @@ class BodyLimitRoute(APIRoute):
                     raise HTTPException(status_code=413, detail=detail)
                 return message
 
-            return await handler(Request(request.scope, receive))
+            return await handler(WholeTextRequest(request.scope, receive))
 
         return limited
 
@@ -62,11 +61,6 @@ router = APIRouter(prefix="/code", tags=["Code Index"], route_class=BodyLimitRou
 
 # Paths are deliberately unconstrained here: an invalid or secret path is skipped and reported
 # in rejected_paths by the service (contract v2), never a 422 for the whole batch.
-def _whole_letters(text: str) -> str:
-    """Half of a character that was cut in two cannot be stored, and took its whole batch down."""
-    return re.sub("[\ud800-\udfff]", "\ufffd", text)
-
-
 class CodeChunkPayload(BaseModel):
     chunk_index: int = Field(..., ge=0)
     symbol_name: str = Field("", max_length=512)
