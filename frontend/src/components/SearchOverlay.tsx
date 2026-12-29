@@ -46,6 +46,8 @@ interface SearchOverlayProps {
   foundFacts?: FoundFact[];
   /** What went wrong with the last search, in words for a person. */
   searchError?: string | null;
+  /** Found by the words alone, because the server could not look for the meaning. */
+  wordsOnly: boolean;
   hybridResults: HybridResults | null;
   contextBlock: string;
   contextBudget: ContextBudget | null;
@@ -96,6 +98,7 @@ export default function SearchOverlay({
   searchResults,
   foundFacts,
   searchError,
+  wordsOnly,
   hybridResults,
   contextBlock,
   contextBudget,
@@ -215,6 +218,12 @@ export default function SearchOverlay({
       </form>
 
       <div className="flex-1 p-5 overflow-y-auto space-y-5 text-sm">
+        {wordsOnly && !searching && !searchError && !unanswered && (
+          <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-300 px-3 py-2 text-xs leading-relaxed">
+            Searched by words only, because the embedding model of the server does not answer. What says the same in
+            other words may be missing.
+          </p>
+        )}
         {searching ? (
           <p role="status" className="flex items-center justify-center py-12 gap-2 text-muted">
             <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />

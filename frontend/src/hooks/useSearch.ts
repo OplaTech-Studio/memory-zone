@@ -26,6 +26,8 @@ export function useSearch(
   const [searchError, setSearchError] = useState<string | null>(null);
   const [showSearchResults, setShowSearchResults] = useState(false);
   const [searching, setSearching] = useState(false);
+  /** The server could not look for the meaning, because its embedding model did not answer. */
+  const [wordsOnly, setWordsOnly] = useState(false);
   const [searchType, setSearchType] = useState<"edges" | "hybrid" | "context">("edges");
   const [contextBlock, setContextBlock] = useState("");
   // The API caps the assembled block (CONTEXT_MAX_TOKENS / max_tokens) and reports what it held
@@ -86,6 +88,7 @@ export function useSearch(
       if (res.ok) {
         const data = await res.json();
         if (signal.aborted) return;
+        setWordsOnly(data.words_only === true);
         if (searchType === "context") {
           setContextBlock(data.context || "");
           setContextBudget(data.budget || null);
@@ -125,6 +128,7 @@ export function useSearch(
     showSearchResults,
     setShowSearchResults,
     searching,
+    wordsOnly,
     searchType,
     setSearchType,
     startDate,

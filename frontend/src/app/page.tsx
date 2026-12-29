@@ -228,6 +228,7 @@ export default function Dashboard() {
         searchResults={search.searchResults}
         foundFacts={search.foundFacts}
         searchError={search.searchError}
+        wordsOnly={search.wordsOnly}
         hybridResults={search.hybridResults}
         contextBlock={search.contextBlock}
         contextBudget={search.contextBudget}
