@@ -3,6 +3,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Loader2, Maximize2, Minimize2, Scan, Search, X } from "lucide-react";
 
+import { useLayer } from "@/hooks/useLayer";
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
 import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
@@ -198,6 +199,7 @@ export default function GraphView({
 
   // A selection from before a refresh may be gone; treat it as no selection.
   const selected = selectedId ? nodeById.get(selectedId) : undefined;
+  useLayer(selected !== undefined, () => setSelectedId(null));
   const focusId = hoverId ?? selected?.id ?? null;
   const lit = useMemo(() => {
     if (!focusId) return null;
@@ -417,7 +419,10 @@ export default function GraphView({
                 focusNode(matches[0].id);
                 setQuery("");
               }
-              if (e.key === "Escape") setQuery("");
+              if (e.key === "Escape" && query) {
+                e.stopPropagation(); // or the open entity would be closed as well
+                setQuery("");
+              }
             }}
             placeholder="Find an entity…"
             className="w-full bg-transparent pl-9 pr-3 py-2 text-xs text-ink rounded-lg"

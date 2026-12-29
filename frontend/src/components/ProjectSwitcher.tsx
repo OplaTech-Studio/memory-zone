@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
+import { useLayer } from "@/hooks/useLayer";
 import type { Project } from "@/types";
 import { finds } from "@/lib/marks";
 import { projectIdFromName, shortProjectName } from "@/lib/projectId";
@@ -38,6 +39,8 @@ export default function ProjectSwitcher({
     setFilter("");
     setNewName("");
   };
+
+  const box = useLayer(open, close);
 
   const submitNew = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,10 +79,10 @@ export default function ProjectSwitcher({
             onClick={close}
           />
           <div
+            ref={box}
             role="dialog"
             aria-label="Switch project"
             className="absolute left-0 top-10 z-50 w-76 rounded-xl bg-panel border border-line-strong shadow-2xl shadow-black/70 overflow-hidden"
-            onKeyDown={(e) => e.key === "Escape" && close()}
           >
             <div className="relative p-2 border-b border-line">
               <Search
@@ -87,7 +90,7 @@ export default function ProjectSwitcher({
                 aria-hidden="true"
               />
               <input
-                autoFocus
+                data-focus
                 aria-label="Find a project by name or id"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}

@@ -14,6 +14,7 @@ import {
   LogOut,
   X,
 } from "lucide-react";
+import { useLayer } from "@/hooks/useLayer";
 import type { TabKey } from "@/types";
 
 const SIDEBAR_WIDTH = 224;
@@ -62,6 +63,8 @@ export default function Sidebar({
   mobileOpen = false,
   onCloseMobile,
 }: SidebarProps) {
+  const box = useLayer(mobileOpen, () => onCloseMobile?.());
+
   const select = (tab: TabKey) => {
     setActiveTab(tab);
     onCloseMobile?.();
@@ -162,7 +165,7 @@ export default function Sidebar({
       </aside>
 
       {mobileOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
+        <div ref={box} className="lg:hidden fixed inset-0 z-50 flex">
           <button
             type="button"
             aria-label="Close navigation"

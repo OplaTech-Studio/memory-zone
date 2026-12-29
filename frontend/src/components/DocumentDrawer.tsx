@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
 import { AlertCircle, Loader2, X } from "lucide-react";
+import { useLayer } from "@/hooks/useLayer";
 import { endedAt } from "@/lib/factDates";
 import { formatDate } from "@/lib/formatDate";
 import { kbRequest } from "@/lib/kb";
@@ -104,24 +105,14 @@ export default function DocumentDrawer({
   const text = content?.document.text ?? "";
   const changed = draft !== null && draft.trim() !== text.trim();
 
-  const leave = useCallback(
-    (what: "edit" | "drawer") => {
-      if (saving) return;
-      if (changed) setLeaving(what);
-      else if (what === "drawer") onClose();
-      else setDraft(null);
-    },
-    [saving, changed, onClose],
-  );
+  const leave = (what: "edit" | "drawer") => {
+    if (saving) return;
+    if (changed) setLeaving(what);
+    else if (what === "drawer") onClose();
+    else setDraft(null);
+  };
 
-  useEffect(() => {
-    if (!docId || leaving) return; // the question on top answers Escape itself
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") leave("drawer");
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [docId, leaving, leave]);
+  const box = useLayer(Boolean(docId), () => leave("drawer"));
 
   if (!doc) return null;
 
@@ -133,6 +124,7 @@ export default function DocumentDrawer({
 
   return (
     <div
+      ref={box}
       role="dialog"
       aria-modal="true"
       aria-labelledby="document-title"
@@ -158,7 +150,7 @@ export default function DocumentDrawer({
           </div>
           <button
             type="button"
-            autoFocus
+            data-focus
             onClick={() => leave("drawer")}
             aria-label="Close document"
             className="p-1.5 hover:bg-panel-3 rounded-md text-muted hover:text-ink transition-colors cursor-pointer shrink-0"

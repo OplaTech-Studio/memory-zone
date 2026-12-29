@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect } from "react";
 import { AlertTriangle, Loader2 } from "lucide-react";
+import { useLayer } from "@/hooks/useLayer";
 
 export default function ConfirmDialog({
   open,
@@ -22,18 +22,14 @@ export default function ConfirmDialog({
   loading?: boolean;
   variant?: "danger" | "warning";
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !loading) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, loading, onClose]);
+  const box = useLayer(open, () => {
+    if (!loading) onClose();
+  });
 
   if (!open) return null;
   return (
     <div
+      ref={box}
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
@@ -62,6 +58,7 @@ export default function ConfirmDialog({
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
+            data-focus
             onClick={onClose}
             disabled={loading}
             className="btn-second px-3.5 py-1.5 text-xs cursor-pointer disabled:opacity-50"

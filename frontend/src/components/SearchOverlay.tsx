@@ -5,6 +5,7 @@ import { Check, Copy, RefreshCw, Search, X } from "lucide-react";
 
 import { NoLongerTrue } from "@/components/FactLedger";
 import { useCopied } from "@/hooks/useCopied";
+import { useLayer } from "@/hooks/useLayer";
 import type { ContextBudget } from "@/hooks/useSearch";
 import { endedAt, type FactEnd } from "@/lib/factDates";
 
@@ -108,12 +109,14 @@ export default function SearchOverlay({
     form.current?.requestSubmit();
   }, [searchType]);
 
-  if (!showSearchResults) return null;
-
   const close = () => {
     setShowSearchResults(false);
     setGlobalSearchQuery("");
   };
+  const box = useLayer(showSearchResults, close, false);
+
+  if (!showSearchResults) return null;
+
   const dated = Boolean(startDate || endDate);
   const unanswered =
     (searchType === "hybrid" && !hybridResults) || (searchType === "context" && !contextBudget);
@@ -128,6 +131,7 @@ export default function SearchOverlay({
 
   return (
     <aside
+      ref={box}
       aria-label="Search memory"
       className="fixed inset-y-0 right-0 w-full max-w-[440px] bg-panel border-l border-line shadow-2xl z-40 flex flex-col animate-slide-left motion-reduce:animate-none"
     >

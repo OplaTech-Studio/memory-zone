@@ -1,5 +1,7 @@
 "use client";
 
+import { useLayer } from "@/hooks/useLayer";
+
 interface OneTimeSecretModalProps {
   oneTimeSecret: string;
   onClose: () => void;
@@ -13,8 +15,12 @@ export default function OneTimeSecretModal({
   onCopy,
   copied,
 }: OneTimeSecretModalProps) {
+  // Escape does nothing: the key is never shown again, so only "Done" closes this.
+  const box = useLayer(true, () => {});
+
   return (
     <div
+      ref={box}
       role="dialog"
       aria-modal="true"
       aria-labelledby="secret-modal-title"
@@ -39,7 +45,7 @@ export default function OneTimeSecretModal({
           </button>
           <button
             type="button"
-            autoFocus
+            data-focus
             onClick={() => onCopy(oneTimeSecret)}
             className="btn-accent px-3.5 py-1.5 text-xs cursor-pointer"
           >

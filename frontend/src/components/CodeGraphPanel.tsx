@@ -13,6 +13,7 @@ import {
 } from "react";
 import { AlertCircle, Crosshair, Loader2, Maximize2, Minimize2, X } from "lucide-react";
 
+import { useLayer } from "@/hooks/useLayer";
 import { jwtFetch } from "@/lib/api";
 import { cleanPathPrefix } from "@/lib/codeFolderFilter";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
@@ -296,14 +297,7 @@ export default function CodeGraphPanel({
     fgRef.current?.zoomToFit(300, 36);
   }, [canvasSize]);
 
-  useEffect(() => {
-    if (!expanded) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExpanded(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expanded]);
+  const box = useLayer(expanded, () => setExpanded(false));
 
   // Below 1280 px the details open under the graph, out of sight of the click that asked for them.
   useEffect(() => {
@@ -400,6 +394,7 @@ export default function CodeGraphPanel({
         />
       )}
       <div
+        ref={box}
         className={
           expanded
             ? "fixed inset-2 sm:inset-4 z-50 bg-panel border border-line rounded-2xl shadow-2xl p-4 sm:p-5 flex flex-col gap-3 overflow-y-auto"
