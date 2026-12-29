@@ -5,11 +5,20 @@ Every value comes from environment variables, or a ``.env`` file (repo root or w
 
 import logging
 import os
+from pathlib import Path
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings
 
 _MIN_JWT_SECRET_LEN = 32
+_BACKEND = Path(__file__).resolve().parents[1]
+
+
+def _ours(name: str) -> str:
+    """Where this installation has ``name``, whatever directory it is started from. What is in the
+    current one stays in use, as an earlier version has made it there."""
+    places = (Path(name), _BACKEND / name, _BACKEND.parent / name)
+    return str(next((p for p in places if p.exists()), _BACKEND / name))
 
 
 class Settings(BaseSettings):
@@ -18,7 +27,7 @@ class Settings(BaseSettings):
     # ── Storage ───────────────────────────────────────────────────────────
     # Metadata (projects, API keys, KB index, job queue). SQLite is enough for one user; the
     # docker image points this at a file on the data volume.
-    database_url: str = "sqlite:///./data/memory-zone.db"
+    database_url: str = Field(default_factory=lambda: f"sqlite:///{_ours('data/memory-zone.db')}")
 
     # The temporal knowledge graph. Neo4j must be 5.26+ (graphiti uses vector.similarity.*).
     neo4j_uri: str = "bolt://localhost:7687"
@@ -36,6 +45,8 @@ class Settings(BaseSettings):
     embedder_base_url: str = ""
     embedder_api_key: str = ""
     embedder_model: str = ""
+    # The most numbers a vector may have. 0 = what graphiti takes, 1024.
+    embedding_dim: int = 0
     # Embedding requests one POST /code/sync keeps in flight (64 chunks each). A 50-file batch
     # is ~1,000 chunks: run one at a time, a 2-3 s embedder round trip adds up to most of a minute.
     code_embed_concurrency: int = 8
@@ -161,7 +172,7 @@ class Settings(BaseSettings):
     # How long the MCP guard trusts an API-key lookup. A revoked key keeps working this long.
     mcp_key_cache_seconds: int = 60
     # Where the built frontend lives. Served at / when the directory exists.
-    static_dir: str = "static"
+    static_dir: str = Field(default_factory=lambda: _ours("static"))
 
     log_level: str = "INFO"
     log_json: bool = False
@@ -181,5 +192,15 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-# graphiti reads its LLM concurrency cap from os.environ at import time.
+# Started from another directory than backend/, "../.env" is a file of whatever lies around this
+# installation. It still counts, as somebody may have put the settings there, but not in silence.
+_around = Path("../.env").resolve()
+if _around.is_file() and _around.parent not in (_BACKEND, _BACKEND.parent):
+    logging.getLogger(__name__).warning(
+        "%s lies outside of this installation. Settings that are neither in the environment nor in "
+        "its own .env are taken from there.", _around)
+
+# graphiti reads both from os.environ at import time.
 os.environ.setdefault("SEMAPHORE_LIMIT", str(settings.graphiti_semaphore_limit))
+if settings.embedding_dim:
+    os.environ.setdefault("EMBEDDING_DIM", str(settings.embedding_dim))

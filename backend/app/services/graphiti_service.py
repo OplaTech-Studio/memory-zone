@@ -533,15 +533,13 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
         return graphiti
 
     # Both of these are silent when wrong: the wrong structured-output mode fails only on the
-    # first extraction, with an error naming the schema rather than the setting; and
-    # EMBEDDING_DIM is read by graphiti from os.environ at import time, so a line in .env never
-    # reaches it — the embedder truncates to whatever this says and a mismatch corrupts
-    # similarity without raising.
+    # first extraction, with an error naming the schema rather than the setting; and the embedder
+    # truncates to whatever EMBEDDING_DIM says, and a mismatch corrupts similarity without raising.
     from graphiti_core.embedder.client import EMBEDDING_DIM
 
     logger.info(
-        "LLM structured output mode: json_schema | embedding dim: %d (set EMBEDDING_DIM as a "
-        "real environment variable, not in .env, if the embedder model's size differs)",
+        "LLM structured output mode: json_schema | embedding dim: %d (set EMBEDDING_DIM if the "
+        "embedder model's size differs)",
         EMBEDDING_DIM,
     )
 

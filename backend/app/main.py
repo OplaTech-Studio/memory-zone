@@ -30,6 +30,7 @@ from app.models.database import (  # noqa: E402
     DBTokenUsage,
     DBUser,
     SessionLocal,
+    engine,
     init_db,
 )
 from app.routes import (  # noqa: E402
@@ -113,7 +114,8 @@ async def lifespan(app: FastAPI):
         logger.exception("Registering existing group ids failed; agent subgroups written "
                          "before this version are missing from project-wide reads")
     workers = start_workers()
-    logger.info("Ready on %s:%d", settings.host, settings.port)
+    # Which database it is, as one that is started in another directory may have found another.
+    logger.info("Ready on %s:%d with %s", settings.host, settings.port, engine.url)
     try:
         # Starlette does not run a sub-app's lifespan, and FastMCP's session manager needs its
         # task group started — so the MCP lifespan is entered here, around the whole service.

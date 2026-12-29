@@ -10,7 +10,8 @@ User-facing documentation lives in `README.md`. Frontend-specific rules (metric 
 # Neo4j only (Bolt on localhost:7687)
 docker compose up -d neo4j
 
-# Backend on :8080; reads .env from the repository root
+# Backend on :8080; reads .env from the repository root. Its data is in backend/data, or where an
+# earlier start from another directory has put it: the log names the database.
 cd backend
 uv venv && uv pip install -r requirements.txt
 .venv/bin/python run.py
@@ -23,8 +24,6 @@ NEXT_PUBLIC_API_BASE=http://localhost:8080 npm run dev
 # Full stack as shipped
 docker compose up -d --build
 ```
-
-When the backend runs outside Docker, export `EMBEDDING_DIM` in the shell. Graphiti reads it from the process environment at import time, so a line in `.env` does not reach it.
 
 ## Tests
 
