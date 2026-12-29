@@ -6,6 +6,7 @@ of its own. Every tool is async, so a loopback request never ties up a thread.
 """
 
 import logging
+import threading
 import time
 
 import anyio.to_thread
@@ -38,6 +39,7 @@ class RequireAPIKeyASGI:
         # looping with a bad key hits the database as hard as a valid one, which is the cheaper
         # half of a brute-force to serve and the half we control.
         self._cache: dict[str, tuple[bool, float]] = {}
+        self._lock = threading.Lock()  # _known_cached runs in several worker threads at a time
 
     def _known_cached(self, token: str) -> bool:
         """Answer from cache when fresh, else ask the database and remember the answer.
@@ -52,14 +54,15 @@ class RequireAPIKeyASGI:
         hashed = hash_api_key(token)
         now = time.monotonic()
         if ttl > 0:
-            cached = self._cache.get(hashed)
-            if cached is not None and cached[1] > now:
-                return cached[0]
-            # Drop everything expired rather than only this entry: the dict is keyed by
-            # whatever tokens are presented, so a spray of junk keys would otherwise grow it
-            # without bound and nothing would ever clean it up.
-            for key in [k for k, (_, exp) in self._cache.items() if exp <= now]:
-                del self._cache[key]
+            with self._lock:
+                cached = self._cache.get(hashed)
+                if cached is not None and cached[1] > now:
+                    return cached[0]
+                # Drop everything expired rather than only this entry: the dict is keyed by
+                # whatever tokens are presented, so a spray of junk keys would otherwise grow it
+                # without bound and nothing would ever clean it up.
+                for key in [k for k, (_, exp) in self._cache.items() if exp <= now]:
+                    del self._cache[key]
 
         db = SessionLocal()
         try:
@@ -69,14 +72,15 @@ class RequireAPIKeyASGI:
         finally:
             db.close()
         if ttl > 0:
-            self._cache[hashed] = (known, now + ttl)
+            with self._lock:
+                self._cache[hashed] = (known, now + ttl)
         return known
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":  # lifespan / websocket pass straight through
             return await self.app(scope, receive, send)
 
-        auth = dict(scope.get("headers") or {}).get(b"authorization", b"").decode()
+        auth = dict(scope.get("headers") or {}).get(b"authorization", b"").decode("latin-1")
         scheme, _, token = auth.partition(" ")
         # A cache miss is a blocking database call and this runs on the event loop, so it goes
         # to a worker thread. Blocking the loop is exactly what made the old mounted bridge

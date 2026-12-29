@@ -21,6 +21,7 @@ from app.mcp_app import build_mcp_app  # noqa: E402
 from app.models.database import (  # noqa: E402
     DBAPIKey,
     DBProject,
+    DBSchemaMark,
     DBTokenUsage,
     DBUser,
     SessionLocal,
@@ -45,6 +46,8 @@ from app.worker import start_workers, stop_workers  # noqa: E402
 
 def seed_defaults(db) -> None:
     """Make the admin row match the env, and create the demo project and counters if absent."""
+    if settings.admin_password in ("change-me", "your-strong-password"):
+        logger.error("ADMIN_PASSWORD is the one of the example, which everybody can read. Change it.")
     admin = db.query(DBUser).filter(DBUser.username == settings.admin_username).first()
     if admin is None:
         admin = DBUser(username=settings.admin_username, role="admin",
@@ -65,7 +68,9 @@ def seed_defaults(db) -> None:
 
     if settings.default_admin_key:
         hashed = hash_api_key(settings.default_admin_key)
-        if db.query(DBAPIKey).filter(DBAPIKey.hashed_key == hashed).first() is None:
+        # One that was revoked in the dashboard stays revoked, see revoke_api_key.
+        known = db.query(DBAPIKey).filter(DBAPIKey.hashed_key == hashed).first()
+        if known is None and db.get(DBSchemaMark, f"revoked:{hashed}") is None:
             key = settings.default_admin_key
             db.add(DBAPIKey(hashed_key=hashed, prefix=f"{key[:12]}...{key[-5:]}",
                             name="Default key (DEFAULT_ADMIN_KEY)", user_id=admin.id))

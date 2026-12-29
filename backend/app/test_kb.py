@@ -122,7 +122,7 @@ def test_chunking_is_self_contained():
 
 def test_parse_rejects_what_it_cannot_read():
     assert parse_document("notes.md", b"# Hi") == "# Hi"
-    assert parse_document("notes.txt", "café".encode()) == "café"
+    assert parse_document("notes.txt", "café".encode()) == "café"
 
     for name in ("archive.zip", "noext"):
         try:

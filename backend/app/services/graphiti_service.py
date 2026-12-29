@@ -228,7 +228,11 @@ async def preflight(kind: str, base_url: str | None, api_key: str, model: str) -
         logger.warning("%s: no base URL configured", kind)
         return record(ok=False, problem="no base URL configured")
 
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+    # It only reports, and the server answers nobody until it is through: no waiting for an
+    # endpoint that hangs, which with the defaults of the library took up to half an hour.
+    client = AsyncOpenAI(
+        api_key=api_key, base_url=base_url, timeout=httpx.Timeout(30, connect=5), max_retries=0,
+    )
     try:
         served = [m.id for m in (await client.models.list()).data]
         # Some providers list only their chat models, so an embedder is asked to embed.

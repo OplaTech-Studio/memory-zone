@@ -1,10 +1,16 @@
 """Pydantic request / response schemas."""
 
+import unicodedata
 from datetime import timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, StringConstraints
+
+
+def _composed(text: str) -> str:
+    """Accents as part of their letters, as questions have them: the search compares bytes."""
+    return unicodedata.normalize("NFC", text)
 
 
 class AddMessageRequest(BaseModel):
@@ -14,7 +20,7 @@ class AddMessageRequest(BaseModel):
     # is still found by a read with no agent_id. Requiring it forced every caller to invent
     # a value, and an invented one that differs from the reader's returns nothing silently.
     agent_id: str | None = None
-    message: str
+    message: Annotated[str, AfterValidator(_composed)]
     saga: str | None = None
     session_id: str | None = None  # conversation thread; maps onto a saga
     role: str | None = None  # "user" | "assistant" | "system"
@@ -29,7 +35,8 @@ class RetrieveContextRequest(BaseModel):
     project_id: str
     agent_id: str | None = None  # scope to one agent; omit to search the whole project
     query: str
-    num_results: int = 10
+    # Held between 1 and 200: a negative one is an error in the graph, a billion a stalled server.
+    num_results: Annotated[int, AfterValidator(lambda n: min(max(n, 1), 200))] = 10
     search_type: str = "edges"  # "edges" or "hybrid"
     start_date: str | None = None
     end_date: str | None = None
@@ -48,6 +55,7 @@ class RetrieveContextRequest(BaseModel):
 
 
 class SearchRequest(RetrieveContextRequest):
+    search_type: Literal["edges", "hybrid"] = "edges"
     # Leave out facts that are no longer true, and skip the reranker, which is a model call: an
     # agent asks this at the start of a turn and cannot wait for one.
     current_only: bool = False
@@ -83,7 +91,10 @@ def _canonical_uuid(v: str) -> str:
 
 
 # Entity names and relations are keys of Neo4j range indexes, which hold up to 8 KB.
-_Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+_Name = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000),
+    AfterValidator(_composed),
+]
 _Time = Annotated[AwareDatetime, AfterValidator(lambda v: v.astimezone(timezone.utc))]
 
 
@@ -95,11 +106,14 @@ class Fact(BaseModel):
     subject: _Name
     relation: _Name
     object: _Name
-    fact: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536)]
+    fact: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536),
+        AfterValidator(_composed),
+    ]
     valid_at: _Time
     # When it stopped being true. None says nothing: it does not revive a fact that has ended.
     invalid_at: _Time | None = None
-    # Edges this fact replaces. They end at once; an id the project does not have is ignored.
+    # Edges this fact replaces. They end at its valid_at; an id the project does not have is ignored.
     supersedes: list[str] = Field(default_factory=list, max_length=100)
     session_id: _Name | None = None
     source: _Name | None = None  # the client, such as "kode"
@@ -147,8 +161,9 @@ class ProjectUpdate(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    # Anybody may send this, and the name of a failed sign-in is stored and logged.
+    username: str = Field(max_length=256)
+    password: str = Field(max_length=4096)
 
 
 class Token(BaseModel):
@@ -187,5 +202,5 @@ class KbEditRequest(BaseModel):
     """Replace a document's extracted text and rebuild its memory from the new text."""
 
     project_id: str
-    text: str
-    title: str | None = None
+    text: Annotated[str, AfterValidator(_composed)]
+    title: Annotated[str, AfterValidator(_composed)] | None = None

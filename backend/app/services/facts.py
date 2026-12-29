@@ -8,7 +8,8 @@ on both sides, so sending it twice stores it once.
 """
 
 import asyncio
-from datetime import datetime, timezone
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
 
@@ -69,22 +70,27 @@ MERGE (s)-[h:HAS_EPISODE]->(ep)
 ON CREATE SET h.uuid = randomUUID(), h.group_id = ep.group_id, h.created_at = $now
 """
 
-# Also returns those that had ended before, see the end of store_facts.
+# Also returns those that had ended before, see the end of store_facts. A client whose clock is a
+# little ahead means now: $soon.
 _EXPIRE_SUPERSEDED = """
 UNWIND $rows AS row
 MATCH ()-[e:RELATES_TO {uuid: row.uuid}]->()
 WHERE e.group_id IN $gids
+WITH e, row, e.expired_at IS NULL AND row.at <= $soon AS ended
 SET e.invalid_at = CASE WHEN e.expired_at IS NULL THEN row.at ELSE e.invalid_at END,
-    e.expired_at = coalesce(e.expired_at, $now)
-RETURN e.uuid AS uuid
+    e.expired_at = CASE WHEN ended THEN $now ELSE e.expired_at END
+RETURN e.uuid AS uuid, ended
 """
+
+CLOCKS_APART = timedelta(minutes=5)
 
 # One batch of a project at a time: two that name the same new entity would both create it.
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def _key(name: str) -> str:
-    return name.strip().lower()
+    """The same for each way to write a name: "Hà Nội" is typed with letters or with accents."""
+    return unicodedata.normalize("NFC", name).strip().lower()
 
 
 def episode_id(fact_id: str) -> str:
@@ -161,12 +167,13 @@ async def _store(
     entities: dict[str, str] = {}
     if names:
         res = await graphiti.driver.execute_query(
-            _FIND_ENTITIES, gids=gids, names=list(names), project_id=project_id
+            _FIND_ENTITIES, gids=gids, project_id=project_id,
+            names=[*names, *(d for n in names if (d := unicodedata.normalize("NFD", n)) != n)],
         )
         for r in res.records:
             entities.setdefault(_key(r["name"]), r["uuid"])
     new_entities = [
-        EntityNode(uuid=str(uuid4()), name=name, group_id=project_id, created_at=now)
+        EntityNode(uuid=str(uuid4()), name=unicodedata.normalize("NFC", name), group_id=project_id, created_at=now)
         for key, name in names.items() if key not in entities
     ]
     entities.update({_key(n.name): n.uuid for n in new_entities})
@@ -182,7 +189,7 @@ async def _store(
         if f.invalid_at is None:
             return {}
         expired_at = old[f.id].expired_at if f.id in old else None
-        if expired_at is None and f.invalid_at <= now:
+        if expired_at is None and f.invalid_at <= now + CLOCKS_APART:
             expired_at = now
         return {"invalid_at": f.invalid_at, "expired_at": expired_at}
 
@@ -233,9 +240,14 @@ async def _store(
                 uuid=str(uuid5(UUID(ep.uuid), node)), group_id=ep.group_id,
                 source_node_uuid=ep.uuid, target_node_uuid=node, created_at=now,
             ))
-    superseded = {u: f.valid_at for f in facts for u in f.supersedes if u != f.id}
+    superseded: dict[str, datetime] = {}  # ended by the first of those that replace it
+    for f in facts:
+        for u in f.supersedes:
+            if u != f.id:
+                superseded[u] = min(f.valid_at, superseded.get(u, f.valid_at))
 
     expired: list[str] = []
+    just_ended: list[str] = []
     if changed or superseded:
         async with graphiti.driver.transaction() as tx:
             if moved := [f for f in placed if f.id in old]:
@@ -256,12 +268,15 @@ async def _store(
                     {"episode": episode_id(f.id), "session": f.session_id} for f in sessions
                 ])
             if superseded:
-                res = await tx.run(_EXPIRE_SUPERSEDED, gids=gids, now=now, rows=[
+                res = await tx.run(_EXPIRE_SUPERSEDED, gids=gids, now=now, soon=now + CLOCKS_APART, rows=[
                     {"uuid": u, "at": at} for u, at in superseded.items()
                 ])
-                expired = [r["uuid"] for r in await res.data()]
+                found = await res.data()
+                expired = [r["uuid"] for r in found]
+                just_ended = [r["uuid"] for r in found if r.get("ended")]
     # Also those that did not change: a server that died between the commit above and this
     # line has told nobody, and the client sends the same facts again until it gets an answer.
     await alog_edges(project_id, [*(f.id for f in facts), *expired])
-    await forget_ended(graphiti, expired)
+    await forget_ended(graphiti, [u for u in expired if u not in just_ended])
+    await forget_ended(graphiti, just_ended, rewrite=True)
     return [{"id": f.id, "state": states[f.id]} for f in facts]

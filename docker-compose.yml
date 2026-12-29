@@ -11,6 +11,8 @@ services:
     depends_on:
       neo4j:
         condition: service_healthy
+    # Docker kills after 10 seconds, before the jobs under way and the token counts are saved.
+    stop_grace_period: 45s
     restart: unless-stopped
 
   # The knowledge graph. 5.26+ is required (graphiti uses vector.similarity.*).

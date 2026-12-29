@@ -209,7 +209,7 @@ def _clean_type_ident(raw: str) -> str:
     if "." in base:
         base = base.rsplit(".", 1)[-1]
     base = base.strip().lstrip("*&")
-    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", base) and base not in _IGNORE_BASE_TYPES:
+    if base.isidentifier() and base not in _IGNORE_BASE_TYPES:
         return base
     return ""
 
@@ -799,7 +799,7 @@ def _extract_call_sites(lang: str, root: ts.Node, src: bytes) -> list[tuple[int,
             name
             and len(name) >= 2
             and name not in _NOISY_CALL_NAMES
-            and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name)
+            and name.isidentifier()
         ):
             sites.append((node.start_point.row + 1, f"{qual}.{name}" if member else name))
 

@@ -1,5 +1,6 @@
 """MCP Server for Zep Context Lake — uses centralised app.config for settings."""
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -13,7 +14,7 @@ from fastmcp.skills.provider import SkillsDirectoryProvider
 from app.config import settings
 
 # Read all config from centralised settings
-ZEP_API_URL = settings.zep_api_url
+ZEP_API_URL = settings.zep_api_url or f"http://127.0.0.1:{settings.port}"
 # No fallback to default_admin_key: silently borrowing the platform admin key would give a
 # misconfigured stdio client unrestricted cross-tenant access. Unset means unset.
 ZEP_API_KEY = settings.zep_api_key
@@ -120,6 +121,9 @@ def _resolve_project_id() -> str:
                 "Missing X-Zep-Project-Id header. Send the project this connection should "
                 "operate on; one connection maps to one project."
             )
+        # It goes into addresses: "p1/../../projects/p2" worked on another project.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", project_id):
+            raise ToolError(f"X-Zep-Project-Id is not the id of a project: {project_id!r}")
         return project_id
     if not ZEP_PROJECT_ID:
         raise ToolError("ZEP_PROJECT_ID is not configured.")
@@ -436,6 +440,9 @@ async def get_context(
 
 async def _delete(path: str, what: str) -> str:
     """DELETE a graph row on the backend; it checks the key may touch the row's project."""
+    # An id goes into the address: "x/../../projects/p/memory?confirm=p" cleared a project.
+    if not re.fullmatch(r"/[a-z]+/[A-Za-z0-9_-]+", path):
+        return f"Not found: that is not the uuid of a {what}. Nothing was deleted."
     headers = get_headers()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -487,12 +494,14 @@ async def run_sagas() -> str:
             sagas = r.json().get("sagas", [])
             if not sagas:
                 return "No sagas found to process."
-            return (
-                f"Processed {len(sagas)} sagas. Active summary:\n"
-                + "\n".join(
-                    f"- {s.get('name')}: {s.get('summary')}" for s in sagas
-                )
-            )
+            return "\n".join([
+                r.json().get("message") or f"Processed {len(sagas)} sagas.",
+                *(
+                    f"- {s.get('name')}: {s.get('summary')}" if s.get("summarized", True)
+                    else f"- {s.get('name')}: no summary, {s.get('problem') or 'reason unknown'}"
+                    for s in sagas
+                ),
+            ])
         return f"Error [{r.status_code}]: {r.text}"
     except Exception as e:
         return f"Failed to trigger sagas: {e}"
@@ -508,8 +517,10 @@ async def build_communities() -> str:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             r = await client.post(f"{ZEP_API_URL}/projects/{project_id}/communities/build", headers=headers)
         if r.status_code == 200:
-            comms = r.json().get("communities", [])
-            return f"Successfully built communities. Found {len(comms)} cluster nodes."
+            return (
+                "The rebuild is queued and runs in the background; the communities there now stay "
+                f"until it is done. Job id: {r.json().get('job_id')}."
+            )
         return f"Error [{r.status_code}]: {r.text}"
     except Exception as e:
         return f"Failed to build communities: {e}"

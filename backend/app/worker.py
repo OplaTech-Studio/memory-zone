@@ -40,7 +40,7 @@ from app.models.database import (
 from app.services.fact_log import alog_edges, episode_edge_candidates
 from app.services.forgetting import remove_episode
 from app.services.graphiti_service import init_graphiti
-from app.services.kb import doc_id_of, is_doc_saga
+from app.services.kb import doc_id_of, is_doc_saga, sweep_saga
 from app.services.memory_service import ingest_and_auto_process, load_progress
 from app.services.queue import (
     COMMUNITIES,
@@ -95,8 +95,12 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
                     group_id=payload["project_id"],
                     # A kb_delete sweep is maintenance on the saga, not one of the document's N
                     # chunk jobs; recording the doc saga here would count as a finished chunk in
-                    # GET /kb/documents while the actual chunk ingest is still running.
-                    saga=None if payload.get("kind") == KB_DELETE else payload.get("saga"),
+                    # GET /kb/documents while the actual chunk ingest is still running. It has a
+                    # name of its own, so that a removal that failed is seen and tried again.
+                    saga=(
+                        sweep_saga(doc_id_of(payload.get("saga")) or "")
+                        if payload.get("kind") == KB_DELETE else payload.get("saga")
+                    ),
                 )
             )
             db.commit()
@@ -104,6 +108,8 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
         if job.status in TERMINAL:
             return False, job.attempts
         job.attempts += 1
+        if job.saga is None and payload.get("kind") == KB_DELETE:  # started by an older version
+            job.saga = sweep_saga(doc_id_of(payload.get("saga")) or "")
         job.status, job.error = "running", None
         db.commit()
         return True, job.attempts
@@ -354,15 +360,15 @@ def _quota_error(exc: BaseException) -> BaseException | None:
 
 
 def _away_error(exc: BaseException) -> BaseException | None:
-    """What says that the model, the embedder or Neo4j cannot be reached, or refuses the key, or
-    None. A server that was off for an hour, or a key that ran out, must not cost the messages
-    of that time. A timeout of a request that was under way and a 400 are not among them: they are
+    """What says that the model, the embedder or Neo4j cannot be reached, refuses the key or does
+    not know the model (404), or None. A server that was off for an hour, a key that ran out or a
+    wrong name in the settings must not cost the messages of that time. A timeout of a request that was under way and a 400 are not among them: they are
     mostly the fault of the message. So can the others be, see ``_own_fault``."""
     for e in _causes(exc):
         if isinstance(e, openai.APITimeoutError):
             continue  # an APIConnectionError too; a server that is away has a ConnectTimeout behind it
         status = getattr(e, "status_code", None)
-        if status in (401, 403) or isinstance(status, int) and status >= 500 or isinstance(e, (
+        if status in (401, 403, 404) or isinstance(status, int) and status >= 500 or isinstance(e, (
             ConnectionError, httpx.ConnectError, httpx.ConnectTimeout, openai.APIConnectionError,
             ServiceUnavailable, SessionExpired,
         )):
@@ -482,8 +488,9 @@ async def handle_message(graphiti, payload: dict) -> str:
         # Written here, not left to the handler: idempotency rests on the row being terminal.
         await asyncio.to_thread(_finish, job_id, "done")
         outcome = "ok"
-        # A message without a fact in it never asked the embedder.
-        if kind == COMMUNITIES or (await asyncio.to_thread(load_progress, job_id))[1]:
+        # A message without a fact in it never asked the embedder, and a rebuild that found no
+        # communities asked nobody.
+        if (await asyncio.to_thread(load_progress, job_id))[1]:
             _worked_at = utcnow()
     except asyncio.TimeoutError:
         logger.error("Job exceeded its deadline", extra={"job_id": job_id, "kind": kind})

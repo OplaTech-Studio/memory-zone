@@ -100,7 +100,7 @@ MAX_CALLEES_PER_SYMBOL = 4
 # Bump when the derivation of :CALLS/:IMPLEMENTS changes: every checkout built by an older one
 # rebuilds its graph from stored chunks on its next changing sync (or POST .../relink).
 # 1: bare-name :CALLS. 2: import-aware :CALLS, kode member labels matched, Go method sets.
-GRAPH_VERSION = 2
+GRAPH_VERSION = 3
 SCOPED_VECTOR_MAX_CHUNKS = 20_000
 _TRIVIAL_GO_1METHOD_IFACES: frozenset[str] = frozenset({"Error", "String", "Close"})
 
@@ -731,11 +731,17 @@ async def _vectors_for(
 
 # ── Sync / diff / search / delete ─────────────────────────────────────────────────────────
 
+MAX_LINES = 2_000_000
+
+
 def _chunk_problem(chunks: list[dict]) -> str | None:
     seen: set[int] = set()
     for c in chunks:
         if c["chunk_index"] in seen:
             return f"duplicate chunk_index {c['chunk_index']}"
+        # The file is laid out line by line again, so a made-up number would take the memory.
+        if max(c.get("start_line") or 1, c.get("end_line") or 1) > MAX_LINES:
+            return f"a line number over {MAX_LINES}"
         seen.add(c["chunk_index"])
     return None
 
@@ -964,7 +970,9 @@ async def diff_manifest(
 def _lucene_query(query: str) -> str:
     """Word tokens joined with OR. ``\\w`` excludes every Lucene operator character, and
     lower-casing keeps AND/OR/NOT typed by the user from turning into operators."""
-    tokens = list(dict.fromkeys(t for t in re.findall(r"\w+", query.lower()) if len(t) >= 2))
+    words = list(dict.fromkeys(re.findall(r"\w+", query.lower())))
+    # A single letter says nothing beside a word, but it is all there is in a search for "x".
+    tokens = [t for t in words if len(t) >= 2] or words
     return " OR ".join(tokens[:12])
 
 
@@ -1019,6 +1027,8 @@ async def search_code(
                 timeout=QUESTION_EMBED_SECONDS,
             )
             qvec = [float(x) for x in qvecs[0]]
+            if not qvec:  # taken for a new dimension, it would drop the index of every checkout
+                raise ValueError("the embedder answered with an empty vector")
             await _ensure_vector_index(driver, len(qvec))
             res = await driver.execute_query(
                 _VECTOR_CYPHER, k=min(limit * 50, 1000), qvec=qvec, repo_key=repo_key,
@@ -1188,10 +1198,9 @@ def list_files(
 
         conds = [DBCodeFile.repo_key == repo_key, DBCodeFile.tree_id == tree_id]
         if clean_q:
-            like = f"%{clean_q}%"
             conds.append(
-                (func.lower(DBCodeFile.rel_path).like(like))
-                | (func.lower(DBCodeFile.language).like(like))
+                func.lower(DBCodeFile.rel_path).contains(clean_q, autoescape=True)
+                | func.lower(DBCodeFile.language).contains(clean_q, autoescape=True)
             )
 
         total = int(db.execute(select(func.count()).select_from(DBCodeFile).where(*conds)).scalar_one() or 0)

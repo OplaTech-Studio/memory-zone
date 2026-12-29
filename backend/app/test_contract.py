@@ -118,8 +118,9 @@ class FakeGraph:
                 "similarity": (similarity(self.edge_map[u].fact_embedding, kw["vector"])
                                if kw["vector"] else None),
             } for u in kw["uuids"]]
-        elif "SET e.invalid_at = $t" in query:
-            self.edge_map[kw["uuid"]].invalid_at = self.edge_map[kw["uuid"]].expired_at = kw["t"]
+        elif "SET e.invalid_at = $ended" in query:
+            edge = self.edge_map[kw["uuid"]]
+            edge.invalid_at, edge.expired_at = kw["ended"], kw["learned"]
             self.invalidated.append(kw["reason"])
             rows = []
         elif query is forgetting._ENDS:
@@ -289,10 +290,11 @@ def check_edges() -> None:
     call("GET", "/edges/nope/lineage", 404)
     keep = fact("checkout logs in JSON", object="JSON")
     store(keep)
-    call("POST", f"/edges/{keep['id']}/invalidate", 200)
+    first = call("POST", f"/edges/{keep['id']}/invalidate", 200)
     body = call("POST", f"/edges/{keep['id']}/invalidate", 200, json={"reason": "moved to logfmt"})
     assert body["edge"]["reason"] == "moved to logfmt" and body["edge"]["expired_at"]
     assert G.invalidated == [None, "moved to logfmt"]
+    assert body["edge"]["invalid_at"] == first["edge"]["invalid_at"], "it ended when it first did"
     assert call("GET", f"/edges/{keep['id']}/lineage", 200)["episodes"][0]["content"] == keep["fact"]
     call("DELETE", f"/edges/{keep['id']}", 200)
     call("DELETE", f"/edges/{keep['id']}", 404)

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -7,12 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from graphiti_core import Graphiti
 from graphiti_core.edges import EntityEdge
 from graphiti_core.errors import EdgeNotFoundError
-from graphiti_core.nodes import EntityNode
+from graphiti_core.nodes import EntityNode, EpisodicNode
 
 from app.auth import verify_caller
 from app.dependencies import get_graphiti, require_project
-from app.groups import enforce_scope, memory_group_id, project_of, register_group
-from app.models.database import DBUser, instance_id
+from app.groups import enforce_scope, memory_group_id, project_of, register_group, scope_error
+from app.models.database import DBKbDocumentChunk, DBUser, SessionLocal, instance_id
 from app.models.schemas import (
     InjectEdgeRequest,
     InjectEntityRequest,
@@ -22,6 +23,7 @@ from app.models.schemas import (
 from app.services.fact_log import alog_edges, entity_edge_uuids, episode_edge_candidates
 from app.services.forgetting import delete_facts, forget_ended, remove_episode
 from app.services.facts import EmbedderUnavailable, ForeignFact, store_facts
+from app.services.kb import DOC_SAGA_PREFIX, SWEEP_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,14 @@ async def _get_edge(graphiti: Graphiti, edge_uuid: str) -> EntityEdge:
         raise HTTPException(status_code=404, detail="Relationship not found")
 
 
+async def _check_target(project_id: str, agent_id: str | None) -> None:
+    """404 for a project that is not there: what is written for it would belong to whoever creates
+    a project with that id later, and nothing could remove it before."""
+    if agent_id and (problem := scope_error(agent_id, "agent_id")):
+        raise HTTPException(status_code=400, detail=problem)
+    await asyncio.to_thread(require_project, project_id)
+
+
 # ── Manual Injection ─────────────────────────────────────────────────────
 
 
@@ -46,6 +56,7 @@ async def inject_entity(
     api_user: DBUser = Depends(verify_caller),
 ):
     """Manually add an entity node (API key or signed-in session)."""
+    await _check_target(req.project_id, req.agent_id)
     try:
         group_id = memory_group_id(req.project_id, req.agent_id)
         await asyncio.to_thread(register_group, req.project_id, group_id)
@@ -72,6 +83,7 @@ async def inject_edge(
     api_user: DBUser = Depends(verify_caller),
 ):
     """Manually add a relationship edge (API key or signed-in session)."""
+    await _check_target(req.project_id, req.agent_id)
     try:
         # Both endpoints must live in this project. Without this the edge was created with the
         # caller's group_id between two arbitrary uuids, so anyone could wire their own graph
@@ -145,6 +157,9 @@ async def add_facts(
     another project. 503: the embedder cannot be reached or refuses; send the batch again later.
     """
     await asyncio.to_thread(require_project, req.project_id)
+    if any((f.session_id or "").startswith((DOC_SAGA_PREFIX, SWEEP_PREFIX)) for f in req.facts):
+        # The next upload of that document would take the fact with it.
+        raise HTTPException(status_code=400, detail="session_id is the one of a document")
     try:
         states = await store_facts(graphiti, req.project_id, req.facts, api_user.username)
         return {"facts": states, "instance": await asyncio.to_thread(instance_id)}
@@ -178,9 +193,16 @@ async def get_edge_lineage(
             # wrote it. Scope the result to the edge's own project rather than returning
             # whatever the list happens to name.
             episodes = enforce_scope(episodes, project_of(edge.group_id), "edge lineage")
+        # The dashboard says between whom the fact is, and an edge knows only their uuids.
+        ends = await graphiti.nodes.entity.get_by_uuids([edge.source_node_uuid, edge.target_node_uuid])
+        names = {n.uuid: n.name for n in ends}
         return {
             "status": "success",
-            "edge": edge.model_dump(),
+            "edge": {
+                **edge.model_dump(),
+                "source_node_name": names.get(edge.source_node_uuid),
+                "target_node_name": names.get(edge.target_node_uuid),
+            },
             "episodes": [ep.model_dump() for ep in episodes],
         }
     except HTTPException:
@@ -214,24 +236,28 @@ async def invalidate_edge(
         # and crash Neo4j — this touches only invalid_at/expired_at.
         now = datetime.now(timezone.utc)
         reason = req.reason if req else None
+        # A fact that has ended keeps its dates: a second click is not when it stopped being true.
+        ended = edge.invalid_at if edge.invalid_at and edge.invalid_at <= now else now
+        learned = edge.expired_at or now
         await graphiti.driver.execute_query(
             "MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() "
-            "SET e.invalid_at = $t, e.expired_at = $t"
+            "SET e.invalid_at = $ended, e.expired_at = $learned"
             + (", e.invalidation_reason = $reason" if reason else ""),
             uuid=edge_uuid,
-            t=now,
+            ended=ended,
+            learned=learned,
             reason=reason,
         )
         await alog_edges(project_of(edge.group_id), [edge_uuid])
-        await forget_ended(graphiti, [edge_uuid])
+        await forget_ended(graphiti, [edge_uuid], rewrite=edge.expired_at is None)
         return {
             "status": "success",
             "message": f"Relationship {edge_uuid} invalidated",
             "edge": {
                 "uuid": edge_uuid,
                 "fact": edge.fact,
-                "invalid_at": now.isoformat(),
-                "expired_at": now.isoformat(),
+                "invalid_at": ended.isoformat(),
+                "expired_at": learned.isoformat(),
                 "reason": reason,
             },
         }
@@ -243,6 +269,20 @@ async def invalidate_edge(
 
 
 # ── Delete ───────────────────────────────────────────────────────────────
+
+
+def _forget_chunk(project_id: str, episode: EpisodicNode) -> None:
+    """The part of a document that was this episode is not in memory any more: the next upload
+    must send it again, and not take it for one that is there."""
+    if not episode.name.startswith("Document "):  # see ingest_and_auto_process
+        return
+    doc_id = episode.name.removeprefix("Document ").split(" (part ")[0]
+    with SessionLocal.begin() as db:
+        db.query(DBKbDocumentChunk).filter(
+            DBKbDocumentChunk.project_id == project_id,
+            DBKbDocumentChunk.doc_id == doc_id,
+            DBKbDocumentChunk.chunk_sha256 == hashlib.sha256(episode.content.encode()).hexdigest(),
+        ).delete(synchronize_session=False)
 
 
 @router.delete("/episodes/{episode_uuid}")
@@ -263,6 +303,7 @@ async def delete_episode(
             await remove_episode(graphiti, episode_uuid, touched)
         finally:  # a mirror asks for each and sees what is left, also after half of it
             await alog_edges(project_of(episodes[0].group_id), touched)
+        await asyncio.to_thread(_forget_chunk, project_of(episodes[0].group_id), episodes[0])
         return {
             "status": "success",
             "message": f"Episode {episode_uuid} deleted successfully",
@@ -291,10 +332,13 @@ async def delete_entity(
         # auto-commit transaction, and driver.execute_query always opens a managed one, so it
         # failed (500) for every uuid. One node needs no batching anyway.
         touched = await entity_edge_uuids(graphiti, entity_uuid)
-        await graphiti.driver.execute_query(
-            "MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n", uuid=entity_uuid
-        )
-        await alog_edges(project_of(entities[0].group_id), touched)
+        try:
+            await delete_facts(graphiti, touched)  # also from the summaries of the entities beside it
+            await graphiti.driver.execute_query(
+                "MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n", uuid=entity_uuid
+            )
+        finally:  # a mirror asks for each and sees what is left, also after half of it
+            await alog_edges(project_of(entities[0].group_id), touched)
         return {
             "status": "success",
             "message": f"Entity {entity_uuid} deleted successfully",

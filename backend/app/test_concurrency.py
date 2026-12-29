@@ -224,6 +224,7 @@ def check_queue_migration() -> None:
     assert len(backups) == 1, backups
     with sqlite3.connect(backups[0]) as conn:
         old_cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
+    conn.close()  # or its two side files are there until the memory is cleaned up
     assert "project_id" not in old_cols, "the backup must be the pre-migration file"
     # Two changes of one start, within a second: the file from before the first one stays.
     with sqlite3.connect(DB_PATH) as conn:

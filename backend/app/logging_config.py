@@ -188,7 +188,7 @@ class RequestIdMiddleware:
             return
 
         headers = dict(scope.get("headers") or {})
-        incoming = headers.get(b"x-request-id", b"").decode().strip()
+        incoming = headers.get(b"x-request-id", b"").decode("ascii", "ignore").strip()
         # uuid4().hex[:12] is plenty to disambiguate within a log retention window, and
         # short enough that someone can read it off a screen and type it into a search.
         from uuid import uuid4

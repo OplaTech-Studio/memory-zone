@@ -75,7 +75,7 @@ def ast_structural_score(query: str, hit: dict[str, Any]) -> float:
         _, sym_subs = split_code_tokens(sym)
         if sym_low in q_wholes:
             score += 0.50
-        elif any(len(w) >= 4 and (w in sym_low or sym_low in w) for w in q_wholes):
+        elif any(len(w) >= 4 and (w in sym_low or len(sym_low) >= 4 and sym_low in w) for w in q_wholes):
             score += 0.28
         if q_subs and sym_subs:
             overlap = len(q_subs & sym_subs) / len(q_subs)

@@ -3,8 +3,11 @@ import copy
 import hashlib
 import json
 import logging
+import unicodedata
 from datetime import datetime, timezone
+from functools import partial
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import anyio.to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -21,6 +24,7 @@ from graphiti_core.search.search_filters import (
     SearchFilters,
 )
 from graphiti_core.prompts.prompt_helpers import to_prompt_json
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import verify_caller
@@ -42,7 +46,17 @@ from app.models.schemas import (
     SearchRequest,
 )
 from app.services import code_graph, code_index, reranker
-from app.services.kb import DOC_SAGA_PREFIX, chunk, parse_document, saga_for, slugify
+from app.services.kb import (
+    DOC_SAGA_PREFIX,
+    SWEEP_PREFIX,
+    chunk,
+    parse_document,
+    saga_for,
+    slugify,
+    slugify_ascii,
+    sweep_saga,
+    without_accents,
+)
 from app.services.queue import INGEST, KB_DELETE, is_queued, publish
 from app.services.search_words import is_sure
 
@@ -61,12 +75,20 @@ def _record_retrieval(project_id: str, token_estimate: int) -> None:
 
     db = SessionLocal()
     try:
-        row = db.query(DBRetrievalStats).filter(DBRetrievalStats.project_id == project_id).first()
-        if row is None:
-            row = DBRetrievalStats(project_id=project_id, calls=0, total_tokens=0)
-            db.add(row)
-        row.calls += 1
-        row.total_tokens += max(0, token_estimate)
+        # Added up by the database: agents ask at the same time, and a sum made here loses theirs.
+        tokens = max(0, token_estimate)
+        row = db.query(DBRetrievalStats).filter(DBRetrievalStats.project_id == project_id)
+        more = {
+            "calls": DBRetrievalStats.calls + 1,
+            "total_tokens": DBRetrievalStats.total_tokens + tokens,
+        }
+        if not row.update(more, synchronize_session=False):
+            try:
+                db.add(DBRetrievalStats(project_id=project_id, calls=1, total_tokens=tokens))
+                db.flush()
+            except IntegrityError:  # another call made the first row in between
+                db.rollback()
+                row.update(more, synchronize_session=False)
         db.commit()
     except Exception:
         logger.exception("Failed to record retrieval size for project %s", project_id)
@@ -145,22 +167,34 @@ async def _search_graph(
             vector = await asyncio.wait_for(
                 graphiti.embedder.create(input_data=[text]),
                 timeout=code_index.QUESTION_EMBED_SECONDS,
-            )
+            ) or None
+            if vector is None:
+                raise ValueError("it answered with an empty vector")
         except Exception as e:
             logger.warning("Searching by words only, the embedder is away: %s: %s",
                            type(e).__name__, e)
-            # graphiti compares communities by vector whatever their configuration says.
-            config.community_config = None
-            for part in (config.edge_config, config.node_config):
-                if part is not None:
-                    part.search_methods = [
-                        m for m in part.search_methods if m.value != "cosine_similarity"
-                    ]
-    results = await graphiti_search(
-        graphiti.clients, query, group_ids, config, search_filter or SearchFilters(),
-        query_vector=vector,
-    )
-    return results, vector
+            _words_only(config)
+    ask = partial(graphiti_search, graphiti.clients, query, group_ids, config,
+                  search_filter or SearchFilters())
+    try:
+        return await ask(query_vector=vector), vector
+    except Exception as e:
+        if vector is None:
+            raise
+        # Neo4j refuses to compare vectors of two sizes, which is what is left after another
+        # embedding model was set: the words still find what they can.
+        logger.warning("The search by meaning failed, searching by words only: %s: %s",
+                       type(e).__name__, e)
+        _words_only(config)
+        return await ask(query_vector=None), None
+
+
+def _words_only(config: SearchConfig) -> None:
+    # graphiti compares communities by vector whatever their configuration says.
+    config.community_config = None
+    for part in (config.edge_config, config.node_config):
+        if part is not None:
+            part.search_methods = [m for m in part.search_methods if m.value != "cosine_similarity"]
 
 
 # Neo4j maps the cosine from -1..1 to 0..1; search_memory maps it back.
@@ -430,6 +464,7 @@ def _apply_date_scope(results, start_date: str | None, end_date: str | None) -> 
 
     results.episodes = [ep for ep in results.episodes if in_range(getattr(ep, "valid_at", None))]
     results.nodes = []
+    results.communities = []  # they have no time of their own either
     return True
 
 
@@ -475,6 +510,15 @@ async def add_memory(
     project that does not exist: the worker would drop the job, and nobody would hear of it.
     """
     _check_scope(req.project_id, req.agent_id)
+    if (req.session_id or req.saga or "").startswith((DOC_SAGA_PREFIX, SWEEP_PREFIX)):
+        # The worker would take the message for a part of that document, and drop it.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"session_id must not start with {DOC_SAGA_PREFIX!r} or {SWEEP_PREFIX!r}, "
+                "which are for documents"
+            ),
+        )
     await asyncio.to_thread(require_project, req.project_id)
 
     reference_time = None
@@ -617,12 +661,7 @@ async def search_memory(
         details = await _edge_details(graphiti, scoped_edges, vector)
         # An edge without details was deleted between the two queries.
         scoped_edges = [e for e in scoped_edges if e.uuid in details]
-        # Only the first can be: a second one was wrong too often to be worth its tokens.
-        sure = is_sure(
-            req.query, [(f"{e.name} {e.fact}", details[e.uuid]["score"]) for e in scoped_edges]
-        )
-        for n, e in enumerate(scoped_edges):
-            details[e.uuid]["sure"] = sure and n == 0
+        found = scoped_edges
         if req.min_score is not None:
             scoped_edges = [
                 e for e in scoped_edges
@@ -630,6 +669,15 @@ async def search_memory(
             ]
         if not req.current_only:
             scoped_edges = await reranker.rerank_memory_edges(req.query, scoped_edges)
+        # Only the first can be, in the order that is answered: a second one was wrong too often
+        # to be worth its tokens. Those left out count for how far it is ahead.
+        kept = {e.uuid for e in scoped_edges}
+        sure = is_sure(req.query, [
+            (f"{e.name} {e.fact}", details[e.uuid]["score"])
+            for e in [*scoped_edges, *(f for f in found if f.uuid not in kept)]
+        ]) and bool(scoped_edges)
+        for n, e in enumerate(scoped_edges):
+            details[e.uuid]["sure"] = sure and n == 0
 
         if hybrid:
             date_scoped = _apply_date_scope(results, req.start_date, req.end_date)
@@ -870,8 +918,10 @@ async def _kb_publish(
     message: str | None = None,
     cutoff: datetime | None = None,
     keep_hashes: dict[str, int] | None = None,
+    version: datetime | None = None,
 ) -> str:
-    """Queue one knowledge-base job. Returns the job id.
+    """Queue one knowledge-base job. Returns the job id. ``version`` is when the document was
+    saved that a chunk belongs to: one of a version that was replaced meanwhile is dropped.
 
     The queue is consumed in order, so a document's removal runs before the chunks replacing
     it. ``cutoff`` is the guarantee — a job that is tried again lets later ones pass, and the
@@ -894,6 +944,8 @@ async def _kb_publish(
         "reference_time": cutoff,
         "username": username,
     }
+    if version:
+        payload["produced_at"] = version.replace(tzinfo=timezone.utc).isoformat()
     if keep_hashes:
         payload["keep_hashes"] = keep_hashes
     await publish(payload)
@@ -986,6 +1038,45 @@ def _save_kb_chunk_manifest(
     db.commit()
 
 
+# The job ids of a version are known when its jobs are queued, and the next version is compared
+# with them: two that are taken in at once would each keep parts that the other one removes.
+_turns: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _turn(project_id: str, doc_id: str) -> asyncio.Lock:
+    return _turns.setdefault((project_id, doc_id), asyncio.Lock())
+
+
+async def _my_turn(project_id: str, doc_id: str, _: DBUser = Depends(verify_caller)):
+    """A dependency: one change of a document at a time, and only for who may change it."""
+    async with _turn(project_id, doc_id):
+        yield
+
+
+def _same_path(a: str | None, b: str | None) -> bool:
+    """A Mac writes the accents of a file name apart from their letters, others do not."""
+    return unicodedata.normalize("NFC", a or "") == unicodedata.normalize("NFC", b or "")
+
+
+def _doc_id_for(path: str, stored: dict[str, str | None]) -> str:
+    """The id of the document at ``path``. One that is stored already keeps the id it has, also
+    one from before letters kept their base: the file replaces it, and is no second document."""
+    slug = slugify(path)
+    apart = f"{slug}-{hashlib.sha256(unicodedata.normalize('NFC', path).encode()).hexdigest()[:8]}"
+    old = [slugify_ascii(unicodedata.normalize(form, path)) for form in ("NFC", "NFD")]
+    for known in (slug, apart, *old):
+        if known and stored.get(known) and _same_path(stored[known], path):
+            return known
+    # "café" and "cafe", or "Hà Nội" and "Ha-Noi", are two names that only this id takes for one.
+    other = stored.get(slug)
+    if other and (
+        without_accents(other) == without_accents(path)
+        or slugify_ascii(unicodedata.normalize("NFC", other)) != old[0]
+    ):
+        return apart
+    return slug
+
+
 def _chunk_or_refuse(text: str, title: str) -> list[str]:
     """Split a document, or refuse it with the reason. Shared by upload and edit.
 
@@ -1024,7 +1115,7 @@ async def _republish(
         project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes
     )
     return [
-        await _kb_publish(project_id, saga, username, kind=INGEST, message=body)
+        await _kb_publish(project_id, saga, username, kind=INGEST, message=body, version=cutoff)
         for body in chunks
     ]
 
@@ -1059,8 +1150,14 @@ async def upload_document(
     _check_scope(project_id, None)
     await asyncio.to_thread(require_project, project_id)
 
-    filename = file.filename or "document"
-    doc_id = (doc_id or "").strip() or slugify(filename)
+    filename = unicodedata.normalize("NFC", file.filename or "document")
+    title = unicodedata.normalize("NFC", (title or "").strip())
+    chosen = (doc_id or "").strip()
+    doc_id = chosen or _doc_id_for(filename, {
+        i: name for i, name in db.query(DBKbDocument.doc_id, DBKbDocument.filename)
+        .filter(DBKbDocument.project_id == project_id)
+    })
+    db.commit()  # gives the connection back: a dozen uploads that wait would hold all there are
     if problem := scope_error(doc_id, "doc_id"):
         raise HTTPException(status_code=400, detail=problem)
 
@@ -1073,6 +1170,17 @@ async def upload_document(
     if not data:
         raise HTTPException(status_code=400, detail="File is empty")
 
+    async with _turn(project_id, doc_id):
+        return await _take_in(
+            db, project_id, doc_id, bool(chosen), filename, data, title, force, api_user.username
+        )
+
+
+async def _take_in(
+    db: Session, project_id: str, doc_id: str, chosen: bool, filename: str, data: bytes,
+    title: str, force: bool, username: str,
+) -> dict:
+    """Store an uploaded file and queue its chunks. ``chosen``: the caller named the document."""
     digest = hashlib.sha256(data).hexdigest()
     existing = (
         db.query(DBKbDocument)
@@ -1090,7 +1198,8 @@ async def upload_document(
         # second upload is byte-for-byte the request that means *replace the first*: it
         # succeeds, answers 200, and one of the two documents is gone. Refusing is the only
         # honest option — the ids collided, and neither file is wrong.
-        if existing.filename and filename and existing.filename != filename:
+        # An id the caller chose says which document it is, also when the file has a new name.
+        if not chosen and existing.filename and not _same_path(existing.filename, filename):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1114,7 +1223,7 @@ async def upload_document(
             db.query(DBIngestionJob.id)
             .filter(
                 DBIngestionJob.group_id == project_id,
-                DBIngestionJob.saga == saga_for(doc_id),
+                DBIngestionJob.saga.in_([saga_for(doc_id), sweep_saga(doc_id)]),
                 DBIngestionJob.status == "failed",
                 DBIngestionJob.created_at >= (existing.updated_at or existing.created_at),
             )
@@ -1125,7 +1234,9 @@ async def upload_document(
                 "Re-ingesting %s despite unchanged bytes: %d chunk(s) failed last time",
                 doc_id, unfinished,
             )
-        if existing.source_sha256 == digest and not force and not unfinished:
+        # The title stands in front of every chunk, so another one is another text.
+        renamed = bool(title) and existing.title != title
+        if existing.source_sha256 == digest and not force and not unfinished and not renamed:
             # Identical bytes and nothing outstanding. Re-extracting would delete this
             # document's facts and rebuild exactly the same ones, one LLM pass per chunk.
             return {
@@ -1138,16 +1249,26 @@ async def upload_document(
                 "job_ids": [],
             }
 
+    db.commit()
+    db.expunge_all()  # it is read again below, and may be gone by then
     try:
-        text = parse_document(filename, data)
+        # In a thread: a long PDF takes many seconds, and nothing else would be answered meanwhile.
+        text = await asyncio.to_thread(parse_document, filename, data)
     except ValueError as e:
         # Everything parse_document refuses is the caller's file, not a server fault — an
         # unsupported extension, or a PDF with no text layer. Saying which, in the response,
         # is the whole difference between "OCR it and try again" and a mystery.
         raise HTTPException(status_code=400, detail=str(e))
 
-    title = (title or "").strip() or filename
-    chunks = _chunk_or_refuse(text, title)
+    title = title or filename
+    chunks = await asyncio.to_thread(_chunk_or_refuse, text, title)
+    # Its memory may have been cleared, or the project deleted, meanwhile.
+    await asyncio.to_thread(require_project, project_id)
+    existing = (
+        db.query(DBKbDocument)
+        .filter(DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id)
+        .first()
+    )
 
     saga = saga_for(doc_id)
     # One instant for the whole upload, carried on the removal as the cutoff it must not delete
@@ -1170,8 +1291,8 @@ async def upload_document(
         existing.chars = len(text)
         existing.chunks = len(chunks)
         existing.reused_chunks = reused_count
-        existing.uploaded_by = api_user.username
-        existing.source_sha256 = digest
+        existing.uploaded_by = username
+        existing.source_sha256 = None  # until its jobs are queued, see below
         # Naive UTC, matching the column default. The two were mixed, and comparing an
         # aware value against a naive one raises rather than answering.
         existing.updated_at = base
@@ -1186,8 +1307,10 @@ async def upload_document(
                 chars=len(text),
                 chunks=len(chunks),
                 reused_chunks=0,
-                uploaded_by=api_user.username,
-                source_sha256=digest,
+                uploaded_by=username,
+                source_sha256=None,
+                created_at=base,
+                updated_at=base,
             )
         )
 
@@ -1197,11 +1320,22 @@ async def upload_document(
     db.commit()
 
     chunks_to_queue = [body for _, body, _, rjid in plan if rjid is None]
-    if existing:
+    # The removal of a deleted document that failed left its facts there.
+    leftover = not existing and (
+        db.query(DBIngestionJob.id)
+        .filter(
+            DBIngestionJob.group_id == project_id,
+            DBIngestionJob.saga == sweep_saga(doc_id),
+            DBIngestionJob.status == "failed",
+        )
+        .first()
+    )
+    db.commit()
+    if existing or leftover:
         job_ids = await _republish(
             project_id,
             saga,
-            api_user.username,
+            username,
             chunks_to_queue,
             base,
             keep_hashes=keep_hashes or None,
@@ -1209,7 +1343,9 @@ async def upload_document(
     else:
         # Nothing to remove on a first upload, so no cutoff and no sweep.
         job_ids = [
-            await _kb_publish(project_id, saga, api_user.username, kind=INGEST, message=body)
+            await _kb_publish(
+                project_id, saga, username, kind=INGEST, message=body, version=base
+            )
             for body in chunks_to_queue
         ]
 
@@ -1218,6 +1354,11 @@ async def upload_document(
         (idx, sha, rjid if rjid is not None else next(new_jid_iter))
         for idx, _, sha, rjid in plan
     ]
+    # With the jobs and not before: a file that is known by its bytes is not taken in again, so
+    # one whose jobs were never queued would stay out.
+    db.query(DBKbDocument).filter(
+        DBKbDocument.project_id == project_id, DBKbDocument.doc_id == doc_id
+    ).update({"source_sha256": digest}, synchronize_session=False)
     _save_kb_chunk_manifest(db, project_id, doc_id, manifest_entries)
 
     return {
@@ -1264,7 +1405,8 @@ def list_documents(
         db.query(DBIngestionJob.saga, DBIngestionJob.status, DBIngestionJob.created_at)
         .filter(
             DBIngestionJob.group_id == project_id,
-            DBIngestionJob.saga.startswith(DOC_SAGA_PREFIX),
+            DBIngestionJob.saga.startswith(DOC_SAGA_PREFIX, autoescape=True)
+            | DBIngestionJob.saga.startswith(SWEEP_PREFIX, autoescape=True),
         )
         .all()
     )
@@ -1282,6 +1424,7 @@ def list_documents(
         states = [r for r in by_saga.get(saga_for(doc.doc_id), []) if r.created_at >= since]
         done = sum(1 for r in states if r.status == "done")
         failed = sum(1 for r in states if r.status == "failed")
+        sweeps = [r for r in by_saga.get(sweep_saga(doc.doc_id), []) if r.created_at >= since]
         reused = max(0, int(getattr(doc, "reused_chunks", 0) or 0))
         target_chunks = max(0, doc.chunks - reused)
         out.append(
@@ -1296,7 +1439,8 @@ def list_documents(
                 "created_at": doc.created_at.isoformat() if doc.created_at else None,
                 "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
                 "pending": max(0, target_chunks - done - failed),
-                "failed": failed,
+                # The removal of the version before counts too: its facts are still told.
+                "failed": failed + sum(1 for r in sweeps if r.status == "failed"),
             }
         )
     return {"documents": out}
@@ -1342,13 +1486,14 @@ def diff_documents(
         .all()
     }
 
+    stored = {doc_id: row.filename for doc_id, row in rows.items()}
     out = []
     for entry in req.files:
-        doc_id = slugify(entry.path)
+        doc_id = _doc_id_for(entry.path, stored)
         row = rows.get(doc_id)
         if row is None:
             status = "new"
-        elif row.filename and row.filename != entry.path:
+        elif row.filename and not _same_path(row.filename, entry.path):
             status = "collision"
         elif row.source_sha256 is None:
             status = "edited"
@@ -1503,6 +1648,11 @@ async def edit_document(
     folder upload can warn that re-uploading the original file would discard this edit instead
     of silently doing it.
     """
+    async with _turn(req.project_id, doc_id):
+        return await _edit(doc_id, req, api_user, db)
+
+
+async def _edit(doc_id: str, req: KbEditRequest, api_user: DBUser, db: Session) -> dict:
     _check_scope(req.project_id, None)
 
     row = (
@@ -1523,7 +1673,8 @@ async def edit_document(
         )
 
     title = (req.title or "").strip() or row.title
-    chunks = _chunk_or_refuse(text, title)
+    db.commit()
+    chunks = await asyncio.to_thread(_chunk_or_refuse, text, title)
 
     base = datetime.now(timezone.utc).replace(tzinfo=None)
     plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
@@ -1580,6 +1731,7 @@ async def edit_document(
 async def reingest_document(
     doc_id: str,
     project_id: str,
+    _: None = Depends(_my_turn),
     api_user: DBUser = Depends(verify_caller),
     db: Session = Depends(get_db),
 ):
@@ -1613,7 +1765,9 @@ async def reingest_document(
             detail="This document has no stored text to rebuild from. Upload the file again.",
         )
 
-    chunks = _chunk_or_refuse(row.text, row.title)
+    text, title = (unicodedata.normalize("NFC", t) for t in (row.text, row.title))
+    db.commit()
+    chunks = await asyncio.to_thread(_chunk_or_refuse, text, title)
     base = datetime.now(timezone.utc).replace(tzinfo=None)
     row.chunks = len(chunks)
     row.reused_chunks = 0
@@ -1641,6 +1795,7 @@ async def reingest_document(
 async def delete_document(
     doc_id: str,
     project_id: str,
+    _: None = Depends(_my_turn),
     api_user: DBUser = Depends(verify_caller),
     db: Session = Depends(get_db),
 ):
@@ -1657,6 +1812,7 @@ async def delete_document(
     )
     if doc is None:
         raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
+    db.commit()  # gives the connection back while the job is queued
     # The cutoff spares a version that is uploaded while a removal that failed waits for its retry.
     job_id = await _kb_publish(
         project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,

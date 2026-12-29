@@ -124,7 +124,7 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = 4096
     # An episode longer than this is split before ingestion, so one pasted log cannot produce a
     # prompt over the model window.
-    max_episode_chars: int = 6000
+    max_episode_chars: int = 6000  # 0 = never split
     # One tiny call at startup proving the endpoint accepts json_schema structured output —
     # otherwise a mismatch surfaces only as failed ingestion jobs.
     structured_output_probe_enabled: bool = True
@@ -168,7 +168,8 @@ class Settings(BaseSettings):
 
     # ── MCP tools ─────────────────────────────────────────────────────────
     # The MCP tools call this service's REST API. Mounted in-process, that is a loopback.
-    zep_api_url: str = "http://127.0.0.1:8080"
+    # Empty: this service itself, at PORT.
+    zep_api_url: str = ""
     # Only for running mcp_server.py over stdio; over HTTP the client's own key is forwarded.
     zep_api_key: str = ""
     zep_project_id: str = "demo-project"

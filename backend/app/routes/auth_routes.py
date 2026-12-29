@@ -1,12 +1,16 @@
 """Authentication endpoint — /auth/login for the single admin account."""
 
 import datetime
+import functools
 import logging
+import secrets
+import threading
+from collections import Counter
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.auth import create_access_token, password_mark, verify_password
+from app.auth import create_access_token, get_password_hash, password_mark, verify_password
 from app.config import settings
 from app.dependencies import get_db
 from app.models.database import DBLoginAttempt, DBUser
@@ -43,7 +47,7 @@ def _window_start() -> datetime.datetime:
     )
 
 
-def _check_rate_limit(db: Session, ip: str, username: str) -> None:
+def _check_rate_limit(db: Session, ip: str, username: str, pending: int = 0) -> None:
     """Raise 429 when this (ip, username) pair has failed too often in the window."""
     if settings.login_max_attempts <= 0:  # 0 disables the limiter
         return
@@ -82,6 +86,8 @@ def _check_rate_limit(db: Session, ip: str, username: str) -> None:
     if len(recent) >= settings.login_max_attempts:
         elapsed = (datetime.datetime.utcnow() - recent[0].created_at).total_seconds()
         retry_after = int(settings.login_window_seconds - elapsed) + 1
+        if len(recent) - pending < settings.login_max_attempts:
+            retry_after = 1  # nobody has failed that often yet: many come at the same moment
         logger.warning(
             "Login rate limit hit for %r from %s (%d failures in %ds)",
             username, ip, len(recent), settings.login_window_seconds,
@@ -93,9 +99,26 @@ def _check_rate_limit(db: Session, ip: str, username: str) -> None:
         )
 
 
-def _record_failure(db: Session, ip: str, username: str) -> None:
-    db.add(DBLoginAttempt(ip=ip, username=username))
-    db.commit()
+# ponytail: one lock in one process, as the service runs; several would need it in the database.
+_attempts = threading.Lock()
+_pending: Counter[tuple[str, str]] = Counter()  # whose password is being looked at
+
+
+def _begin_attempt(db: Session, ip: str, username: str) -> None:
+    """Count the attempt before the password is looked at, and take it back when it was right.
+    Counted afterwards, attempts sent at the same time all found room below the limit."""
+    with _attempts:
+        _check_rate_limit(db, ip, username, _pending[ip, username])
+        db.add(DBLoginAttempt(ip=ip, username=username))
+        db.commit()
+        _pending[ip, username] += 1
+
+
+def _end_attempt(ip: str, username: str) -> None:
+    with _attempts:
+        _pending[ip, username] -= 1
+        if not _pending[ip, username]:
+            del _pending[ip, username]
 
 
 def _clear_failures(db: Session, ip: str, username: str) -> None:
@@ -105,6 +128,11 @@ def _clear_failures(db: Session, ip: str, username: str) -> None:
         DBLoginAttempt.ip == ip, DBLoginAttempt.username == username
     ).delete(synchronize_session=False)
     db.commit()
+
+
+@functools.cache
+def _nobody() -> str:
+    return get_password_hash(secrets.token_hex())
 
 
 @router.post("/login", response_model=Token)
@@ -121,12 +149,15 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     threadpool, since every attempt occupies a worker for ~100ms whether or not it succeeds.
     """
     ip = _client_ip(request)
-    _check_rate_limit(db, ip, req.username)
+    _begin_attempt(db, ip, req.username)
 
-    user = db.query(DBUser).filter(DBUser.username == req.username).first()
-    if user is None or not verify_password(req.password, user.hashed_password):
-        # Recorded after the check, so the Nth failure is what trips the (N+1)th attempt.
-        _record_failure(db, ip, req.username)
+    try:
+        user = db.query(DBUser).filter(DBUser.username == req.username).first()
+        # A name that is not there takes as long as a wrong password, or the time tells them apart.
+        right = verify_password(req.password, user.hashed_password if user else _nobody())
+    finally:
+        _end_attempt(ip, req.username)
+    if user is None or not right:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",

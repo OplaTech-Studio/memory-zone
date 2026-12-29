@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -60,6 +61,9 @@ SECRET_PATTERNS = (
     "id_rsa", "id_rsa.*", "id_ed25519", "id_ed25519.*", "id_ecdsa", "id_ecdsa.*", "id_dsa",
     ".netrc", ".npmrc", ".pypirc", ".htpasswd", "kubeconfig", "credentials", "credentials.*",
     "secrets.*", "*service-account*.json", "*service_account*.json", "*.tfstate", "*.tfstate.*",
+    # What the server refuses by name must not leave the machine either.
+    ".envrc", ".env-sample", ".env_local", ".environment", ".git-credentials", "id_rsa*",
+    "id_ed25519*", "*.tfstate*", "*.tfvars", ".pgpass", "*.secret", "*.secrets",
 )
 
 SETTINGS_SUFFIXES = (
@@ -209,6 +213,7 @@ def derive_default_project_id(root: Path, git_dir: Path | None) -> str:
     if saved := saved_project_id(git_dir):
         return saved
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", root.name).strip("-") or "repo"
+    slug = re.sub(r"_{2,}", "_", slug)  # the server keeps "__" for its own ids
     suffix = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
     return f"{slug}-{suffix}"[:64]
 
@@ -221,8 +226,8 @@ def load_config(repo_dir: Path, explicit_project: str = "") -> dict[str, str]:
     }
 
     def pick(*keys: str, sources: tuple[Mapping[str, str], ...] = (os.environ, file_env)) -> str:
-        for k in keys:
-            for source in sources:
+        for source in sources:  # the environment first, under any of the names
+            for k in keys:
                 if val := (source.get(k) or "").strip():
                     return val
         return ""
@@ -618,14 +623,16 @@ def handle_claude_stop(
     cleaned = redact_secrets(summary[:4500])
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
     state_dir = cache_dir or (Path.home() / ".cache" / "memory-zone")
-    marker = state_dir / "last_claude_stop.sha256"
+    cfg = cfg_loader(cwd, "")
+    # One for each project: the same words said in another one are news there.
+    where = hashlib.sha256(cfg["project_id"].encode("utf-8")).hexdigest()[:12]
+    marker = state_dir / f"last_claude_stop.{where}.sha256"
     try:
         if marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
             return {"status": "duplicate"}
     except OSError:
         pass
 
-    cfg = cfg_loader(cwd, "")
     if not cfg["url"] or not cfg["api_key"]:
         return {"status": "skipped", "reason": "missing config"}
 
@@ -696,14 +703,15 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
         )
 
     self_path = (script_path or Path(__file__)).resolve()
-    py = sys.executable or "python3"
+    # Quoted for the shell: in double quotes it would expand a "$" in the path.
+    run = f"{shlex.quote(sys.executable or 'python3')} {shlex.quote(str(self_path))}"
     _upsert_hook_file(
         hooks_dir / "post-commit",
-        f'"{py}" "{self_path}" git-post-commit --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
+        f'{run} git-post-commit --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
     )
     _upsert_hook_file(
         hooks_dir / "post-checkout",
-        f'"{py}" "{self_path}" git-post-checkout "$@" --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
+        f'{run} git-post-checkout "$@" --repo-dir "$PWD" --background >/dev/null 2>&1 || true',
     )
     return {
         "status": "installed",

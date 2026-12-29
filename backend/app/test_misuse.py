@@ -1,0 +1,414 @@
+"""Self-check for input that is odd but real. Run with: python -m app.test_misuse
+
+Each check stands for something that destroyed data, let somebody in, lost a message, or answered
+500: names that look like another project's, ids with a path in them, calls that arrive at the same
+time, files that are broken or not in UTF-8, Vietnamese typed in the two ways there are.
+
+Stubs graphiti and uses SQLite, so it needs no Neo4j or LLM.
+"""
+
+import asyncio
+import hashlib
+import io
+import os
+import subprocess
+import tempfile
+import unicodedata
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+TMP = Path(tempfile.mkdtemp())
+os.environ["NEO4J_PASSWORD"] = "x"
+os.environ["ADMIN_USERNAME"] = "admin"
+os.environ["ADMIN_PASSWORD"] = "a" * 72 + "the rest counts too"
+os.environ["JWT_SECRET_KEY"] = "t" * 32
+os.environ["DEFAULT_ADMIN_KEY"] = "zp_live_default_key_of_the_environment"
+os.environ["DATABASE_URL"] = f"sqlite:///{TMP / 'misuse.db'}"
+os.environ["LOGIN_MAX_ATTEMPTS"] = "5"
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import mcp_server  # noqa: E402
+from app import mz_auto_hook as hook  # noqa: E402
+from app.config import settings  # noqa: E402
+from app.dependencies import get_graphiti  # noqa: E402
+from app.main import api, app as service, seed_defaults  # noqa: E402
+from app.models.database import (  # noqa: E402
+    DBIngestionJob,
+    DBKbDocument,
+    DBKbDocumentChunk,
+    DBQueueItem,
+    DBRetrievalStats,
+    SessionLocal,
+    init_db,
+)
+from app.routes.memory import _record_retrieval  # noqa: E402
+from app.services import code_ast, code_index, facts, kb  # noqa: E402
+
+KEY = {"Authorization": f"Bearer {os.environ['DEFAULT_ADMIN_KEY']}"}
+
+
+class Driver:
+    async def execute_query(self, query, **params):
+        return SimpleNamespace(records=[])
+
+
+async def nothing(*_, **__):
+    return []
+
+
+NODES = SimpleNamespace(get_by_uuids=nothing)
+api.dependency_overrides[get_graphiti] = lambda: SimpleNamespace(
+    driver=Driver(), embedder=None, nodes=SimpleNamespace(entity=NODES, episode=NODES),
+)
+client = TestClient(api, raise_server_exceptions=False)
+
+
+def start() -> None:
+    init_db()
+    with SessionLocal() as db:
+        seed_defaults(db)
+
+
+def login(password: str) -> int:
+    return client.post("/auth/login", json={"username": "admin", "password": password}).status_code
+
+
+def check_sign_in() -> str:
+    whole = os.environ["ADMIN_PASSWORD"]
+    assert login(whole) == 200
+    assert login(whole[:72]) == 401, "only the first 72 bytes of the password counted"
+    assert login(whole) == 200
+    with ThreadPoolExecutor(20) as many:
+        codes = list(many.map(lambda _: login("wrong"), range(20)))
+    assert codes.count(401) == 5, f"guesses sent at once got round the limit: {codes}"
+    with SessionLocal() as db:
+        from app.models.database import DBLoginAttempt
+        db.query(DBLoginAttempt).delete()
+        db.commit()
+    r = client.post("/auth/login", json={"username": "admin", "password": whole})
+    return r.json()["access_token"]
+
+
+def check_revoked_key_stays_revoked(token: str) -> None:
+    session = {"Authorization": f"Bearer {token}"}
+    made = client.post("/api-keys", headers=session, json={"name": "kept"}).json()["raw_key"]
+    default = next(k for k in client.get("/api-keys", headers=session).json() if "DEFAULT" in k["name"])
+    assert client.delete(f"/api-keys/{default['id']}", headers=session).status_code == 200
+    start()
+    assert client.get("/projects", headers=KEY).status_code == 401, "the revoked key came back"
+    KEY["Authorization"] = f"Bearer {made}"
+    assert client.get("/projects", headers=KEY).status_code == 200
+    odd = TestClient(service, raise_server_exceptions=False).post("/mcp", headers={"Authorization": b"Bearer \xff\xfe", "X-Request-Id": b"\xff"})
+    assert odd.status_code == 401, odd.status_code
+
+
+def check_neighbours() -> None:
+    for name in ("app", "app-web"):
+        assert client.post("/projects", headers=KEY, json={"id": name}).status_code == 201
+    assert client.post("/projects", headers=KEY, json={"id": "app_"}).status_code == 400, (
+        "'app_' with the agent 'x' is the group of 'app' with the agent '_x'"
+    )
+    with SessionLocal() as db:
+        for name in ("app", "app__bot", "app-web", "app-web__bot"):
+            db.add(DBIngestionJob(id=name, status="done", group_id=name))
+        db.commit()
+    sent = client.post("/memory/add", headers=KEY, json={"project_id": "app", "message": "secret"})
+    assert client.delete("/projects/app/memory?confirm=app", headers=KEY).status_code == 200
+    with SessionLocal() as db:
+        left = {j.id for j in db.query(DBIngestionJob)}
+        assert left == {"app-web", "app-web__bot"}, f"jobs of another project went: {left}"
+        assert db.query(DBQueueItem).count() == 0, "the text of a cleared message is still queued"
+    job = client.get(f"/memory/jobs/{sent.json()['job_id']}", headers=KEY)
+    assert job.status_code == 404, "a job of a cleared project is not pending"
+    for route, body in (
+        ("/entities/add", {"name": "n", "summary": "s"}),
+        ("/edges/add", {"source_node_uuid": "a", "target_node_uuid": "b", "name": "R", "fact": "f"}),
+    ):
+        r = client.post(route, headers=KEY, json={"project_id": "ghost", **body})
+        assert r.status_code == 404, f"{route} wrote into a project that is not there"
+
+
+def check_ids_with_a_path() -> None:
+    for uuid in ("x/../../projects/app/memory?confirm=app", "..", "a b", ""):
+        said = asyncio.run(mcp_server._delete(f"/entities/{uuid}", "entity"))
+        assert said.startswith("Not found"), said
+
+
+def check_messages() -> None:
+    add = {"project_id": "app", "message": "m", "session_id": "doc__runbook"}
+    assert client.post("/memory/add", headers=KEY, json=add).status_code == 400, (
+        "the worker takes this session for a document and drops the message"
+    )
+    outline = "\n\n".join(f"# Step {i} of the plan" for i in range(400))
+    parts = kb.chunk(outline, "Message", 6000)
+    assert all(f"Step {i} of the plan" in "".join(parts) for i in range(400)), "headings were lost"
+    assert all(len(p) < 6100 for p in parts)
+    mixed = kb.chunk("# A\n\n## Empty\n\n## Full\n\ntext\n\n# Last", "T")
+    assert mixed == ["[T > A > Full]\n\ntext", "[T]\n\nA > Empty\nLast"], mixed
+    text = unicodedata.normalize("NFD", "Quy trình đổi mật khẩu " * 300)
+    pieces = kb._split_oversized(text, 1800)
+    assert "".join(pieces) == text and all(len(p) <= 1800 for p in pieces)
+    pieces = kb._split_oversized(unicodedata.normalize("NFD", "ế" * 3000), 1000)
+    assert not any(unicodedata.combining(p[0]) for p in pieces), "an accent lost its letter"
+    with ThreadPoolExecutor(20) as many:
+        list(many.map(lambda _: _record_retrieval("app", 100), range(40)))
+    with SessionLocal() as db:
+        row = db.get(DBRetrievalStats, "app")
+        assert (row.calls, row.total_tokens) == (40, 4000), (row.calls, row.total_tokens)
+
+
+def refused(name: str, data: bytes) -> str:
+    try:
+        kb.parse_document(name, data)
+    except ValueError as e:
+        return str(e)
+    raise AssertionError(f"{name} was taken")
+
+
+def upload(name: str, data: bytes, **form) -> dict:
+    r = client.post(
+        "/kb/documents", headers=KEY, data={"project_id": "app", **form}, files={"file": (name, data)}
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def check_documents() -> None:
+    refused("broken.pdf", b"%PDF-1.7 nothing more")
+    refused("broken.docx", b"PK\x03\x04 nothing more")
+    bomb = io.BytesIO()
+    with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("word/document.xml", b"0" * (settings.kb_zip_max_uncompressed_bytes + 1))
+    assert "expands to" in refused("bomb.docx", bomb.getvalue())
+    note = "# Quy trình\n\nĐổi mật khẩu mỗi 90 ngày."
+    for coding in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-8-sig", "utf-8"):
+        assert kb.parse_document("a.txt", note.encode(coding)) == note, coding
+    for odd in ("\0" + note, note + "\0", "\0" * 300 + note * 9):
+        assert note in kb.parse_document("a.txt", odd.encode()), "zero bytes in a text in UTF-8"
+    assert (kb.slugify("Đơn.md"), kb.slugify("Đàn.md")) == ("Don", "Dan")
+    assert kb.slugify("docs/v1.2/Hà Nội.md") == "docs-v1-2-Ha-Noi"
+    assert kb.slugify(unicodedata.normalize("NFD", "Hà.md")) == kb.slugify("Hà.md")
+    assert kb.slugify("報告.md").startswith("doc-") and kb.slugify("報告.md") != kb.slugify("議事.md")
+
+    # One stored under the id its name had before keeps that id, in the upload and in the diff.
+    with SessionLocal() as db:
+        db.add(DBKbDocument(project_id="app", doc_id="n", title="Đơn.md", filename="Đơn.md", text="old",
+                            chars=3, chunks=1, source_sha256="0" * 64, uploaded_by="x"))
+        db.commit()
+    assert upload("Đơn.md", b"new text")["doc_id"] == "n"
+    diff = client.post("/kb/documents/diff", headers=KEY, json={
+        "project_id": "app",
+        "files": [{"path": "Đơn.md", "sha256": hashlib.sha256(b"new text").hexdigest()}],
+    }).json()["files"][0]
+    assert (diff["doc_id"], diff["status"]) == ("n", "unchanged"), diff
+
+    ids = {upload(name, name.encode())["doc_id"] for name in ("Bán hàng.md", "Bàn hàng.md", "ban hang.md", "Ban-hang.md")}
+    assert len(ids) == 4, f"four names are four documents: {ids}"
+    apart = unicodedata.normalize("NFD", "Bàn hàng.md")
+    assert upload(apart, "Bàn hàng.md".encode())["status"] == "unchanged", "the same file from a Mac"
+
+    first = upload("Handbook-2024.md", b"# Auth\n\nKeycloak.", doc_id="handbook")
+    assert upload("Handbook-2025.md", b"# Auth\n\nSSO.", doc_id="handbook")["replaced"] is True
+    assert upload("Handbook-2025.md", b"# Auth\n\nSSO.", doc_id="handbook")["status"] == "unchanged"
+    named = upload("Handbook-2025.md", b"# Auth\n\nSSO.", doc_id="handbook", title="The handbook")
+    assert named["title"] == "The handbook" and named["job_ids"], "a new title was not taken"
+
+    # A removal that failed is seen, and tried again with the next upload.
+    with SessionLocal() as db:
+        db.add(DBIngestionJob(id="sweep", status="failed", group_id="app", saga=kb.sweep_saga("handbook")))
+        db.commit()
+    listed = client.get("/kb/documents?project_id=app", headers=KEY).json()["documents"]
+    assert next(d for d in listed if d["doc_id"] == "handbook")["failed"] == 1
+    last = upload("Handbook-2025.md", b"# Auth\n\nSaml.", doc_id="handbook")
+    assert last["status"] == "success"
+
+    # What an earlier upload still queues does not come back over the version that replaced it.
+    from app.services.queue import decode
+    from app.worker import _is_stale
+    with SessionLocal() as db:
+        payloads = {p["job_id"]: p for p in (decode(q.payload) for q in db.query(DBQueueItem))}
+        assert db.query(DBKbDocumentChunk).filter_by(doc_id="handbook").count() == 1
+    assert _is_stale(payloads[first["job_ids"][0]]), "a chunk of the version before"
+    assert _is_stale(payloads[last["job_ids"][0]]) is None, "the chunk of the version that is there"
+
+
+def check_two_uploads_at_once() -> None:
+    from app.routes.memory import _take_in, _turn
+
+    async def upload_at_once():
+        async def one(name, body):
+            async with _turn("app", "same"):
+                with SessionLocal() as db:
+                    return await _take_in(db, "app", "same", False, name, body, "", False, "x")
+        return await asyncio.gather(
+            one("a-b/same.md", b"# One\n\nfirst"), one("a/b/same.md", b"# Two\n\nsecond"),
+            return_exceptions=True,
+        )
+
+    first, second = asyncio.run(upload_at_once())
+    from app.models.database import engine
+    assert engine.pool.checkedout() == 0, "an upload keeps its connection"
+    assert first["status"] == "success" and getattr(second, "status_code", 0) == 409, (
+        f"one of two documents was replaced without a word: {first}, {second}"
+    )
+
+
+def check_text_in_boxes() -> None:
+    import docx
+    from docx.oxml import parse_xml
+    box = (
+        '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:v="urn:schemas-microsoft-com:vml"><w:r><mc:AlternateContent>'
+        '<mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>In a </w:t></w:r>'
+        '<w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice>'
+        '<mc:Fallback><w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>In a box</w:t></w:r></w:p>'
+        '</w:txbxContent></v:textbox></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>'
+    )
+    doc = docx.Document()
+    doc.element.body.insert(0, parse_xml(box))
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    doc.element.body.insert(0, parse_xml(
+        f"<w:sdt {w}><w:sdtContent><w:p><w:r><w:t>Cover</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+    ))
+    doc.element.body.insert(0, parse_xml(
+        f'<w:sdt {w}><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj>'
+        "</w:sdtPr><w:sdtContent><w:p><w:r><w:t>Contents</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+    ))
+    doc.element.body.insert(2, parse_xml(
+        f"<w:p {w}><w:r><w:t>eu</w:t><w:noBreakHyphen/><w:t>west</w:t><w:tab/></w:r><w:sdt><w:sdtContent><w:r><w:t>Ana</w:t></w:r>"
+        "</w:sdtContent></w:sdt></w:p>"
+    ))
+    outer = doc.add_table(rows=1, cols=2)
+    outer.cell(0, 0).text = "Region"
+    outer.cell(0, 1).add_table(rows=1, cols=1).cell(0, 0).text = "eu-west-1"
+    out = io.BytesIO()
+    doc.save(out)
+    assert kb.parse_document("a.docx", out.getvalue()) == "Cover\n\neu-west\tAna\n\nIn a box\n\nRegion | eu-west-1"
+
+
+def check_other_machines() -> None:
+    from app.models.database import DBWorkItem
+    from app.services.work import KEEP, replace_item
+    with SessionLocal() as db:
+        replace_item(db, "app", "session", "gone", deleted=True)
+        for i in range(KEEP["session"] + 5):
+            replace_item(db, "app", "session", f"s{i}", content="x")
+        db.commit()
+        rows = db.query(DBWorkItem).filter_by(project_id="app", kind="session")
+        assert rows.filter_by(deleted=False).count() == KEEP["session"]
+        assert rows.filter_by(item_id="gone").count() == 1, "nobody hears that it was deleted"
+
+
+def check_models() -> None:
+    from app.worker import _away_error
+    unknown = type("NotFound", (Exception,), {"status_code": 404})("The model `x` does not exist")
+    assert _away_error(unknown), "a wrong model name in the settings costs the messages"
+
+    from app.routes import memory
+    asked = []
+
+    async def search(*_, query_vector=None):
+        asked.append(query_vector)
+        if query_vector:
+            raise RuntimeError("Vectors must have the same length")
+        return "found by words"
+
+    async def create(input_data):
+        return [0.1, 0.2]
+
+    kept, memory.graphiti_search = memory.graphiti_search, search
+    try:
+        found = asyncio.run(memory._search_graph(
+            SimpleNamespace(embedder=SimpleNamespace(create=create), clients=None), "q", ["app"],
+            memory.EDGE_HYBRID_SEARCH_RRF, 5, None,
+        ))
+    finally:
+        memory.graphiti_search = kept
+    assert found == ("found by words", None) and asked == [[0.1, 0.2], None]
+
+
+def check_numbers() -> None:
+    big = 2**63
+    for url in (f"/projects/app/facts/feed?after={big}", f"/projects/app/work?after={big}",
+                f"/code/app/{'a' * 32}/files?offset={big}"):
+        assert client.get(url, headers=KEY).status_code == 422, url
+    from app.models.schemas import SearchRequest
+    ask = {"project_id": "app", "query": "q"}
+    odd = client.post("/memory/search", headers=KEY, json={**ask, "search_type": "everything"})
+    assert odd.status_code == 422, "an unknown kind of search was answered as another one"
+    long = client.post("/auth/login", json={"username": "x" * 10**6, "password": "p"})
+    assert long.status_code == 422, "anybody could fill the database with names"
+    assert [SearchRequest(**ask, num_results=n).num_results for n in (-1, 0, 10, 10**9)] == [1, 1, 10, 200]
+
+
+def check_code() -> None:
+    assert code_index._lucene_query("x") == "x" and code_index._lucene_query("get x") == "get"
+    line = {"chunk_index": 0, "start_line": 10**9, "end_line": 10**9}
+    assert code_index._chunk_problem([line]) and not code_index._chunk_problem([{**line, "start_line": 1, "end_line": 2}])
+    from app.routes.code import CodeRawFilePayload
+    assert CodeRawFilePayload(rel_path="a.go", content="a\ud800b").content == "a\ufffdb"
+    parsed = code_ast.parse_file_ast("a.py", "def tính_tổng(a):\n    return a\n\ndef main():\n    tính_tổng(1)\n")
+    assert any("tính_tổng" in c.calls for c in parsed.chunks), "a call with a Vietnamese name"
+
+
+def check_facts() -> None:
+    apart, whole = unicodedata.normalize("NFD", "Hà Nội"), unicodedata.normalize("NFC", "Hà Nội")
+    assert apart != whole and facts._key(apart) == facts._key(whole)
+    from app.models.schemas import Fact
+    said = Fact(id="0" * 8 + "-0000-4000-8000-" + "0" * 12, subject=apart, relation="R", object="o",
+                fact=apart, valid_at="2026-01-01T00:00:00Z")
+    assert said.fact == said.subject == whole, "stored in another way than questions are typed"
+
+
+def check_hook() -> None:
+    missing = set(code_index.SECRET_NAME_PATTERNS) - set(hook.SECRET_PATTERNS)
+    assert not missing, f"the hook sends files that the server refuses for their names: {missing}"
+    home = TMP / "home"
+    (home / ".config/memory-zone").mkdir(parents=True)
+    (home / ".config/memory-zone/env").write_text("MZ_URL=http://file\nMZ_API_KEY=file\n")
+    repo = TMP / "shop__api"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    before = dict(os.environ)
+    os.environ.update(HOME=str(home), MEMORY_ZONE_URL="http://environment", MEMORY_ZONE_API_KEY="environment")
+    try:
+        cfg = hook.load_config(repo)
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+    assert (cfg["url"], cfg["api_key"]) == ("http://environment", "environment"), cfg["url"]
+    assert "__" not in cfg["project_id"], cfg["project_id"]
+
+    tool = TMP / "my $(touch ran)" / "hook.py"
+    hook.install_git_hooks(repo, "p", script_path=tool)
+    line = (repo / ".git/hooks/post-commit").read_text()
+    assert f"'{tool.resolve()}'" in line, f"the shell runs what is in the path: {line}"
+
+    sent = []
+    said = '{"last_assistant_message": "' + "the same words " * 10 + '"}'
+    for project in ("shop", "billing", "shop"):
+        out = hook.handle_claude_stop(
+            said, cache_dir=TMP / "cache",
+            cfg_loader=lambda *_, p=project: {**cfg, "project_id": p},
+            transport=lambda *a: (sent.append(a), (200, {}))[1],
+        )
+        last = out["status"]
+    assert last == "duplicate" and len({str(s) for s in sent}) >= 2, "a second project was a duplicate"
+
+
+def main() -> None:
+    start()
+    check_revoked_key_stays_revoked(check_sign_in())
+    for check in (check_neighbours, check_ids_with_a_path, check_messages, check_documents,
+                  check_two_uploads_at_once, check_text_in_boxes, check_other_machines, check_models, check_numbers, check_code, check_facts, check_hook):
+        check()
+        print(f"ok: {check.__name__[6:].replace('_', ' ')}")
+    print("test_misuse: OK")
+
+
+if __name__ == "__main__":
+    main()

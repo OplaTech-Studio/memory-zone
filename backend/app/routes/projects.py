@@ -18,6 +18,7 @@ from app.models.database import (
     DBKbDocumentChunk,
     DBProject,
     DBProjectTokenUsage,
+    DBQueueItem,
     DBRetrievalStats,
     DBUser,
     instance_id,
@@ -62,6 +63,9 @@ def create_project(
     if existing:
         response.status_code = status.HTTP_200_OK
         return _created_response(existing)
+    if req.id.endswith("_"):
+        # "qc_" with the agent "x" and "qc" with the agent "_x" would be one group of the graph.
+        raise HTTPException(status_code=400, detail="project_id must not end with '_'")
 
     project = DBProject(id=req.id, name=req.name or req.id)
     db.add(project)
@@ -334,7 +338,7 @@ async def get_fact_snapshot(
 @router.get("/{project_id}/facts/feed")
 async def get_fact_feed(
     project_id: str,
-    after: int = Query(0, ge=0, description="the last seq already applied"),
+    after: int = Query(0, ge=0, le=2**63 - 1, description="the last seq already applied"),
     limit: int = Query(500, ge=1, le=1000),
     graphiti: Graphiti = Depends(get_graphiti),
     api_user: DBUser = Depends(verify_caller),
@@ -433,8 +437,15 @@ async def _flush_project_graph(
             "ingestion_jobs": db.query(DBIngestionJob)
             .filter(
                 (DBIngestionJob.group_id == project_id)
-                | (DBIngestionJob.group_id.startswith(prefix))
+                # Escaped: LIKE takes each "_" for any character, so clearing "app" took the
+                # jobs of "app-web" as well.
+                | (DBIngestionJob.group_id.startswith(prefix, autoescape=True))
             )
+            .delete(synchronize_session=False),
+            # The worker would drop them, but until then they answer "pending", keep the text of
+            # the messages, and refuse the same job id when it is sent again.
+            "queued": db.query(DBQueueItem)
+            .filter(DBQueueItem.project_id == project_id)
             .delete(synchronize_session=False),
             # The document index goes with the graph it indexes — on flush as well as on
             # delete, which is why it belongs in the shared sweep. Its rows name episodes the

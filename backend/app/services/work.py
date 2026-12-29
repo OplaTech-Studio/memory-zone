@@ -5,6 +5,9 @@ from app.models.database import DBWorkItem
 # How many items of a kind a project keeps; the oldest are let go. The machine that made one
 # still has it.
 KEEP = {"session": 200, "plan": 500, "summary": 2000, "note": 500}
+# Of deleted ones only the id is left. They are counted apart, or a machine that was off while
+# others were made would never hear that it has to delete its copy.
+KEEP_DELETED = 5000
 
 
 def replace_item(db, project_id: str, kind: str, item_id: str, **values) -> int:
@@ -14,12 +17,14 @@ def replace_item(db, project_id: str, kind: str, item_id: str, **values) -> int:
     row = DBWorkItem(project_id=project_id, kind=kind, item_id=item_id, **values)
     db.add(row)
     db.flush()
-    oldest_out = (
-        same_kind.order_by(DBWorkItem.seq.desc()).offset(KEEP[kind]).limit(1)
-        .with_entities(DBWorkItem.seq).scalar()
-    )
-    if oldest_out is not None:
-        same_kind.filter(DBWorkItem.seq <= oldest_out).delete(synchronize_session=False)
+    for deleted, keep in ((False, KEEP[kind]), (True, KEEP_DELETED)):
+        some = same_kind.filter(DBWorkItem.deleted.is_(deleted))
+        oldest_out = (
+            some.order_by(DBWorkItem.seq.desc()).offset(keep).limit(1)
+            .with_entities(DBWorkItem.seq).scalar()
+        )
+        if oldest_out is not None:
+            some.filter(DBWorkItem.seq <= oldest_out).delete(synchronize_session=False)
     return row.seq
 
 

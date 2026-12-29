@@ -43,7 +43,7 @@ def _find(db, project_id: str, kind: str, item_id: str) -> DBWorkItem | None:
 @router.get("/{project_id}/work")
 def list_work(
     project_id: str,
-    after: int = Query(0, ge=0, description="the last seq already seen"),
+    after: int = Query(0, ge=0, le=2**63 - 1, description="the last seq already seen"),
     limit: int = Query(200, ge=1, le=500),
     inline: int = Query(0, ge=0, le=65536, description="send content up to this many characters"),
     _: DBUser = Depends(verify_caller),

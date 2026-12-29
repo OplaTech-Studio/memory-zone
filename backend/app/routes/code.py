@@ -6,11 +6,13 @@ DELETE /code/{repo_key}/{tree_id}. Every call names a checkout by (repo_key, tre
 
 import asyncio
 import logging
+import re
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.routing import APIRoute
 from graphiti_core import Graphiti
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from app.auth import verify_caller
 from app.dependencies import get_graphiti
@@ -53,6 +55,11 @@ router = APIRouter(prefix="/code", tags=["Code Index"], route_class=BodyLimitRou
 
 # Paths are deliberately unconstrained here: an invalid or secret path is skipped and reported
 # in rejected_paths by the service (contract v2), never a 422 for the whole batch.
+def _whole_letters(text: str) -> str:
+    """Half of a character that was cut in two cannot be stored, and took its whole batch down."""
+    return re.sub("[\ud800-\udfff]", "\ufffd", text)
+
+
 class CodeChunkPayload(BaseModel):
     chunk_index: int = Field(..., ge=0)
     symbol_name: str = Field("", max_length=512)
@@ -68,7 +75,8 @@ class CodeChunkPayload(BaseModel):
     @field_validator("content")
     @classmethod
     def _content_size(cls, v: str) -> str:
-        if len(v.encode("utf-8", "surrogatepass")) > MAX_CHUNK_CONTENT_BYTES:
+        v = _whole_letters(v)
+        if len(v.encode("utf-8")) > MAX_CHUNK_CONTENT_BYTES:
             raise ValueError(f"chunk content over {MAX_CHUNK_CONTENT_BYTES} bytes")
         return v
 
@@ -83,7 +91,7 @@ class CodeFilePayload(BaseModel):
 
 class CodeRawFilePayload(BaseModel):
     rel_path: str
-    content: str
+    content: Annotated[str, AfterValidator(lambda v: _whole_letters(v))]
     language: str = Field("", max_length=128)
 
 
@@ -149,7 +157,7 @@ async def list_code_files(
     tree_id: str = Path(..., pattern=TREE_ID_PATTERN),
     q: str = Query("", max_length=256),
     limit: int = Query(500, ge=1, le=2000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     _: DBUser = Depends(verify_caller),
 ):
     """List indexed files inside one checkout manifest."""

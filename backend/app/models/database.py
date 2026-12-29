@@ -492,6 +492,8 @@ def _add_job_columns() -> None:
             "not_before": "DATETIME",
         },
         "ingestion_jobs": {"parts_done": "INTEGER NOT NULL DEFAULT 0", "edges": "TEXT"},
+        "projects": {"memory_flushed_at": "DATETIME"},
+        "kb_documents": {"source_sha256": "VARCHAR"},
     }
     insp = inspect(engine)
     missing = [

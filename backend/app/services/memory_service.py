@@ -145,7 +145,7 @@ async def ingest_and_auto_process(
         # previous_episode_uuids=[] below means each part is extracted with no sight of the
         # others, so without the breadcrumb part 3 names nothing an extractor can attach to.
         parts = (
-            [body] if len(body) <= settings.max_episode_chars
+            [body] if settings.max_episode_chars <= 0 or len(body) <= settings.max_episode_chars
             else chunk(body, episode_name, settings.max_episode_chars)
         )
         if len(parts) > 1:
@@ -215,7 +215,8 @@ async def ingest_and_auto_process(
             # Logged even when a later part failed: the parts before it are in the graph. So are
             # those of a process that was restarted in the middle, which logged none of them.
             await alog_edges(project_id, list(dict.fromkeys(edges + touched)))
-        _add_project_tokens(project_id, usage[0], usage[1])
+            # The model was paid for those parts too, and for each attempt.
+            _add_project_tokens(project_id, usage[0], usage[1])
         _set_job_status(job_id, "done")
         logger.info("Ingestion done", extra={"job_id": job_id, "group_id": group_id})
     except Exception:

@@ -20,9 +20,12 @@ S3 the day someone needs the original artefact back, not before.
 both to headings-and-paragraphs at the edge means ``chunk()`` only ever knows one format.
 """
 
+import hashlib
 import io
 import logging
 import re
+import unicodedata
+
 from xml.etree import ElementTree
 
 from app.config import settings
@@ -51,6 +54,14 @@ _LEGACY_OFFICE = {
 DEFAULT_CHUNK_CHARS = 1800
 
 
+# How the ledger names the removal of a document's version before: not one of its chunks.
+SWEEP_PREFIX = "sweep__"
+
+
+def sweep_saga(doc_id: str) -> str:
+    return f"{SWEEP_PREFIX}{doc_id}"
+
+
 def saga_for(doc_id: str) -> str:
     return f"{DOC_SAGA_PREFIX}{doc_id}"
 
@@ -61,6 +72,24 @@ def is_doc_saga(saga: str | None) -> bool:
 
 def doc_id_of(saga: str | None) -> str | None:
     return saga[len(DOC_SAGA_PREFIX):] if is_doc_saga(saga) else None
+
+
+def _path(name: str) -> str:
+    path = name.replace("\\", "/").strip("/")
+    head, _, tail = path.rpartition("/")
+    if "." in tail:
+        tail = tail.rsplit(".", 1)[0]
+    return f"{head}/{tail}" if head else tail
+
+
+def without_accents(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.replace("đ", "d").replace("Đ", "D"))
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def slugify_ascii(name: str) -> str:
+    """What slugify made of a name before it knew other letters than those of English."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", _path(name)).strip("-")
 
 
 def slugify(name: str) -> str:
@@ -74,12 +103,14 @@ def slugify(name: str) -> str:
 
     The extension is stripped from the last segment only: a directory may contain a dot
     ("v1.2/setup.md"), and splitting the whole path on the last dot would cut it there.
+
+    Letters keep their base ("Đơn" is "Don"), and a name in another script gets a digest.
     """
-    path = name.replace("\\", "/").strip("/")
-    head, _, tail = path.rpartition("/")
-    if "." in tail:
-        tail = tail.rsplit(".", 1)[0]
-    return re.sub(r"[^A-Za-z0-9_-]+", "-", f"{head}/{tail}" if head else tail).strip("-")
+    path = unicodedata.normalize("NFC", _path(name))
+    slug = slugify_ascii(without_accents(path) + ".")
+    if path and not re.search(r"[A-Za-z0-9]", slug):
+        return "doc-" + hashlib.sha256(path.encode()).hexdigest()[:12]
+    return slug
 
 
 def extension_of(filename: str) -> str:
@@ -88,11 +119,28 @@ def extension_of(filename: str) -> str:
 
 def parse_document(filename: str, data: bytes) -> str:
     """Extract Markdown-ish text from an uploaded file, or raise ValueError saying why not."""
+    return unicodedata.normalize("NFC", _parse(filename, data))  # as questions are typed
+
+
+def _parse(filename: str, data: bytes) -> str:
     ext = extension_of(filename)
     if ext in (".md", ".markdown", ".txt"):
         # replace, not strict: one bad byte in a 200-page document is not a reason to refuse
         # the other 199, and the replacement character is visible to whoever reads the chunk.
-        return data.decode("utf-8", errors="replace")
+        # A mark at the start says it is something else: Notepad's "Unicode" is UTF-16.
+        # Without the mark, a zero in every other byte says the same.
+        if data[:4] in (b"\xff\xfe\0\0", b"\0\0\xfe\xff"):
+            coding = "utf-32"
+        elif data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            coding = "utf-16"
+        else:
+            some = data[:4096]
+            first, second = some[::2].count(0), some[1::2].count(0)
+            few, many = sorted((first, second))
+            coding = "utf-8-sig"
+            if many > len(some) / 8 and few < many / 4:
+                coding = "utf-16-le" if second == many else "utf-16-be"
+        return data.decode(coding, errors="replace")
     if ext == ".pdf":
         return _parse_pdf(data)
     if ext == ".docx":
@@ -118,8 +166,15 @@ def _parse_pdf(data: bytes) -> str:
     except ImportError as e:  # pragma: no cover - deployment problem, not a code path
         raise ValueError("PDF support needs the 'pypdf' package installed") from e
 
-    reader = PdfReader(io.BytesIO(data))
-    pages = [(page.extract_text() or "").strip() for page in reader.pages]
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise ValueError("This PDF is protected with a password. Save it without one first.")
+        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+    except ValueError:
+        raise
+    except Exception as e:  # pypdf has many of its own for a broken file
+        raise ValueError(f"This PDF could not be read: {type(e).__name__}") from e
     text = "\n\n".join(p for p in pages if p)
     if not text.strip():
         # The failure that must not be silent. A scanned PDF is a stack of images: extraction
@@ -286,11 +341,11 @@ def _parse_xlsx(data: bytes) -> str:
             rows: list[list[str]] = []
             seen = 0
             for raw in sheet.iter_rows(values_only=True):
-                seen += 1
-                if len(rows) >= cap:
-                    continue  # keep counting, so the note below can state the real size
                 cells = [_cell_text(v) for v in raw]
-                if any(cells):
+                if not any(cells):
+                    continue
+                seen += 1  # those over the limit too, so the note below can state the real size
+                if len(rows) < cap:
                     rows.append(cells)
             if not rows:
                 continue
@@ -327,6 +382,48 @@ def _parse_xlsx(data: bytes) -> str:
     return "\n\n".join(out)
 
 
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _said(paragraph) -> str:
+    """The text of a paragraph, also what is in a field to fill in, but not what is in a text box
+    that hangs on it."""
+    # Text that was moved, with changes tracked, stands at its old place too.
+    elsewhere = {e for x in paragraph.iter(f"{_W}txbxContent", f"{_W}moveFrom") for e in x.iter()}
+    marks = {
+        f"{_W}tab": "\t", f"{_W}ptab": "\t", f"{_W}br": "\n", f"{_W}cr": "\n",
+        f"{_W}noBreakHyphen": "-",
+    }
+    return "".join(
+        (e.text or "") if e.tag == f"{_W}t" else marks.get(e.tag, "")
+        for e in paragraph.iter() if e not in elsewhere
+    ).strip()
+
+
+def _lines(element) -> list[str]:
+    """What the paragraphs below an element of a .docx say. Word writes a text box twice, the
+    second time for programs that cannot draw it."""
+    return [
+        said for p in element.iterdescendants(f"{_W}p")
+        if not any(a.tag.endswith("}Fallback") for a in p.iterancestors()) and (said := _said(p))
+    ]
+
+
+def _blocks(parent):
+    """Paragraphs and tables in their order, also those in a content control such as a cover page.
+    The table of contents that Word makes says nothing that the headings do not."""
+    for child in parent.iterchildren():
+        if any(g.get(f"{_W}val") == "Table of Contents" for g in child.iterfind(
+            f"{_W}sdtPr/{_W}docPartObj/{_W}docPartGallery"
+        )):
+            continue
+        inner = child.find(f"{_W}sdtContent") if child.tag == f"{_W}sdt" else None
+        if inner is None:
+            yield child
+        else:
+            yield from _blocks(inner)
+
+
 def _parse_docx(data: bytes) -> str:
     try:
         import docx
@@ -335,24 +432,32 @@ def _parse_docx(data: bytes) -> str:
     except ImportError as e:  # pragma: no cover - deployment problem, not a code path
         raise ValueError("DOCX support needs the 'python-docx' package installed") from e
 
-    document = docx.Document(io.BytesIO(data))
+    # As for the others: the limit on what it expands to comes before the parser.
+    _open_ooxml(data, settings.kb_zip_max_uncompressed_bytes).close()
+    try:
+        document = docx.Document(io.BytesIO(data))
+    except Exception as e:
+        raise ValueError(f"This .docx could not be read: {type(e).__name__}") from e
     out: list[str] = []
     # Walking the body rather than document.paragraphs + document.tables: the convenience
     # lists are separate, so every table would land at the end of the document, detached from
     # the paragraph that introduces it. Order is most of what makes a table readable.
-    for child in document.element.body.iterchildren():
+    for child in _blocks(document.element.body):
         if child.tag.endswith("}p"):
             para = Paragraph(child, document)
-            text = para.text.strip()
+            text, boxes = _said(child), _lines(child)
             if not text:
+                out.extend(boxes)
                 continue
             style = (para.style.name or "") if para.style is not None else ""
             match = re.match(r"Heading (\d)", style)
             out.append(f"{'#' * min(int(match.group(1)), 6)} {text}" if match else text)
+            out.extend(boxes)
         elif child.tag.endswith("}tbl"):
             table = Table(child, document)
             for row in table.rows:
-                cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                # With a table in a cell; a line break or a tab still parts two words.
+                cells = [" ".join(" ".join(_lines(c._tc)).split()) for c in row.cells]
                 if any(cells):
                     out.append(" | ".join(cells))
     if not out:
@@ -380,6 +485,8 @@ def chunk(text: str, title: str, max_chars: int = DEFAULT_CHUNK_CHARS) -> list[s
     heads: list[str] = []
     buf: list[str] = []
     out: list[str] = []
+    bare: list[str] = []  # headings with nothing below them, which are all there is in an outline
+    level = 0  # of the last heading, while nothing stands below it
 
     def flush() -> None:
         body = "\n\n".join(buf).strip()
@@ -396,22 +503,49 @@ def chunk(text: str, title: str, max_chars: int = DEFAULT_CHUNK_CHARS) -> list[s
         match = _HEADING.match(lines[0])
         if match:
             flush()
-            level = len(match.group(1))
-            heads[:] = heads[:level - 1] + [match.group(2).strip()]
+            depth = len(match.group(1))
+            if level and depth <= level:
+                bare.append(" > ".join(heads))
+            level = depth
+            heads[:] = heads[:depth - 1] + [match.group(2).strip()]
             rest = "\n".join(lines[1:]).strip()
             if not rest:
                 continue
             block = rest
+        level = 0
         for piece in _split_oversized(block, max_chars):
             if buf and sum(len(b) + 2 for b in buf) + len(piece) > max_chars:
                 flush()
             buf.append(piece)
     flush()
+    if level:
+        bare.append(" > ".join(heads))
+    heads.clear()
+    for piece in _split_oversized("\n".join(bare), max_chars):
+        buf.append(piece)
+        flush()
     return out
 
 
 def _split_oversized(block: str, max_chars: int) -> list[str]:
-    """Hard-split a single paragraph that is bigger than the whole budget, else pass it on."""
-    if len(block) <= max_chars:
-        return [block]
-    return [block[i:i + max_chars] for i in range(0, len(block), max_chars)]
+    """Hard-split a single paragraph that is bigger than the whole budget, else pass it on.
+
+    At the end of a line, or else of a word, in the second half of the budget. In a text without
+    them never inside a letter: an accent of its own, or a joined emoji, stays with its base."""
+    pieces = []
+    max_chars = max(max_chars, 2)  # half of it has to be a step
+    while len(block) > max_chars:
+        half = max_chars // 2
+        end = (block.rfind("\n", half, max_chars) + 1) or (block.rfind(" ", half, max_chars) + 1)
+        if not end:
+            end = max_chars
+            while end > half and (
+                unicodedata.combining(block[end]) or block[end] in _JOINS or block[end - 1] == "\u200d"
+            ):
+                end -= 1
+        pieces.append(block[:end])
+        block = block[end:]
+    return [*pieces, block]
+
+
+_JOINS = "\u200d\ufe0e\ufe0f" + "".join(map(chr, range(0x1F3FB, 0x1F400)))
