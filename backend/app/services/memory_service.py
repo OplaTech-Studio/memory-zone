@@ -243,8 +243,13 @@ async def ingest_and_auto_process(
                 await asyncio.to_thread(
                     _save_progress, job_id, index, list(dict.fromkeys(edges + touched))
                 )
+                ended = [e for e in result.edges if getattr(e, "expired_at", None)]
+                # What this episode says is over was never told as true. What it contradicts was,
+                # and graphiti only adds to a summary until that is long enough for the model.
+                new = [e.uuid for e in ended if result.episode.uuid in e.episodes]
+                await forget_ended(graphiti, new)
                 await forget_ended(
-                    graphiti, [e.uuid for e in result.edges if getattr(e, "expired_at", None)]
+                    graphiti, [e.uuid for e in ended if e.uuid not in new], rewrite=True
                 )
         finally:
             job_token_usage.reset(usage_token)

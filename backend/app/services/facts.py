@@ -26,6 +26,7 @@ from app.services.code_index import (
 )
 from app.services.fact_log import alog_edges
 from app.services.forgetting import forget_ended
+from app.services.search_words import other_spelling
 
 
 class EmbedderUnavailable(Exception):
@@ -34,6 +35,10 @@ class EmbedderUnavailable(Exception):
 
 class ForeignFact(Exception):
     """A fact id is already used in another project."""
+
+
+class EntityDeleted(Exception):
+    """An entity of the batch was deleted since it was looked up; nothing was stored."""
 
 
 # The project's own group first, so a name that an agent subgroup knows as well resolves to the
@@ -88,6 +93,16 @@ SET e.invalid_at = CASE WHEN e.expired_at IS NULL THEN row.at ELSE e.invalid_at 
 RETURN e.uuid AS uuid, ended
 """
 
+# Neo4j writes no edge at an entity that is not there, and says nothing. Those that are there are
+# locked by the SET: whoever deletes one waits for the end of the transaction.
+_DELETED_MEANWHILE = """
+UNWIND $rows AS row
+OPTIONAL MATCH (n:Entity {uuid: row.uuid})
+SET n.uuid = row.uuid
+WITH row, n WHERE n IS NULL
+RETURN row.uuid AS uuid
+"""
+
 CLOCKS_APART = timedelta(minutes=5)
 
 # One batch of a project at a time: two that name the same new entity would both create it.
@@ -95,8 +110,18 @@ _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def _key(name: str) -> str:
-    """The same for each way to write a name: "Hà Nội" is typed with letters or with accents."""
-    return unicodedata.normalize("NFC", name).strip().lower()
+    """The same for each way to write a name: "Hà Nội" is typed with letters or with accents, and
+    the tone mark of "Hóa đơn" stands on either vowel."""
+    words = unicodedata.normalize("NFC", name).strip().lower().split(" ")
+    return " ".join(min(w, other_spelling(w)) for w in words)
+
+
+def _spellings(name: str) -> set[str]:
+    """How an entity of this name may be stored: as it stands here, or with all of its tone marks
+    on the one or on the other vowel."""
+    key = _key(name)
+    ways = (name.strip().lower(), key, " ".join(other_spelling(w) for w in key.split(" ")))
+    return {unicodedata.normalize(form, way) for way in ways for form in ("NFC", "NFD")}
 
 
 def episode_id(fact_id: str) -> str:
@@ -131,7 +156,10 @@ async def store_facts(
     """Store the batch, all of it or nothing. Returns ``{id, state}`` per fact, in order."""
     lock = _locks.setdefault(project_id, asyncio.Lock())
     async with lock:
-        return await _store(graphiti, project_id, facts, username)
+        try:
+            return await _store(graphiti, project_id, facts, username)
+        except EntityDeleted:
+            return await _store(graphiti, project_id, facts, username)
 
 
 async def _store(
@@ -192,7 +220,7 @@ async def _store(
     if names:
         res = await graphiti.driver.execute_query(
             _FIND_ENTITIES, gids=gids, project_id=project_id,
-            names=[*names, *(d for n in names if (d := unicodedata.normalize("NFD", n)) != n)],
+            names=sorted({s for name in names.values() for s in _spellings(name)}),
         )
         for r in res.records:
             entities.setdefault(_key(r["name"]), r["uuid"])
@@ -277,6 +305,11 @@ async def _store(
     just_ended: list[str] = []
     if changed or superseded:
         async with graphiti.driver.transaction() as tx:
+            known = {u for f in changed for u in ends[f.id]} - {n.uuid for n in new_entities}
+            if known:
+                gone = await tx.run(_DELETED_MEANWHILE, rows=[{"uuid": u} for u in sorted(known)])
+                if gone := [r["uuid"] for r in await gone.data()]:
+                    raise EntityDeleted(", ".join(gone))
             if moved := [f for f in placed if f.id in old]:
                 await tx.run(_REMOVE_MOVED, rows=[
                     {"uuid": f.id, "episode": episode_id(f.id)} for f in moved

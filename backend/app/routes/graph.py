@@ -238,7 +238,8 @@ async def invalidate_edge(
         now = datetime.now(timezone.utc)
         reason = req.reason if req else None
         # A fact that has ended keeps its dates: a second click is not when it stopped being true.
-        ended = edge.invalid_at if edge.invalid_at and edge.invalid_at <= now else now
+        over = edge.expired_at or edge.invalid_at and edge.invalid_at <= now
+        ended = edge.invalid_at if edge.invalid_at and over else now
         learned = edge.expired_at or now
         await graphiti.driver.execute_query(
             "MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() "

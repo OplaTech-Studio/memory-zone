@@ -103,7 +103,7 @@ async def _forget(graphiti: Graphiti, facts: Iterable[dict], deleted: bool = Fal
 
 async def forget_ended(graphiti: Graphiti, edge_uuids: Iterable[str], rewrite: bool = False) -> None:
     """Take facts that have ended out of the summaries of their entities. ``rewrite`` also where
-    the model said them in its own words; after an episode it has just written the summary anew."""
+    the model said them in its own words."""
     try:
         ended = await _facts(graphiti, edge_uuids)
     except Exception:

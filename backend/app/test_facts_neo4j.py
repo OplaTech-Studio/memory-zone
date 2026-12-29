@@ -15,6 +15,8 @@ import os
 import sys
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 URI = os.environ.get("MZ_NEO4J_TEST_URI", "")
 if not URI:
@@ -33,13 +35,15 @@ from graphiti_core import Graphiti  # noqa: E402
 from graphiti_core.cross_encoder.client import CrossEncoderClient  # noqa: E402
 from graphiti_core.embedder.client import EmbedderClient  # noqa: E402
 from graphiti_core.llm_client.client import LLMClient  # noqa: E402
+from graphiti_core.nodes import EpisodeType, EpisodicNode  # noqa: E402
 
 from app.auth import hash_api_key  # noqa: E402
 from app.groups import register_group  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
-from app.models.database import DBAPIKey, DBProject, SessionLocal, init_db  # noqa: E402
+from app.models.database import DBAPIKey, DBIngestionJob, DBProject, SessionLocal, init_db  # noqa: E402
 from app.services import code_graph  # noqa: E402
 from app.services.facts import episode_id  # noqa: E402
+from app.services.memory_service import ingest_and_auto_process, load_progress  # noqa: E402
 from app.services.search_words import create_folded_indexes, patch_word_search  # noqa: E402
 
 P1, P2 = (f"facts-{uuid.uuid4().hex[:12]}" for _ in range(2))
@@ -51,6 +55,7 @@ T3 = "2026-05-01T00:00:00+00:00"
 
 class Embedder(EmbedderClient):
     down = False
+    meanwhile = None  # what happens once while it works
 
     def __init__(self) -> None:
         self.requests: list[list[str]] = []
@@ -69,6 +74,9 @@ class Embedder(EmbedderClient):
         if self.down:
             raise ConnectionError("embedder is away")
         self.requests.append(list(input_data_list))
+        if self.meanwhile:
+            happens, self.meanwhile = self.meanwhile, None
+            await happens()
         return [self.vector(t) for t in input_data_list]
 
 
@@ -398,6 +406,101 @@ async def main() -> None:
         assert [c["uuid"] for h in history for c in h["changes"]] == [paypal["id"], stripe["id"]], history
         assert [(h["total"], h["has_more"]) for h in history] == [(2, True), (2, False), (2, False)], history
         print("14 OK  the history of a project can be read page by page")
+
+        now = datetime.now(timezone.utc)
+        planned = fact("Ledger", "closes on", "Friday", "The ledger closes on Friday",
+                       invalid_at=(now + timedelta(days=1)).isoformat())
+        await store(planned)
+
+        async def last_ended() -> dict:
+            return (await client.get(f"/projects/{P1}/changes?limit=1")).json()["changes"][0]
+
+        assert (await last_ended())["uuid"] != planned["id"], "it holds until tomorrow"
+        # Tomorrow, as the server sees it.
+        await g.driver.execute_query(
+            "MATCH ()-[e:RELATES_TO {uuid: $u}]->() SET e.invalid_at = $at", u=planned["id"], at=now)
+        ended = await last_ended()
+        assert ended["uuid"] == planned["id"] and ended["superseded_at"] == ended["invalid_at"], ended
+        # A client whose clock is ahead has ended a fact, and somebody ends it once more.
+        ahead = fact("Ledger", "opens on", "Monday", "The ledger opens on Monday",
+                     invalid_at=(now + timedelta(minutes=2)).isoformat())
+        await store(ahead)
+        r = await client.post(f"/edges/{ahead['id']}/invalidate", json={})
+        assert r.status_code == 200, r.text
+        assert (await snapshot())[ahead["id"]]["invalid_at"] == ahead["invalid_at"], "its end was moved"
+        print("15 OK  a planned end is in the history when it has come, and an end stays where it is")
+
+        one, other = "Hóa đơn điện tử", "Hoá đơn điện tử"
+        await store(fact(one, "has", "a number", "Hóa đơn điện tử có mã số"))
+        await store(fact(other, "has", "a date", "Hoá đơn điện tử có ngày lập"))
+        assert await count("MATCH (n:Entity {group_id: $g}) WHERE n.name IN $n RETURN count(n)",
+                           g=P1, n=[one, other]) == 1, "one invoice in two spellings became two"
+
+        async def delete_ledger() -> None:
+            found = await g.driver.execute_query(
+                "MATCH (n:Entity {group_id: $g, name: 'Ledger'}) RETURN n.uuid AS u", g=P1)
+            assert (await client.delete(f"/entities/{found.records[0]['u']}")).status_code == 200
+
+        emb.meanwhile = delete_ledger
+        kept = fact("Ledger", "is written in", "Go", "The ledger is written in Go")
+        assert await store(kept) == ["stored"]
+        assert (await snapshot()).get(kept["id"], {}).get("source") == "Ledger", (
+            "a fact was called stored that is not there")
+        print("16 OK  one entity for both spellings, and one that is deleted meanwhile is made again")
+
+        # The server was killed when the graph had the message and the ledger did not yet.
+        text, job = "The ledger is archived in S3", str(uuid.uuid4())
+        sent = datetime.fromisoformat(datetime.now(timezone.utc).isoformat())
+        await EpisodicNode(
+            name="Message from admin", group_id=P1, source=EpisodeType.message, content=text,
+            source_description="Added by developer: admin", created_at=now, valid_at=sent,
+            entity_edges=[kept["id"]],
+        ).save(g.driver)
+        with SessionLocal.begin() as db:
+            db.add(DBIngestionJob(id=job, status="running", attempts=2, group_id=P1))
+        before = (await feed())["next_after"]
+
+        async def ingest(message, started_before=True):
+            await ingest_and_auto_process(
+                g, P1, None, message, "chat", "admin", None, sent, job, started_before=started_before)
+
+        await ingest(text)
+        assert load_progress(job) == (1, [kept["id"]]), load_progress(job)
+        assert await count("MATCH (e:Episodic {group_id: $g, content: $c}) RETURN count(e)", g=P1, c=text) == 1
+        assert await count("MATCH (:Saga {name: 'chat', group_id: $g})-[:HAS_EPISODE]->(e:Episodic {content: $c}) "
+                           "RETURN count(e)", g=P1, c=text) == 1
+        assert [c["uuid"] for c in (await feed(before))["changes"]] == [kept["id"]]
+        with SessionLocal.begin() as db:
+            db.query(DBIngestionJob).filter_by(id=job).update({"parts_done": 0})
+        try:
+            await ingest("The ledger is archived in S3, twice")
+            raise SystemExit("another message was taken for the one that is there")
+        except AssertionError as e:
+            assert "the LLM was called" in str(e), e
+        print("17 OK  a message that a killed server had stored is not stored again")
+
+        # A message contradicts what the model has told of an entity in its own words.
+        rows = await g.driver.execute_query(
+            "MATCH (a:Entity)-[e:RELATES_TO {uuid: $u}]->(b:Entity) SET a.summary = 'A ledger, in Golang', "
+            "b.summary = 'What the ledger is made of', e.episodes = ['an earlier message'] RETURN a.uuid AS a", u=kept["id"])
+        await store(fact("Ledger", "is written in", "Rust", "The ledger is written in Rust"))
+
+        async def add_episode(**_kw):
+            await g.driver.execute_query(
+                "MATCH ()-[e:RELATES_TO {uuid: $u}]->() SET e.invalid_at = $t, e.expired_at = $t",
+                u=kept["id"], t=datetime.now(timezone.utc))
+            return SimpleNamespace(
+                episode=SimpleNamespace(uuid="this message"),
+                edges=await g.edges.entity.get_by_uuids([kept["id"]]))
+
+        g.add_episode = add_episode
+        try:
+            await ingest("We moved the ledger to Rust", started_before=False)
+        finally:
+            del g.add_episode
+        told = await count("MATCH (n:Entity {uuid: $u}) RETURN n.summary", u=rows.records[0]["a"])
+        assert told == "The ledger is written in Rust", told
+        print("18 OK  what a message contradicts is told no longer")
     finally:
         await g.driver.execute_query(
             "MATCH (n) WHERE n.group_id STARTS WITH $g OR n.group_id = $h DETACH DELETE n",

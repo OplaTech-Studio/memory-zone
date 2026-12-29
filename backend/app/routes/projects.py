@@ -669,22 +669,27 @@ async def get_changes(
         # than fetching every edge and filtering in Python.
         ended = """
             MATCH (src:Entity)-[e:RELATES_TO]->(tgt:Entity)
-            WHERE e.group_id IN $gids AND e.expired_at IS NOT NULL AND e.expired_at >= $since
+            WHERE e.group_id IN $gids AND (e.expired_at >= $since
+              // Its end was known before it came, and nothing touches a fact when it does.
+              OR e.expired_at IS NULL AND e.invalid_at >= $since AND e.invalid_at <= $now)
             """
+        now = datetime.now(timezone.utc)
         counted = await graphiti.driver.execute_query(
-            ended + "RETURN count(e) AS total", gids=gids, since=since,
+            ended + "RETURN count(e) AS total", gids=gids, since=since, now=now,
         )
         total = counted.records[0]["total"] if counted.records else 0
         res = await graphiti.driver.execute_query(
             ended + """
             RETURN e.uuid AS uuid, e.fact AS fact, e.group_id AS group_id,
                    e.valid_at AS valid_at, e.invalid_at AS invalid_at,
-                   e.expired_at AS expired_at, src.name AS source, tgt.name AS target
-            ORDER BY e.expired_at DESC, e.uuid
+                   coalesce(e.expired_at, e.invalid_at) AS expired_at,
+                   src.name AS source, tgt.name AS target
+            ORDER BY expired_at DESC, e.uuid
             SKIP $offset LIMIT $limit
             """,
             gids=gids,
             since=since,
+            now=now,
             offset=offset,
             limit=limit,
         )

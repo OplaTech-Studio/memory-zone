@@ -104,7 +104,7 @@ def _parts(word: str) -> list[str]:
     return [p for p in re.split(r"[_.]", _CAMEL.sub("_", word).lower()) if p]
 
 
-def _other_spelling(word: str) -> str:
+def other_spelling(word: str) -> str:
     """hoá for hóa and the other way round; both are in use."""
     split = unicodedata.normalize("NFD", word)
     moved = re.sub(r"(o|u)([\u0300\u0301\u0303\u0309\u0323])(a|e|y)$", r"\1\3\2", split)
@@ -138,7 +138,7 @@ def _more_clauses(run: list[str]) -> list[str]:
     out = []
     for word in run:
         low = word.lower()
-        out.append(_other_spelling(low))
+        out.append(other_spelling(low))
         parts = _parts(word)
         if len(parts) > 1:
             # Also inside a longer name: visible_to finds QuerySet.visible_to.
@@ -276,7 +276,7 @@ def _share(words: list[str], text: str) -> float:
     has = {form(p) for w in _words(text) for p in (w, *_parts(w))}
     asked = {w for run in _without_filler(words) for w in run}
     found = sum(
-        form(w) in has or form(_other_spelling(w.lower())) in has
+        form(w) in has or form(other_spelling(w.lower())) in has
         or all(form(p) in has for p in _parts(w))
         for w in asked
     )
