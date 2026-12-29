@@ -185,6 +185,7 @@ export default function Dashboard() {
   const isGraph = activeTab === "graph";
   const loading = data.loading || proj.listState === "loading";
   const failed = data.failed || proj.listState === "failed";
+  const factsNotLoaded = (data.stats?.relationship_count ?? 0) - data.edges.length;
   const showMetricsBar = activeTab === "memories" && !failed;
 
   return (
@@ -298,6 +299,7 @@ export default function Dashboard() {
               entities={data.entities}
               edges={data.edges}
               handleFetchLineage={data.handleFetchLineage}
+              notLoaded={factsNotLoaded}
               loading={loading}
               failed={failed}
             >
@@ -323,7 +325,7 @@ export default function Dashboard() {
                   handleFetchLineage={data.handleFetchLineage}
                   handleDeleteEdge={data.handleDeleteEdge}
                   handleInvalidateEdge={data.handleInvalidateEdge}
-                  notListed={(data.stats?.relationship_count ?? 0) - data.edges.length}
+                  notListed={factsNotLoaded}
                   loading={loading}
                   failed={failed}
                 />

@@ -15,7 +15,7 @@ interface FactLedgerProps {
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
   handleDeleteEdge: (edgeUuid: string) => Promise<void>;
   handleInvalidateEdge: (edgeUuid: string) => Promise<void>;
-  /** Facts the project has beyond the ones that were loaded for this list. */
+  /** Facts the project has beyond the ones that were loaded. */
   notListed?: number;
   loading?: boolean;
   failed?: boolean;
@@ -51,6 +51,8 @@ export function NothingToShow({
   );
 }
 
+const ROWS = 200;
+
 /** Marks a fact that has ended; nothing for one that holds. */
 export function NoLongerTrue({ fact }: { fact: FactEnd }) {
   const ended = endedAt(fact);
@@ -71,6 +73,8 @@ export default function FactLedger({
   const [asking, setAsking] = useState<{ what: "end" | "delete"; fact: MemoryFact } | null>(null);
   const ending = asking?.what === "end";
   const count = filteredEdges.length;
+  // A row is a dozen elements: thousands at once would make every key typed into the filter wait.
+  const [shown, setShown] = useState(ROWS);
 
   const action =
     "inline-flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-muted transition-colors cursor-pointer";
@@ -98,25 +102,28 @@ export default function FactLedger({
               type="search"
               aria-label="Filter facts"
               value={ledgerSearch}
-              onChange={(e) => setLedgerSearch(e.target.value)}
+              onChange={(e) => {
+                setLedgerSearch(e.target.value);
+                setShown(ROWS);
+              }}
               placeholder="Filter by word, entity or label…"
               className="w-full h-8 bg-panel-2 border border-line rounded-lg pl-8 pr-3 text-xs text-ink focus:border-line-strong transition-colors"
             />
           </div>
-          {count > 0 && (
-            <p role="status" className="text-xs text-muted">
-              {count.toLocaleString("en")} {count === 1 ? "fact" : "facts"}
-              {ledgerSearch && " with this"}
-              {notListed > 0 &&
-                `. ${notListed.toLocaleString("en")} more are not in this list, search memory to find them.`}
-            </p>
-          )}
+          <p role="status" className="text-xs text-muted">
+            {count > 0 &&
+              `${count.toLocaleString("en")} ${count === 1 ? "fact" : "facts"}${ledgerSearch ? " with this" : ""}, newest first. `}
+            {notListed > 0 &&
+              (loading
+                ? `Loading ${notListed.toLocaleString("en")} more…`
+                : `${notListed.toLocaleString("en")} more are not in this list. Search memory at the top to find them.`)}
+          </p>
         </div>
       )}
 
       {count > 0 ? (
         <ul className="divide-y divide-line">
-          {filteredEdges.map((fact) => {
+          {filteredEdges.slice(0, shown).map((fact) => {
             const ended = endedAt(fact) !== null;
             return (
               <li
@@ -175,6 +182,17 @@ export default function FactLedger({
               </li>
             );
           })}
+          {count > shown && (
+            <li className="px-5 py-3.5 text-center">
+              <button
+                type="button"
+                onClick={() => setShown(shown + ROWS)}
+                className="btn-second px-3.5 py-1.5 text-xs cursor-pointer"
+              >
+                Show {Math.min(ROWS, count - shown)} more
+              </button>
+            </li>
+          )}
         </ul>
       ) : ledgerSearch ? (
         <div role="status" className="px-5 py-14 text-center text-sm text-muted leading-relaxed">

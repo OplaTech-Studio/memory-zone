@@ -13,6 +13,12 @@ import {
 import { latestRequest } from "@/lib/latestRequest";
 import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
 
+// All facts are loaded, so that the filter finds what is there and the graph is whole: the server
+// gives them in the order of their ids, and a part of them is a random one. Past this many a browser
+// gets slow, and the page says how many are left out.
+const FACTS_PER_REQUEST = 1000;
+const MOST_REQUESTS = 5;
+
 /** A look at the rebuild that takes longer than this counts as unanswered. */
 const LOOK_TIMEOUT_MS = 20_000;
 
@@ -118,6 +124,43 @@ export function useDashboardData(
     return list && list.length;
   }, [projectId, authToken]);
 
+  /** Shows the facts, newest first, and the entities they are about. A project with nothing on screen
+   *  shows the first part at once. False when a part could not be loaded. */
+  const fetchMemories = useCallback(async (signal: AbortSignal) => {
+    const found = new Map<string, MemoryEntity>();
+    const facts: MemoryFact[] = [];
+    const nameOf = (uuid: string) => found.get(uuid)?.name || uuid;
+    let next = "";
+    for (let i = 1; i <= MOST_REQUESTS; i++) {
+      const res = await jwtFetch(
+        `/projects/${projectId}/memories?limit=${FACTS_PER_REQUEST}${next && `&cursor=${encodeURIComponent(next)}`}`,
+        authToken,
+        { signal },
+      );
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (signal.aborted) return true;
+      for (const e of data.entities ?? []) found.set(e.uuid, e);
+      facts.push(...(data.edges ?? []));
+      next = data.next_cursor;
+      const last = !next || i === MOST_REQUESTS;
+      if (i === 1 || last) {
+        const nodes = [...found.values()];
+        const named = facts
+          .map((f) => ({
+            ...f,
+            source_node_name: nameOf(f.source_node_uuid),
+            target_node_name: nameOf(f.target_node_uuid),
+          }))
+          .sort((a, b) => Number(a.created_at < b.created_at) - Number(a.created_at > b.created_at));
+        setEntities((now) => (last || now.length === 0 ? nodes : now));
+        setEdges((now) => (last || now.length === 0 ? named : now));
+      }
+      if (last) break;
+    }
+    return true;
+  }, [projectId, authToken]);
+
   const fetchData = useCallback(async () => {
     // Asked for by something that was started before the project was changed, and took a while.
     if (!authToken || !projectId || open.current !== projectId) return;
@@ -131,45 +174,27 @@ export function useDashboardData(
       setRebuilds((all) => ({ ...all, [projectId]: undefined }));
     }
 
+    const loadStats = async () => {
+      const res = await jwtFetch(`/projects/${projectId}/stats`, authToken, { signal });
+      const body = res.ok ? await res.json() : null;
+      if (signal.aborted) return;
+      setStats(body && body.stats);
+      if (!body) showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
+    };
+    const loadMemories = async () => {
+      if (!(await fetchMemories(signal)) && !signal.aborted) setFailed(true);
+    };
+    const loadEpisodes = async () => {
+      const res = await jwtFetch(`/projects/${projectId}/episodes`, authToken, { signal });
+      const body = res.ok ? await res.json() : null;
+      if (signal.aborted) return;
+      if (!body) return setFailed(true);
+      setEpisodes(body.episodes || []);
+    };
+
     try {
-      const statsRes = await jwtFetch(`/projects/${projectId}/stats`, authToken, { signal });
-      if (statsRes.ok) {
-        const data = await statsRes.json();
-        if (signal.aborted) return;
-        setStats(data.stats);
-      } else {
-        setStats(null);
-        showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
-      }
-
-      const memRes = await jwtFetch(`/projects/${projectId}/memories`, authToken, { signal });
-      if (memRes.ok) {
-        const data = await memRes.json();
-        if (signal.aborted) return;
-        const entitiesList = data.entities || [];
-        const entityMap = new Map(entitiesList.map((e: any) => [e.uuid, e.name]));
-        const mappedEdges = (data.edges || []).map((edge: any) => ({
-          ...edge,
-          source_node_name: entityMap.get(edge.source_node_uuid) || edge.source_node_uuid,
-          target_node_name: entityMap.get(edge.target_node_uuid) || edge.target_node_uuid,
-        }));
-        setEntities(entitiesList);
-        setEdges(mappedEdges);
-      } else {
-        setFailed(true);
-      }
-
-      const epRes = await jwtFetch(`/projects/${projectId}/episodes`, authToken, { signal });
-      if (epRes.ok) {
-        const data = await epRes.json();
-        if (signal.aborted) return;
-        setEpisodes(data.episodes || []);
-      } else {
-        setFailed(true);
-      }
-
-      await fetchSagas(signal);
-      await fetchCommunities();
+      // Together: the facts of a large project take several requests, and the rest need not wait.
+      await Promise.all([loadStats(), loadMemories(), loadEpisodes(), fetchSagas(signal), fetchCommunities()]);
     } catch (err) {
       if (signal.aborted) return;
       setFailed(true);
@@ -178,7 +203,7 @@ export function useDashboardData(
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [projectId, authToken, fetchSagas, fetchCommunities, showNotice, load]);
+  }, [projectId, authToken, fetchMemories, fetchSagas, fetchCommunities, showNotice, load]);
 
   const handleRunSagas = useCallback(async () => {
     setRunningSagas(true);

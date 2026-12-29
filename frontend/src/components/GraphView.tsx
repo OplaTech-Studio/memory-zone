@@ -20,6 +20,8 @@ interface GraphViewProps {
   entities: MemoryEntity[];
   edges: (MemoryFact & FactEnd)[];
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
+  /** Facts the project has beyond the ones that were loaded. */
+  notLoaded?: number;
   loading?: boolean;
   failed?: boolean;
   /** Rendered floating at the bottom-left of the canvas (the KPI chips). */
@@ -153,6 +155,7 @@ export default function GraphView({
   entities,
   edges,
   handleFetchLineage,
+  notLoaded = 0,
   loading,
   failed,
   children,
@@ -315,7 +318,8 @@ export default function GraphView({
     linkLabel: linkLabel as never,
     linkColor: linkColor as never,
     linkWidth: ((l: GLink) => (isLitLink(l) ? 1.6 : 0.6)) as never,
-    linkDirectionalArrowLength: 3.5,
+    // Each arrow is a body of its own in 3D, and there are thousands of them in a big graph.
+    linkDirectionalArrowLength: big && graphMode === "3d" ? 0 : 3.5,
     linkDirectionalArrowRelPos: 1,
     linkDirectionalArrowColor: linkColor as never,
     // Particles only on the links around the focused node: animating every link is the frame
@@ -460,6 +464,14 @@ export default function GraphView({
         <p className="text-[11px] text-muted">
           {data.nodes.length.toLocaleString("en")} entities and {data.links.length.toLocaleString("en")} facts are drawn.
           Click an entity to read its facts, scroll to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
+          {notLoaded > 0 && (
+            <span className="text-amber-400">
+              {" "}
+              {loading
+                ? `Loading ${notLoaded.toLocaleString("en")} more facts…`
+                : `${notLoaded.toLocaleString("en")} more facts are not in this picture. Search memory to find them.`}
+            </span>
+          )}
           {usable.length !== edges.length && (
             <span className="text-amber-400">
               {" "}
@@ -504,7 +516,7 @@ export default function GraphView({
             <h4 className="px-1 text-xs text-muted">
               {selectedFacts.length === 0
                 ? "No facts about it are drawn here."
-                : `${selectedFacts.length} ${selectedFacts.length === 1 ? "fact" : "facts"} about it`}
+                : `${selectedFacts.length} ${selectedFacts.length === 1 ? "fact" : "facts"} about it${notLoaded > 0 ? " in this picture" : ""}`}
             </h4>
             {selectedFacts.map((f) => {
               const outgoing = f.source_node_uuid === selected.id;

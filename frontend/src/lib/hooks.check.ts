@@ -97,7 +97,10 @@ Object.assign(globalThis, {
 
 const ANSWERS: [RegExp, unknown][] = [
   [/\/stats$/, { stats: { entity_count: 1, relationship_count: 1, episode_count: 1 } }],
-  [/\/memories$/, { entities: [{ uuid: "n", name: "N" }], edges: [{ uuid: "e", fact: "f", name: "R", source_node_uuid: "n", target_node_uuid: "n" }] }],
+  // Two pages of facts, the older one first.
+  [/\/projects\/two\/memories\?limit=\d+$/, { entities: [{ uuid: "n", name: "N" }], edges: [{ uuid: "old", fact: "f", name: "R", created_at: "2026-01-01", source_node_uuid: "n", target_node_uuid: "m" }], next_cursor: "old|~" }],
+  [/\/projects\/two\/memories\?.*cursor=old%7C~$/, { entities: [{ uuid: "m", name: "M" }], edges: [{ uuid: "new", fact: "f", name: "R", created_at: "2026-02-01", source_node_uuid: "m", target_node_uuid: "n" }], next_cursor: null }],
+  [/\/memories\?/, { entities: [{ uuid: "n", name: "N" }], edges: [{ uuid: "e", fact: "f", name: "R", source_node_uuid: "n", target_node_uuid: "n" }] }],
   [/\/episodes$/, { episodes: [{ uuid: "ep" }] }],
   [/\/sagas$/, { sagas: [{ name: "s" }] }],
   [/\/communities$/, { communities: [] }],
@@ -154,6 +157,15 @@ const release = async (work: Promise<void>) => {
   open("a");
   await release(work);
   assert.equal(page.now.lineageData, null, "the origin of a fact opens over another project");
+
+  open("two");
+  await page.now.fetchData();
+  assert.deepEqual(
+    page.now.edges.map((f) => [f.uuid, f.source_node_name, f.target_node_name]),
+    [["new", "M", "N"], ["old", "N", "M"]],
+    "facts beyond the first page are missing, or not the newest first",
+  );
+  open("a");
 
   // The last project is deleted, with everything there and once more while it is loaded.
   await page.now.fetchData();
