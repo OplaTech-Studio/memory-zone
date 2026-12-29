@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 MAX_SIGNATURE_CHARS = 160
 MAX_CHUNK_LINES = 70
+MAX_CHUNK_BYTES = 64 * 1024  # also what POST /code/sync takes: a hit returns a chunk whole
 CHUNK_OVERLAP_LINES = 5
 MAX_CALLS_PER_CHUNK = 40
 MAX_IMPORTS_PER_FILE = 80
@@ -866,6 +867,19 @@ def _calls_in_span(
     return out
 
 
+def _byte_pieces(text: str, most: int) -> list[str]:
+    """``text`` in pieces of up to ``most`` bytes, cut between two characters."""
+    data = text.encode("utf-8", "surrogatepass")
+    pieces, start = [], 0
+    while start < len(data):
+        end = start + most
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        pieces.append(data[start:end].decode("utf-8", "surrogatepass"))
+        start = end
+    return pieces
+
+
 def _build_chunks(
     lines: list[str],
     symbols: list[SymbolOutline],
@@ -904,25 +918,31 @@ def _build_chunks(
         cur = start_line
         first_window = True
         while cur <= end_line:
-            win_end = min(end_line, cur + MAX_CHUNK_LINES - 1)
-            body = "\n".join(lines[cur - 1 : win_end])
-            chunks.append(ParsedChunk(
-                chunk_index=len(chunks),
-                symbol_name=sym_name,
-                symbol_kind=sym_kind,
-                start_line=cur,
-                end_line=win_end,
-                content=body,
-                receiver=receiver,
-                signature=signature,
-                calls=_calls_in_span(call_sites, cur, win_end, sym_name),
-                implements=list(implements or []) if first_window else [],
-                interface_methods=list(interface_methods or []) if first_window else [],
-            ))
-            first_window = False
+            win_end, overlap, size = min(end_line, cur + MAX_CHUNK_LINES - 1), CHUNK_OVERLAP_LINES, 0
+            for ln in range(cur, win_end + 1):
+                size += len(lines[ln - 1].encode("utf-8", "surrogatepass")) + 1
+                if size > MAX_CHUNK_BYTES and ln > cur:  # long lines are not worth storing twice
+                    win_end, overlap = ln - 1, 0
+                    break
+            # More than one piece only of a single line that is too long, as in a bundle.
+            for body in _byte_pieces("\n".join(lines[cur - 1 : win_end]), MAX_CHUNK_BYTES):
+                chunks.append(ParsedChunk(
+                    chunk_index=len(chunks),
+                    symbol_name=sym_name,
+                    symbol_kind=sym_kind,
+                    start_line=cur,
+                    end_line=win_end,
+                    content=body,
+                    receiver=receiver,
+                    signature=signature,
+                    calls=_calls_in_span(call_sites, cur, win_end, sym_name),
+                    implements=list(implements or []) if first_window else [],
+                    interface_methods=list(interface_methods or []) if first_window else [],
+                ))
+                first_window = False
             if win_end >= end_line:
                 break
-            cur = max(cur + 1, win_end - CHUNK_OVERLAP_LINES + 1)
+            cur = max(cur + 1, win_end - overlap + 1)
 
     if not top_spans:
         append_windowed(1, total, "", "", "", "")

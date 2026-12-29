@@ -43,8 +43,11 @@ T1, T2 = uuid.uuid4().hex, uuid.uuid4().hex
 class Embedder:
     def __init__(self) -> None:
         self.calls = 0
+        self.down = False
 
     async def create_batch(self, texts):
+        if self.down:
+            raise ConnectionError("embedder is away")
         self.calls += 1
         out = []
         for t in texts:
@@ -110,6 +113,35 @@ async def main() -> None:
         assert {"bm25", "vector"} <= set(hit["channels"]), out
         assert all(h["rel_path"].startswith("internal/auth/") for h in out["hits"]), out
         print("OK  search: bm25 + vector (queryNodes), prefix matches whole segments")
+
+        # A comment asked for without its tone marks, with an index that comes to a database that is
+        # there already, as after an update.
+        t_vi = uuid.uuid4().hex
+        await driver.execute_query(f"DROP INDEX {code_index.FOLDED_INDEX}")
+        vi = _file("queue.go", "// hàng đợi bị kẹt khi hết hạn", "Run")
+        await code_index.sync_files(g, REPO, t_vi, "", [vi], [])
+        emb.down = True
+
+        async def by_words(query: str) -> list[str]:
+            for _ in range(20):
+                out = await code_index.search_code(g, REPO, t_vi, query)
+                if out["hits"]:
+                    break
+                await asyncio.sleep(0.5)
+            return [h["rel_path"] for h in out["hits"]]
+
+        code_index._folded_filled = False
+        assert await by_words("run") == ["queue.go"], "nothing is found while the index is missing"
+        code_index._indexes_ready = False
+        assert await code_index.init_code_indexes(driver)
+        res = await driver.execute_query("SHOW FULLTEXT INDEXES YIELD name WHERE name STARTS WITH 'code_chunk_fts'")
+        assert len(res.records) == 2, "Neo4j took the folded index for the other one"
+        await driver.execute_query("CALL db.awaitIndexes(120)")
+        assert await by_words("hang doi") == await by_words("hàng đợi") == ["queue.go"]
+        assert (await code_index.search_code(g, REPO, t_vi, "hãng"))["hits"] == []
+        emb.down = False
+        await code_index.delete_tree(driver, REPO, t_vi)
+        print("OK  search: a comment is found without its tone marks")
 
         insp = await code_graph.inspect_symbol(g, REPO, T1, "VerifyToken", include_memory=False)
         assert [c["symbol_name"] for c in insp["callers"]] == ["Allow"], insp

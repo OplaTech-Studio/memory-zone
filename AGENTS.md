@@ -106,9 +106,10 @@ frontend/src/
 
 ### Code index
 
-- Reject, per file, any path that is empty, absolute, contains `..`, backslashes or control characters, has leading or trailing spaces, is invalid UTF-8, is longer than 1,024 bytes, or names a secret (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.tfstate*`, `kubeconfig`, `secrets.*`, `.netrc`, ...). Report it in `rejected_paths`; do not fail the rest of the batch and never rewrite a path.
+- Reject, per file, any path that is empty, absolute (also `C:/`), contains `..`, backslashes or control characters, has leading or trailing spaces, is invalid UTF-8, is longer than 1,024 bytes, or names a secret (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.tfstate*`, `kubeconfig`, `secrets.*`, `.netrc`, ...). Report it in `rejected_paths`; do not fail the rest of the batch and never rewrite a path.
 - Before calling the embedder, reuse the vector of any existing `:CodeChunk` with the same `(embedding_model, embedding_dim, content_sha256)`.
 - `POST /code/search` returns `503` only when every channel (BM25 and vector) failed. Clients treat `503` as "fall back to the local index", so an empty `200` must mean "no match".
+- The words of a search go to `code_chunk_fts_folded` when they have no tone marks, and to `code_chunk_fts` when they have some, or when the first one finds nothing or is still being filled. The start creates the folded one and does not wait for it.
 - `root_hash` is SHA-256 over the sorted `rel_path \0 sha256 \n` pairs and must stay byte-identical to the Go client in `kode`.
 - `:CALLS` resolve through the caller file's imports (`code_ast.CallResolver`), never by bare name across packages. A chunk stores its call references (`F`, `pkg.F`, `x.M`, `.M`) and its file anchor the import bindings; kode sends neither, so the server derives them from the chunk text, parsing a chunk alone when kode's redaction broke the whole-file parse.
 - Edges are derived data. When their derivation changes, bump `code_index.GRAPH_VERSION`: each checkout whose `code_trees.graph_version` is older rebuilds its graph from the stored chunks on its next sync that changes a file, or at once through `POST /code/{repo_key}/{tree_id}/relink`. A relink that fails or is cut short leaves `graph_version` at 0, so the next changing sync rebuilds it.
@@ -127,10 +128,10 @@ frontend/src/
 | `POST /code/search` | RRF over BM25 (`code_chunk_fts`, weight 1.0) and vector (`code_chunk_vec` + scoped cosine fallback, weight 1.15), AST structural boost, optional `/v1/rerank` (`RERANKER_MODEL`) |
 | `POST /code/{repo_key}/{tree_id}/relink` | Rebuild one checkout's `:CALLS`/`:IMPLEMENTS` from the chunks already stored (no upload, no embedding) |
 | `DELETE /code/{repo_key}/{tree_id}` | Delete one checkout's chunks and manifest |
-| `DELETE /code/{repo_key}` | Delete every checkout of a repository (also run by `DELETE /projects/{id}`) |
+| `DELETE /code/{repo_key}` | Delete every checkout of a repository (also run by `DELETE /projects/{id}`). Waits for a sync that is under way, which would write it back |
 | `GET /hooks/mz_auto_hook.py` | Download zero-dependency Git & Claude Code auto-hook script (contains no credentials) |
 
-`in_sync: true` requires both a matching `root_hash` and embeddings for the active `(EMBEDDER_MODEL, EMBEDDING_DIM)`. Changing the model marks files for re-sync; changing the dimension recreates `code_chunk_vec`.
+`in_sync: true` requires both a matching `root_hash` and embeddings for the active `(EMBEDDER_MODEL, EMBEDDING_DIM)`. Changing the model marks files for re-sync; changing the dimension recreates `code_chunk_vec`. The dimension is what the embedder answers with, asked for once at the start: `EMBEDDING_DIM` is only the most it may be.
 
 The full OpenAPI schema is at `/openapi.json`, with the session token of `POST /auth/login` as a Bearer header.
 

@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 from types import SimpleNamespace
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
@@ -40,6 +41,7 @@ from app.models.database import (  # noqa: E402
 from app.routes import code as code_routes  # noqa: E402
 from app.eval_benchmark import fake_code_graph_query  # noqa: E402
 from app.services import code_index  # noqa: E402
+from app.services.kb import without_accents  # noqa: E402
 
 REPO = "kode-0123456789abcdef0123456789abcdef"
 OTHER_REPO = "kode-ffffffffffffffffffffffffffffffff"
@@ -62,7 +64,9 @@ class FakeNeo4j:
         self.queries: list[str] = []
         self.delay = delay
         self.vector_dims = 0
-        self.fail: set[str] = set()  # "schema", "fulltext", "vector"
+        self.folded = "ONLINE"
+        self.asked: list[str] = []  # the full-text indexes that were searched
+        self.fail: set[str] = set()  # "schema", "fulltext", "vector", or the name of an index
 
     def _drop_edges_for(self, dead_ids: set[str]) -> None:
         if dead_ids:
@@ -114,6 +118,8 @@ class FakeNeo4j:
             if not self.vector_dims:
                 self.vector_dims = int(re.search(r"`vector.dimensions`: (\d+)", q).group(1))
             return _R([])
+        if q.startswith("SHOW FULLTEXT INDEXES"):
+            return _R([{"state": self.folded}])
         if q.startswith("SHOW INDEXES"):
             opts = {"indexConfig": {"vector.dimensions": self.vector_dims}}
             return _R([{"options": opts}] if self.vector_dims else [])
@@ -177,13 +183,15 @@ class FakeNeo4j:
             ok = self._filter(q, p)
             return _R([{"chunk_index": n["chunk_index"]} for n in self.nodes if ok(n)][:1])
         if "db.index.fulltext.queryNodes" in q:
-            if "fulltext" in self.fail:
+            if "fulltext" in self.fail or p["index"] in self.fail:
                 raise RuntimeError("fulltext down")
+            self.asked.append(p["index"])
+            form = without_accents if p["index"].endswith("_folded") else str
             assert not re.search(r"\b(AND|OR NOT|NOT)\b", p["q"].replace(" OR ", " ")), p["q"]
             tokens = p["q"].split(" OR ")
             scored = []
             for n in self.nodes:
-                hay = f"{n['rel_path']} {n.get('symbol_name', '')} {n['content']}".lower()
+                hay = form(f"{n['rel_path']} {n.get('symbol_name', '')} {n['content']}".lower())
                 s = sum(1.0 for t in tokens if t in hay)
                 if s:
                     scored.append((s, n))
@@ -275,6 +283,7 @@ def _reset(model: str = "embed-v1") -> None:
     code_index._indexes_ready = False
     code_index._vector_dim = 0
     code_index._embed_dim = 0
+    code_index._folded_filled = False
     settings.embedder_model = model
 
 
@@ -325,6 +334,10 @@ def check_path_rules() -> None:
         assert code_index.path_problem(p) is None, (p, code_index.path_problem(p))
     for p in INVALID_PATHS:
         assert code_index.path_problem(p), f"{p!r} must be rejected"
+    # Refused for a new file only: one that an older version took under such a name can be deleted.
+    for p in ("C:/x.py", "d:/repo/file.py", "src/n\x85el.py", "a/b\x9f.py"):
+        assert code_index.upload_problem(p) and not code_index.path_problem(p), repr(p)
+    assert not any(code_index.upload_problem(p) for p in VALID_PATHS + ["src/C:/x.py", "c:x.py", "a\xa0b.py"])
     print("OK  path validation table (reject, never rewrite)")
 
 
@@ -469,6 +482,132 @@ def check_embedding_failure_and_model_change() -> None:
     hits = asyncio.run(code_index.search_code(g, REPO, T1, "func token"))
     assert "vector" in hits["hits"][0]["channels"], hits
     print("OK  embedding failure/timeout and model or dimension change report not in sync")
+
+
+def check_vector_size_after_a_restart() -> None:
+    """EMBEDDING_DIM was changed and the server started again: the first diff says so. A start
+    without such a change never does, also not when a model answers with fewer numbers than set."""
+    _reset()
+    driver, emb = FakeNeo4j(), FakeEmbedder(dim=2)
+    g = _graphiti(driver, emb)
+    f = _file("a.go", "func A token")
+    _sync(g, [f])
+
+    def start_again(dim: int) -> None:
+        emb.dim = dim
+        code_index._indexes_ready, code_index._vector_dim, code_index._embed_dim = False, 0, 0
+        asyncio.run(code_index.init_code_indexes(driver))
+        asyncio.run(code_index.ask_vector_size(g))
+
+    start_again(2)
+    assert _diff(g, [f])["missing_or_changed"] == [] and _sync(g, [], root=_root(f))["in_sync"] is True
+    emb.broken = True
+    start_again(2)
+    assert _diff(g, [f])["missing_or_changed"] == [], "an embedder that is away made the code stale"
+    emb.broken = False
+    start_again(3)
+    assert _diff(g, [f])["missing_or_changed"] == ["a.go"]
+    res = _sync(g, [], root=_root(f))
+    assert res["in_sync"] is False and res["pending_embeddings"] == 1, res
+    assert _sync(g, [f])["in_sync"] is True and driver.vector_dims == 3
+    hits = asyncio.run(code_index.search_code(g, REPO, T1, "func token"))["hits"]
+    assert "vector" in hits[0]["channels"], hits
+    start_again(3)
+    assert _diff(g, [f])["missing_or_changed"] == []
+    print("OK  another vector size is seen at the next start, and only another one")
+
+
+def check_search_without_tone_marks() -> None:
+    _reset(model="")
+    driver = FakeNeo4j()
+    g = SimpleNamespace(driver=driver, embedder=None)
+    _sync(g, [_file("queue.go", "// hàng đợi bị kẹt khi hết hạn"), _file("bao.go", "// bảo mật")])
+
+    def found(query: str) -> list[str]:
+        return [h["rel_path"] for h in asyncio.run(code_index.search_code(g, REPO, T1, query))["hits"]]
+
+    # Neo4j fills the new index of a database that is there already. The old one answers meanwhile.
+    driver.folded = "POPULATING"
+    assert found("queue") == ["queue.go"] and found("hang doi") == []
+    assert set(driver.asked) == {code_index.FULLTEXT_INDEX}, "Neo4j lets that search wait until it is filled"
+    driver.folded = "ONLINE"
+    assert found("hang doi") == found("hàng đợi") == ["queue.go"]
+    assert found(unicodedata.normalize("NFD", "hàng đợi")) == ["queue.go"], "typed on a Mac"
+    assert found("bao mat") == ["bao.go"] and found("báo") == [], "who types the marks means them"
+    driver.fail = {code_index.FOLDED_INDEX}
+    assert found("queue") == ["queue.go"] and found("hang doi") == []
+    driver.fail = {"fulltext"}
+    try:
+        found("queue")
+        raise AssertionError("no index answered, and it was told as no match")
+    except code_index.SearchUnavailable:
+        pass
+    assert not any("awaitIndex" in q for q in driver.queries), "the start waits for the index"
+    print("OK  a comment in Vietnamese is found without its tone marks")
+
+
+def check_chunk_size() -> None:
+    """A file in one long line, as bundlers write it, becomes chunks that /code/sync would take."""
+    _reset(model="")
+    driver = FakeNeo4j()
+    g = SimpleNamespace(driver=driver, embedder=None)
+    one_line = "var a='" + "đ" * 90_000 + "';"
+    long_lines = "\n".join(f"var l{n}='{'x' * 30_000}';" for n in range(5))
+    short = "\n".join(f"line {n}" for n in range(200))
+    res = asyncio.run(code_index.index_raw_files(g, REPO, T1, [
+        {"rel_path": "one.js", "content": one_line}, {"rel_path": "long.txt", "content": long_lines},
+        {"rel_path": "short.txt", "content": short},
+    ]))
+    assert res["in_sync"] and not res["rejected_paths"], res
+    chunks = {p: sorted((n for n in driver.chunks() if n["rel_path"] == p), key=lambda n: n["chunk_index"])
+              for p in ("one.js", "long.txt", "short.txt")}
+    assert max(len(n["content"].encode()) for n in driver.chunks()) <= 64 * 1024
+    assert "".join(n["content"] for n in chunks["one.js"]) == one_line, "something was lost at a cut"
+    assert "\n".join(n["content"] for n in chunks["long.txt"]) == long_lines
+    assert [(n["start_line"], n["end_line"]) for n in chunks["long.txt"]] == [(1, 2), (3, 4), (5, 5)]
+    assert [(n["start_line"], n["end_line"]) for n in chunks["short.txt"]] == [(1, 70), (66, 135), (131, 200)]
+    print("OK  no chunk is larger than what /code/sync takes")
+
+
+def check_two_at_once() -> None:
+    """Another sync, or a delete, while the first one waits for the embedder."""
+    from app.models.database import DBProject
+
+    _reset()
+    driver, emb = FakeNeo4j(), FakeEmbedder()
+    g = _graphiti(driver, emb)
+    b = _file("b.go", "func B")
+
+    async def index(name: str, **kw) -> dict:
+        return await code_index.index_raw_files(g, REPO, T1, [{"rel_path": name, "content": f"// {name}"}], **kw)
+
+    async def race() -> list[dict]:
+        await index("warm.go")
+        emb.delay = 0.1
+        first = asyncio.create_task(index("a.go"))
+        await asyncio.sleep(0)  # it has asked for the checkout, and parses
+        return await asyncio.gather(first, code_index.sync_files(g, REPO, T1, "", [b], []))
+
+    first, _ = asyncio.run(race())
+    assert first["in_sync"] is True, "the answer compares what is there with what was there before"
+    assert asyncio.run(index("only.go", replace_all=True))["indexed_files"] == 1
+
+    # The checkout of a repository that was never synced before, and is deleted meanwhile.
+    async def deleted() -> dict:
+        sync = asyncio.create_task(code_index.sync_files(g, OTHER_REPO, T1, _root(b), [b], []))
+        while not code_index._locks:
+            await asyncio.sleep(0)
+        gone = await code_index.delete_repo(driver, OTHER_REPO)
+        assert sync.done(), "the sync goes on after the delete was answered"
+        return gone
+
+    assert asyncio.run(deleted()) == {"deleted_chunks": 1, "deleted_files": 1}
+    assert not driver.chunks(repo_key=OTHER_REPO)
+    with SessionLocal() as s:
+        assert s.query(DBCodeTree).filter_by(repo_key=OTHER_REPO).count() == 0
+        assert s.query(DBProject).filter_by(id=OTHER_REPO).count() == 1, "that one goes with the project"
+    assert not code_index._locks
+    print("OK  a sync under way is counted by the one beside it, and does not outlive a delete")
 
 
 def check_no_embedder_and_self_heal() -> None:
@@ -846,6 +985,10 @@ def main() -> None:
     check_sync_reuse_and_isolation()
     check_rejected_and_server_hash()
     check_embedding_failure_and_model_change()
+    check_vector_size_after_a_restart()
+    check_search_without_tone_marks()
+    check_chunk_size()
+    check_two_at_once()
     check_no_embedder_and_self_heal()
     check_search_failures_and_lucene()
     check_concurrency()

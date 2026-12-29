@@ -398,11 +398,10 @@ async def inspect_symbol(
         if p.endswith(".go") and posixpath.dirname(p)
     }
     if go_dirs:
-        manifest = await asyncio.to_thread(code_index.list_files, repo_key, tree_id, "", 2000, 0)
-        for f in manifest.get("files") or []:
-            fp = f["rel_path"]
-            if fp.endswith(".go") and not fp.endswith("_test.go") and posixpath.dirname(fp) in go_dirs:
-                lookup_paths.add(fp)
+        lookup_paths |= {
+            p for p in await asyncio.to_thread(code_index.paths_in, repo_key, tree_id, go_dirs)
+            if p.endswith(".go") and not p.endswith("_test.go")
+        }
 
     callers_res = await driver.execute_query(
         _CALLERS_CYPHER,
@@ -635,7 +634,7 @@ async def _build_checkout_graph(
             edge_limit=bounded * 3,
         )
         nodes_by_id: dict[str, dict[str, Any]] = {}
-        raw_links: list[dict[str, Any]] = []
+        links_by_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
         for r in edge_res.records:
             for side in ("src", "dst"):
                 nid = r[f"{side}_id"]
@@ -654,13 +653,17 @@ async def _build_checkout_graph(
                     }
             if r["src_id"] in nodes_by_id and r["dst_id"] in nodes_by_id:
                 is_impl = (r.get("rel_type") or "").upper() == "IMPLEMENTS"
-                raw_links.append({
+                kind = "implements" if is_impl else "calls"
+                # A call written in two ways, u.Helper() and v.Helper(), is one link that counts
+                # twice, as between files below.
+                link = links_by_pair.setdefault((r["src_id"], r["dst_id"], kind), {
                     "source": r["src_id"],
                     "target": r["dst_id"],
-                    "kind": "implements" if is_impl else "calls",
+                    "kind": kind,
                     "label": r.get("symbol") or ("IMPLEMENTS" if is_impl else "CALLS"),
-                    "weight": 1,
+                    "weight": 0,
                 })
+                link["weight"] += 1
 
         if len(nodes_by_id) < bounded:
             extra_res = await driver.execute_query(
@@ -683,14 +686,14 @@ async def _build_checkout_graph(
                         "start_line": int(r.get("start_line") or 1),
                     }
 
-        nodes = list(nodes_by_id.values())
+        nodes, symbol_links = list(nodes_by_id.values()), list(links_by_pair.values())
         return {
             "repo_key": repo_key,
             "tree_id": tree_id,
             "mode": "symbols",
             "nodes": nodes,
-            "links": raw_links,
-            "counts": {"node_count": len(nodes), "edge_count": len(raw_links)},
+            "links": symbol_links,
+            "counts": {"node_count": len(nodes), "edge_count": len(symbol_links)},
         }
 
     # Default mode == "files"

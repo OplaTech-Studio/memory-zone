@@ -39,7 +39,7 @@ from app.routes import (  # noqa: E402
     work,
 )
 from app.groups import backfill_groups  # noqa: E402
-from app.services.code_index import init_code_indexes  # noqa: E402
+from app.services.code_index import ask_vector_size, init_code_indexes  # noqa: E402
 from app.services.graphiti_service import flush_token_usage, init_graphiti  # noqa: E402
 from app.worker import start_workers, stop_workers  # noqa: E402
 
@@ -97,6 +97,7 @@ async def lifespan(app: FastAPI):
     graphiti = await init_graphiti()
     app.state.graphiti = graphiti
     await init_code_indexes(graphiti.driver)
+    await ask_vector_size(graphiti)
     try:
         await backfill_groups(graphiti)
     except Exception:

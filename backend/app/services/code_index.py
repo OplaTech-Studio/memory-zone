@@ -27,6 +27,7 @@ import logging
 import posixpath
 import re
 import time
+import unicodedata
 from collections.abc import Iterator
 from typing import Any
 
@@ -38,6 +39,7 @@ from app.models.database import (
     DBCodeFile, DBCodeTree, DBProject, DBSchemaMark, SessionLocal, utcnow,
 )
 from app.services import code_ast, reranker
+from app.services.kb import without_accents
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,7 @@ DELETE_BATCH = 5000
 
 VECTOR_INDEX = "code_chunk_vec"
 FULLTEXT_INDEX = "code_chunk_fts"
+FOLDED_INDEX = "code_chunk_fts_folded"
 _LEGACY_MARK = "code_chunks_tree_id"
 
 # Lower-cased base names never accepted into the index. kode's own list is a superset, so a
@@ -91,6 +94,12 @@ _SCHEMA = (
     "CREATE INDEX code_chunk_sha IF NOT EXISTS FOR (c:CodeChunk) ON (c.content_sha256)",
     f"CREATE FULLTEXT INDEX {FULLTEXT_INDEX} IF NOT EXISTS "
     "FOR (c:CodeChunk) ON EACH [c.rel_path, c.symbol_name, c.content]",
+    # For a comment in Vietnamese that is asked for without its tone marks. The properties stand
+    # in another order: over the same ones Neo4j takes it for the index above and makes none. It
+    # fills an existing database in the background; nobody waits for it, see search_code.
+    f"CREATE FULLTEXT INDEX {FOLDED_INDEX} IF NOT EXISTS "
+    "FOR (c:CodeChunk) ON EACH [c.content, c.symbol_name, c.rel_path] "
+    "OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-folding'}}",
     # Indexes of the first version that no query uses any more.
     "DROP INDEX code_chunk_repo_path IF EXISTS",
     "DROP INDEX code_chunk_model_sha IF EXISTS",
@@ -275,8 +284,8 @@ DETACH DELETE c
 RETURN count(*) AS n
 """
 
-_FULLTEXT_CYPHER = f"""
-CALL db.index.fulltext.queryNodes('{FULLTEXT_INDEX}', $q) YIELD node AS c, score
+_FULLTEXT_CYPHER = """
+CALL db.index.fulltext.queryNodes($index, $q) YIELD node AS c, score
 WHERE c.repo_key = $repo_key AND c.tree_id = $tree_id
   AND ($prefix = '' OR c.rel_path = $prefix OR c.rel_path STARTS WITH $prefix + '/')
 RETURN c.rel_path AS rel_path, c.chunk_index AS chunk_index,
@@ -327,10 +336,11 @@ class SearchUnavailable(Exception):
 
 # ── Process state ─────────────────────────────────────────────────────────────────────────
 # Single process by design (see README). _vector_dim is the dimension code_chunk_vec was created
-# with; _embed_dim the dimension the embedder last returned (0 = not seen yet).
+# with; _embed_dim the dimension the embedder last returned (0 = not seen yet), see ask_vector_size.
 _indexes_ready = False
 _vector_dim = 0
 _embed_dim = 0
+_folded_filled = False
 _locks: dict[tuple[str, str], list] = {}
 
 
@@ -385,8 +395,15 @@ def is_secret_path(rel_path: str) -> bool:
 
 
 def upload_problem(rel_path: str) -> str | None:
-    """path_problem plus the secret-name rule: why a file may not be indexed."""
-    return path_problem(rel_path) or ("secret file name" if is_secret_path(rel_path) else None)
+    """path_problem plus what only a new file is refused for: why a file may not be indexed. One
+    that was indexed under such a name before can still be deleted, or it would stay for ever."""
+    if problem := path_problem(rel_path):
+        return problem
+    if re.match(r"[A-Za-z]:/", rel_path):  # C:/x, on Windows
+        return "absolute path"
+    if any("\x80" <= ch <= "\x9f" for ch in rel_path):
+        return "control character in path"
+    return "secret file name" if is_secret_path(rel_path) else None
 
 
 def compute_root_hash(files: dict[str, str]) -> str:
@@ -448,6 +465,37 @@ async def init_code_indexes(driver: Any) -> bool:
         return False
     _indexes_ready = True
     return True
+
+
+async def _can_ask_folded(driver: Any) -> bool:
+    """Whether Neo4j has filled the folded index. It lets a search in one that it is still filling
+    wait for up to 30 seconds, which in an existing database would be every search for a while."""
+    global _folded_filled
+    if not _folded_filled:
+        try:
+            res = await driver.execute_query(
+                f"SHOW FULLTEXT INDEXES YIELD name, state WHERE name = '{FOLDED_INDEX}' RETURN state")
+            _folded_filled = any(r["state"] == "ONLINE" for r in res.records)
+        except Exception as e:
+            logger.warning("The state of %s is not known: %s: %s", FOLDED_INDEX, type(e).__name__, e)
+    return _folded_filled
+
+
+async def ask_vector_size(graphiti: Any) -> None:
+    """Learn at the start how many numbers the embedder answers with now. The index only knows how
+    many they were: after EMBEDDING_DIM was changed, every checkout went on reporting in sync. The
+    setting does not know it either, as many models answer with fewer, and going by it would have
+    kode send all its code again after each start. An embedder that is away tells with its first
+    vector."""
+    global _embed_dim
+    if not _spec(graphiti)[0]:
+        return
+    try:
+        vecs = await asyncio.wait_for(
+            graphiti.embedder.create_batch(["ready?"]), timeout=QUESTION_EMBED_SECONDS)
+        _embed_dim = len(vecs[0]) or _embed_dim
+    except Exception as e:
+        logger.warning("The embedder did not say how long its vectors are: %s: %s", type(e).__name__, e)
 
 
 async def _ensure_vector_index(driver: Any, dim: int) -> None:
@@ -768,9 +816,11 @@ async def sync_files(
     client_root_hash: str,
     upserts: list[dict[str, Any]],
     deleted_paths: list[str],
+    have_lock: bool = False,
 ) -> dict[str, Any]:
     """Apply file upserts and deletions for one checkout. Invalid and secret paths are skipped
-    and reported in ``rejected_paths``; they never fail the batch."""
+    and reported in ``rejected_paths``; they never fail the batch. ``have_lock``: the caller holds
+    the lock of the checkout already."""
     driver = graphiti.driver
     rejected: list[dict[str, str]] = []
     files: dict[str, dict[str, Any]] = {}
@@ -788,7 +838,7 @@ async def sync_files(
             deletes.append(p)
 
     t_start = time.perf_counter()
-    async with _pair_lock(repo_key, tree_id):
+    async with contextlib.nullcontext() if have_lock else _pair_lock(repo_key, tree_id):
         t_locked = time.perf_counter()
         await init_code_indexes(driver)
         spec = _spec(graphiti)
@@ -970,7 +1020,7 @@ async def diff_manifest(
 def _lucene_query(query: str) -> str:
     """Word tokens joined with OR. ``\\w`` excludes every Lucene operator character, and
     lower-casing keeps AND/OR/NOT typed by the user from turning into operators."""
-    words = list(dict.fromkeys(re.findall(r"\w+", query.lower())))
+    words = list(dict.fromkeys(re.findall(r"\w+", unicodedata.normalize("NFC", query.lower()))))
     # A single letter says nothing beside a word, but it is all there is in a search for "x".
     tokens = [t for t in words if len(t) >= 2] or words
     return " OR ".join(tokens[:12])
@@ -1010,15 +1060,28 @@ async def search_code(
     lucene_q = _lucene_query(clean_query)
     if lucene_q:
         attempted += 1
-        try:
-            res = await driver.execute_query(
-                _FULLTEXT_CYPHER, q=lucene_q, repo_key=repo_key, tree_id=tree_id,
-                prefix=prefix, limit=candidates,
-            )
-            channels.append(("bm25", 1.0, [dict(r) for r in res.records]))
-        except Exception:
+        # Who types without tone marks means either; who types them does not mean "bao" for "bảo".
+        # The other index stands in while Neo4j still fills the folded one, and knows the English
+        # words that this one leaves out ("if", "for").
+        marked = without_accents(lucene_q) != lucene_q
+        folded = not marked and await _can_ask_folded(driver)
+        found = None
+        for index in (FOLDED_INDEX, FULLTEXT_INDEX) if folded else (FULLTEXT_INDEX,):
+            try:
+                res = await driver.execute_query(
+                    _FULLTEXT_CYPHER, index=index, q=lucene_q, repo_key=repo_key, tree_id=tree_id,
+                    prefix=prefix, limit=candidates,
+                )
+            except Exception as e:
+                logger.warning("Code full-text search in %s failed: %s: %s", index, type(e).__name__, e)
+                continue
+            found = [dict(r) for r in res.records]
+            if found:
+                break
+        if found is None:
             failed += 1
-            logger.warning("Code full-text search failed", exc_info=True)
+        else:
+            channels.append(("bm25", 1.0, found))
     if model:
         attempted += 1
         try:
@@ -1101,9 +1164,14 @@ async def delete_tree(driver: Any, repo_key: str, tree_id: str) -> dict[str, int
 
 async def delete_repo(driver: Any, repo_key: str) -> dict[str, int]:
     """Delete every checkout of a repo: known trees under their own lock, then a sweep for
-    chunks or rows no summary row names (a sync interrupted between Neo4j and SQLite)."""
+    chunks or rows no summary row names (a sync interrupted between Neo4j and SQLite).
+
+    A checkout whose first sync is under way has no summary row yet. Its lock is known, and waiting
+    for it too is what keeps that sync from writing the index, and the project, back afterwards."""
     totals = {"deleted_chunks": 0, "deleted_files": 0}
-    for tree_id in await asyncio.to_thread(_tree_ids, repo_key):
+    known = await asyncio.to_thread(_tree_ids, repo_key)
+    under_way = [tree for repo, tree in _locks if repo == repo_key]
+    for tree_id in dict.fromkeys([*known, *under_way]):
         for k, v in (await delete_tree(driver, repo_key, tree_id)).items():
             totals[k] += v
     totals["deleted_chunks"] += await _delete_loop(driver, _DELETE_REPO_CYPHER, repo_key=repo_key)
@@ -1244,6 +1312,20 @@ def list_files(
             for f in rows
         ],
     }
+
+
+def paths_in(repo_key: str, tree_id: str, folders: set[str]) -> list[str]:
+    """Every indexed file that is directly in one of ``folders``, however many the checkout has."""
+    found: list[str] = []
+    with SessionLocal() as db:
+        for folder in folders:
+            # "0" comes behind "/": a range that the primary key answers.
+            below = db.scalars(select(DBCodeFile.rel_path).where(
+                _pair(repo_key, tree_id),
+                DBCodeFile.rel_path > f"{folder}/", DBCodeFile.rel_path < f"{folder}0",
+            ))
+            found += [p for p in below if posixpath.dirname(p) == folder]
+    return found
 
 
 MAX_RAW_FILE_BYTES = 512 * 1024
@@ -1524,30 +1606,35 @@ async def index_raw_files(
     deleted_paths: list[str] | None = None,
     replace_all: bool = False,
 ) -> dict[str, Any]:
-    """Server-side AST chunking + indexing for callers without ``kode`` CLI (Web UI, scripts)."""
-    upserts, batch_shas, pre_rejected = await asyncio.to_thread(_prepare_raw_files, files)
-    existing = await asyncio.to_thread(_load_manifest, repo_key, tree_id)
-    existing_shas = {rel: row[0] for rel, row in existing.items()}
+    """Server-side AST chunking + indexing for callers without ``kode`` CLI (Web UI, scripts).
 
-    explicit_deletes = list(deleted_paths or [])
-    if replace_all:
-        for rel in existing_shas:
-            if rel not in batch_shas:
-                explicit_deletes.append(rel)
-        merged_shas = dict(batch_shas)
-    else:
-        merged_shas = {**existing_shas, **batch_shas}
-        for p in explicit_deletes:
-            merged_shas.pop(p, None)
+    All of it under the lock of the checkout: a sync that got in between would be missing from what
+    the answer calls in sync, and ``replace_all`` would leave its files there."""
+    async with _pair_lock(repo_key, tree_id):
+        upserts, batch_shas, pre_rejected = await asyncio.to_thread(_prepare_raw_files, files)
+        existing = await asyncio.to_thread(_load_manifest, repo_key, tree_id)
+        existing_shas = {rel: row[0] for rel, row in existing.items()}
 
-    result = await sync_files(
-        graphiti=graphiti,
-        repo_key=repo_key,
-        tree_id=tree_id,
-        client_root_hash=compute_root_hash(merged_shas),
-        upserts=upserts,
-        deleted_paths=explicit_deletes,
-    )
+        explicit_deletes = list(deleted_paths or [])
+        if replace_all:
+            for rel in existing_shas:
+                if rel not in batch_shas:
+                    explicit_deletes.append(rel)
+            merged_shas = dict(batch_shas)
+        else:
+            merged_shas = {**existing_shas, **batch_shas}
+            for p in explicit_deletes:
+                merged_shas.pop(p, None)
+
+        result = await sync_files(
+            graphiti=graphiti,
+            repo_key=repo_key,
+            tree_id=tree_id,
+            client_root_hash=compute_root_hash(merged_shas),
+            upserts=upserts,
+            deleted_paths=explicit_deletes,
+            have_lock=True,
+        )
     if pre_rejected:
         result["rejected_paths"] = [*pre_rejected, *result["rejected_paths"]]
     return result

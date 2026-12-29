@@ -18,12 +18,11 @@ from app.auth import verify_caller
 from app.dependencies import get_graphiti
 from app.groups import scope_error
 from app.models.database import DBUser
-from app.services import code_graph, code_index
+from app.services import code_ast, code_graph, code_index
 
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
-MAX_CHUNK_CONTENT_BYTES = 64 * 1024
 TREE_ID_PATTERN = r"^[a-f0-9]{32}$"
 
 
@@ -76,8 +75,8 @@ class CodeChunkPayload(BaseModel):
     @classmethod
     def _content_size(cls, v: str) -> str:
         v = _whole_letters(v)
-        if len(v.encode("utf-8")) > MAX_CHUNK_CONTENT_BYTES:
-            raise ValueError(f"chunk content over {MAX_CHUNK_CONTENT_BYTES} bytes")
+        if len(v.encode("utf-8")) > code_ast.MAX_CHUNK_BYTES:
+            raise ValueError(f"chunk content over {code_ast.MAX_CHUNK_BYTES} bytes")
         return v
 
 

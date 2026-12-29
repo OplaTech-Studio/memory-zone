@@ -670,6 +670,36 @@ MULTI_BATCH = [
 ]
 
 
+def check_links_and_siblings() -> None:
+    """One link for each pair of symbols, and a Go package whole in a checkout of any size."""
+    from app.models.database import DBCodeFile, SessionLocal
+
+    driver, T1 = GraphAwareFakeNeo4j(), "e" * 32
+    g = SimpleNamespace(driver=driver, embedder=None)
+    asyncio.run(code_index.index_raw_files(g, REPO, T1, [
+        {"rel_path": "go.mod", "content": "module acme/kode\n"},
+        # The import leads to the first file of the package, and Run is in the second one.
+        {"rel_path": "internal/pkg/a.go", "content": "package pkg\n\ntype Client struct{}\n"},
+        {"rel_path": "internal/pkg/b.go",
+         "content": "package pkg\n\nfunc (c *Client) Helper() int { return 1 }\n\nfunc Run() int { return 2 }\n"},
+        {"rel_path": "app/main.go", "content": (
+            'package main\n\nimport "acme/kode/internal/pkg"\n\n'
+            "func Start(u *pkg.Client, v *pkg.Client) int { return u.Helper() + v.Helper() + pkg.Run() }\n")},
+    ]))
+    with SessionLocal.begin() as s:
+        s.add_all(DBCodeFile(repo_key=REPO, tree_id=T1, rel_path=f"aaa/f{n:04}.go", sha256="0")
+                  for n in range(2100))
+    graph = asyncio.run(code_graph.get_checkout_graph(driver, REPO, T1, "symbols"))
+    pairs = [(x["source"], x["target"], x["kind"]) for x in graph["links"]]
+    assert len(pairs) == len(set(pairs)) == graph["counts"]["edge_count"], pairs
+    assert sorted(x["weight"] for x in graph["links"]) == [1, 2], graph["links"]
+    seen = asyncio.run(code_graph.inspect_symbol(g, REPO, T1, "Run", include_memory=False))
+    assert seen["imported_by"] == ["app/main.go"], seen["imported_by"]
+    assert sorted(code_index.paths_in(REPO, T1, {"internal/pkg", "internal"})) == [
+        "internal/pkg/a.go", "internal/pkg/b.go"]
+    print("OK  a call written twice is one link of weight 2; 2,000 files hide no importer")
+
+
 def graph_edges(edges) -> set[tuple[str, str, str, str]]:
     """(src, type, symbol, dst) with the repo_key/tree_id prefix stripped from chunk ids."""
     strip = lambda cid: cid.split("/", 2)[2]  # noqa: E731
@@ -776,6 +806,7 @@ def check_concurrent_graph_requests_share_one_run() -> None:
 def main() -> None:
     check_ast_languages()
     check_incremental_graph_and_isolation()
+    check_links_and_siblings()
     check_multi_batch_edges_match_single_batch()
     check_concurrent_graph_requests_share_one_run()
     print("test_code_graph: OK")
