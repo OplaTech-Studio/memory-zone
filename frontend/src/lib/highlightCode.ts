@@ -134,15 +134,9 @@ function lineCommentPrefix(lang: LangFamily): string {
   }
 }
 
-function isIdentStart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
-}
-
-function isIdentPart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return isIdentStart(ch) || (c >= 48 && c <= 57);
-}
+// A name may have the letters of every language, each with accents of its own.
+const IDENT = /[\p{ID_Start}_]\p{ID_Continue}*/uy;
+const IDENT_PART = /\p{ID_Continue}/u;
 
 function isDigit(ch: string): boolean {
   const c = ch.charCodeAt(0);
@@ -213,10 +207,10 @@ export function tokenizeCodeLine(line: string, pathOrLang: string): HighlightTok
     }
 
     // Identifiers, keywords, types, and function calls
-    if (isIdentStart(ch)) {
-      let j = i + 1;
-      while (j < line.length && isIdentPart(line[j])) j += 1;
-      const word = line.slice(i, j);
+    IDENT.lastIndex = i;
+    const word = IDENT.exec(line)?.[0];
+    if (word) {
+      const j = i + word.length;
       const lookup = lang === "sql" ? word.toLowerCase() : word;
 
       if (kws?.has(lookup)) {
@@ -229,10 +223,8 @@ export function tokenizeCodeLine(line: string, pathOrLang: string): HighlightTok
         pushToken(out, "call", word);
       } else if (
         (lang === "go" || lang === "js" || lang === "py" || lang === "rust") &&
-        word.length > 1 &&
-        word[0] >= "A" &&
-        word[0] <= "Z" &&
-        /[a-z]/.test(word)
+        /^\p{Lu}/u.test(word) &&
+        /\p{Ll}/u.test(word)
       ) {
         pushToken(out, "type", word);
       } else {
@@ -243,7 +235,7 @@ export function tokenizeCodeLine(line: string, pathOrLang: string): HighlightTok
     }
 
     // Numbers
-    if (isDigit(ch) && (i === 0 || !isIdentPart(line[i - 1]))) {
+    if (isDigit(ch) && (i === 0 || !IDENT_PART.test(line[i - 1]))) {
       let j = i + 1;
       while (j < line.length && /[0-9a-fA-FxXoObB._]/.test(line[j])) j += 1;
       pushToken(out, "number", line.slice(i, j));

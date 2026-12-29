@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef } from "react";
 import { Check, Copy, RefreshCw, Search, X } from "lucide-react";
 
 import { NoLongerTrue } from "@/components/FactLedger";
+import { useCopied } from "@/hooks/useCopied";
 import type { ContextBudget } from "@/hooks/useSearch";
 import { endedAt, type FactEnd } from "@/lib/factDates";
 
@@ -100,7 +101,7 @@ export default function SearchOverlay({
   handleFetchLineage,
 }: SearchOverlayProps) {
   const form = useRef<HTMLFormElement>(null);
-  const [copied, setCopied] = useState<"" | "yes" | "failed">("");
+  const [copied, copy] = useCopied(contextBlock);
 
   // Another kind of result needs another search; the form is not there while the panel is closed.
   useEffect(() => {
@@ -124,16 +125,6 @@ export default function SearchOverlay({
   const found =
     facts.length +
     (others ? others.nodes.length + others.episodes.length + others.communities.length : 0);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(contextBlock);
-      setCopied("yes");
-      setTimeout(() => setCopied(""), 2000);
-    } catch {
-      setCopied("failed"); // a browser may refuse, for example while another window has the focus
-    }
-  };
 
   return (
     <aside

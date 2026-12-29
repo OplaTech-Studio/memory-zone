@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useCopied } from "@/hooks/useCopied";
 import { API_BASE, mcpUrl as getMcpUrl } from "@/lib/api";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 
@@ -15,7 +16,6 @@ interface McpGuideProps {
 
 export default function McpGuide({ dashboardApiKey, projectId }: McpGuideProps) {
   const [activeClient, setActiveClient] = useState<ClientKey>("kode");
-  const [copyState, setCopyState] = useState<"copied" | "failed" | null>(null);
   // The page forgets a new key when its window closes, which is when the setup gets copied.
   const [newKey, setNewKey] = useState("");
   if (dashboardApiKey && dashboardApiKey !== newKey) setNewKey(dashboardApiKey);
@@ -148,16 +148,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
 
   const active = configs[activeClient];
   const needsProject = activeClient !== "kode";
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(active.code);
-      setCopyState("copied");
-      setTimeout(() => setCopyState(null), 2000);
-    } catch {
-      setCopyState("failed"); // browsers offer no clipboard to a page served over plain http
-    }
-  };
+  const [copied, copy] = useCopied(active.code);
 
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
@@ -173,10 +164,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
               key={key}
               type="button"
               aria-pressed={activeClient === key}
-              onClick={() => {
-                setActiveClient(key);
-                setCopyState(null);
-              }}
+              onClick={() => setActiveClient(key)}
               className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                 activeClient === key
                   ? "bg-ink border-ink text-canvas"
@@ -209,10 +197,10 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
             <span className="text-[11px] text-muted break-words min-w-0">{active.place}</span>
             <button
               type="button"
-              onClick={handleCopy}
+              onClick={copy}
               className="btn-second px-2.5 py-1 text-xs shrink-0 cursor-pointer"
             >
-              {copyState === "copied" ? "Copied" : "Copy"}
+              {copied === "yes" ? "Copied" : "Copy"}
             </button>
           </div>
           <pre className="bg-canvas p-4 text-xs font-mono overflow-x-auto leading-relaxed">
@@ -235,7 +223,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
           </pre>
         </div>
 
-        {copyState === "failed" && (
+        {copied === "failed" && (
           <p role="alert" className="text-xs text-red-300">
             Could not copy. Select the text above and copy it yourself.
           </p>

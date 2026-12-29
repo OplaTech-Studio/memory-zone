@@ -27,4 +27,15 @@ assert.ok(goTokens.some((t) => t.kind === "string" && t.text === '"a\\"b"'));
 assert.ok(goTokens.some((t) => t.kind === "number" && t.text === "99"));
 assert.ok(goTokens.some((t) => t.kind === "comment" && t.text === "// ok"));
 
+const kindOf = (line: string, lang: string, text: string) => tokenizeCodeLine(line, lang).find((t) => t.text === text)?.kind;
+for (const form of ["NFC", "NFD"]) {
+  const vietnamese = "func TínhTổng(đơn *ĐơnHàng) int { return 1 }".normalize(form);
+  assert.equal(kindOf(vietnamese, "go", "TínhTổng".normalize(form)), "call", `half a name is a call in ${form}`);
+  assert.equal(kindOf(vietnamese, "go", "ĐơnHàng".normalize(form)), "type");
+  assert.equal(tokenizeCodeLine(vietnamese, "go").map((t) => t.text).join(""), vietnamese);
+}
+assert.equal(kindOf("def 天気を取得(都市):", "py", "天気を取得"), "call");
+assert.equal(kindOf("x2 = 3", "py", "3"), "number");
+assert.equal(kindOf("var T int", "go", "T"), undefined, "a single capital is no type");
+
 console.log("highlightCode.check.ts OK");

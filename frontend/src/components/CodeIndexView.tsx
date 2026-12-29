@@ -150,6 +150,7 @@ function CodeSearch({ token, tree, showNotice }: TreeProps & { showNotice: (msg:
       );
       setResult({ query: text, hits });
     } catch (err) {
+      setResult(null); // or what was found before would stand under this question
       setError((err as Error).message);
     }
     setSearching(false);

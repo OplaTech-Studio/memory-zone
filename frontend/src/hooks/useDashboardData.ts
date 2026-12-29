@@ -65,11 +65,29 @@ export function useDashboardData(
   // of the project before could otherwise stand under the name of the new one.
   const [load] = useState(latestRequest);
   const [lineage] = useState(latestRequest);
-  const shown = useRef("");
   const open = useRef(projectId);
   useEffect(() => {
     open.current = projectId;
-  }, [projectId]);
+    return () => {
+      load.cancel();
+      lineage.cancel();
+    };
+  }, [projectId, load, lineage]);
+
+  // What belongs to one project goes with it, also when none is open after it: the last one may
+  // have been deleted.
+  const [openIn, setOpenIn] = useState(projectId);
+  if (openIn !== projectId) {
+    setOpenIn(projectId);
+    setStats(EMPTY_STATS);
+    setEntities([]);
+    setEdges([]);
+    setEpisodes([]);
+    setSagasList([]);
+    setLineageData(null);
+    setFailed(false);
+    setLoading(projectId !== ""); // the page asks for it right after this
+  }
 
   // No "Context saved" figure is computed here any more, and none should be reintroduced.
   // What that card showed was a browser-side model, not a measurement: it assumed a
@@ -118,14 +136,6 @@ export function useDashboardData(
     if (!authToken || !projectId || open.current !== projectId) return;
 
     const signal = load.start();
-    if (shown.current !== projectId) {
-      shown.current = projectId;
-      setStats(EMPTY_STATS);
-      setEntities([]);
-      setEdges([]);
-      setEpisodes([]);
-      setSagasList([]);
-    }
     setLoading(true);
     setFailed(false);
     // How a rebuild ended was said about the list that is loaded anew now. One that is still
@@ -276,9 +286,10 @@ export function useDashboardData(
         headers: { Authorization: `Bearer ${authToken}` },
         signal,
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (!signal.aborted) setLineageData({ edge: data.edge, episodes: data.episodes });
+      const data = res.ok ? await res.json() : null;
+      if (signal.aborted) return;
+      if (data) {
+        setLineageData({ edge: data.edge, episodes: data.episodes });
       } else {
         showNotice("Could not load where this comes from. Try again.");
       }
@@ -358,7 +369,7 @@ export function useDashboardData(
     loading,
     failed,
     sagasList,
-    communitiesList: communities[projectId] ?? null,
+    communitiesList: projectId ? (communities[projectId] ?? null) : [],
     rebuild: rebuilds[projectId],
     runningSagas,
     lineageData,
