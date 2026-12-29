@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
 import type { Project } from "@/types";
+import { finds } from "@/lib/marks";
 import { projectIdFromName, shortProjectName } from "@/lib/projectId";
 
 interface ProjectSwitcherProps {
@@ -26,10 +27,8 @@ export default function ProjectSwitcher({
   const [newName, setNewName] = useState("");
 
   const current = projects.find((p) => p.id === projectId);
-  const q = filter.trim().toLowerCase();
-  const visible = q
-    ? projects.filter((p) => p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q))
-    : projects;
+  const fits = finds(filter);
+  const visible = projects.filter((p) => fits(p.name) || fits(p.id));
   const newId = projectIdFromName(newName);
   // The server answers a taken id with the project that has it, which would look like a new one.
   const taken = projects.find((p) => p.id === newId);

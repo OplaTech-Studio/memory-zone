@@ -11,6 +11,7 @@ import {
   type RebuildJob,
 } from "@/lib/communityRebuild";
 import { latestRequest } from "@/lib/latestRequest";
+import { finds } from "@/lib/marks";
 import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
 
 // All facts are loaded, so that the filter finds what is there and the graph is whole: the server
@@ -345,17 +346,11 @@ export function useDashboardData(
     }
   }, [authToken, fetchData, showNotice]);
 
-  const filteredEdges = useMemo(
-    () =>
-      edges.filter(
-        (edge) =>
-          edge.fact.toLowerCase().includes(ledgerSearch.toLowerCase()) ||
-          edge.name.toLowerCase().includes(ledgerSearch.toLowerCase()) ||
-          edge.source_node_name.toLowerCase().includes(ledgerSearch.toLowerCase()) ||
-          edge.target_node_name.toLowerCase().includes(ledgerSearch.toLowerCase()),
-      ),
-    [edges, ledgerSearch],
-  );
+  const filteredEdges = useMemo(() => {
+    if (!ledgerSearch.trim()) return edges;
+    const fits = finds(ledgerSearch);
+    return edges.filter((e) => [e.fact, e.name, e.source_node_name, e.target_node_name].some(fits));
+  }, [edges, ledgerSearch]);
 
   return {
     entities,

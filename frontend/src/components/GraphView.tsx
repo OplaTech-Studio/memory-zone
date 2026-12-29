@@ -6,6 +6,7 @@ import { ArrowRight, Loader2, Maximize2, Minimize2, Scan, Search, X } from "luci
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
 import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
+import { finds } from "@/lib/marks";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
 // Both renderers come from the same family (force-graph / 3d-force-graph), so data shape,
@@ -293,10 +294,11 @@ export default function GraphView({
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
+    const fits = finds(q);
     // Enter opens the first one: the name as typed, then names that begin with it.
     const rank = (name: string) => (name === q ? 0 : name.startsWith(q) ? 1 : 2);
     return data.nodes
-      .filter((n) => n.name.toLowerCase().includes(q))
+      .filter((n) => fits(n.name))
       .sort((a, b) => rank(a.name.toLowerCase()) - rank(b.name.toLowerCase()))
       .slice(0, 8);
   }, [query, data]);
