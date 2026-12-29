@@ -210,7 +210,12 @@ docker run --rm -v memory-zone_app_data:/app_data -v memory-zone_neo4j_data:/neo
 docker compose start
 ```
 
-To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped.
+To restore, run the same container with `tar xzf /backup/memory-zone-backup.tgz -C /` while the stack is stopped. Then give the database a new identity, still before the start, so that every client that keeps a copy of the facts reads all of them again. Without this, a client that was ahead of the backup misses the facts stored after the restore:
+
+```sh
+docker run --rm -v memory-zone_app_data:/app_data python:3.11-alpine \
+  python -c "import sqlite3; c = sqlite3.connect('/app_data/memory-zone.db'); c.execute('DELETE FROM instance'); c.commit()"
+```
 
 **Kubernetes.** The image runs unchanged, with two constraints:
 
@@ -430,7 +435,7 @@ Related Memory Facts (2):
 
 ## Client API
 
-For a program that keeps its own memory and shares it through this server, the way kode does. Every request carries `Authorization: Bearer <api_key>`; the full reference is at `/docs` after sign-in.
+For a program that keeps its own memory and shares it through this server, the way kode does. Every request carries `Authorization: Bearer <api_key>`; the full reference is the OpenAPI schema at `/openapi.json`, for a request that carries the token of `POST /auth/login` (`/docs` needs the same header, which a browser does not send by itself).
 
 **Create the project.** `POST /projects` with `{"id": "my-project"}` creates it, or returns the one that exists. The answer also has:
 
@@ -458,7 +463,7 @@ For a program that keeps its own memory and shares it through this server, the w
 ```
 
 - `state` is `stored`, `updated` or `unchanged`. Sending a batch again is safe.
-- A fact ends when you send it again with `invalid_at`, or when another one lists it in `supersedes`. Sending it without `invalid_at` never brings it back; store a new fact for that.
+- A fact ends when you send it again with `invalid_at`, or when another one lists it in `supersedes`: then at the `valid_at` of that one. Sending it without `invalid_at` never brings it back; store a new fact for that.
 - A batch is stored as a whole or not at all: `404` unknown project, `409` an id belongs to another project, `422` bad input, `503` the embedder is out of reach or refuses, so send the batch again later.
 
 **Search.** `POST /memory/search` with `{"project_id": "my-project", "query": "how do customers pay"}` returns facts in `raw_edges`, best first. Each has `uuid`, `source`, `name` (the relation), `target`, `fact`, `valid_at`, `invalid_at`, `expired_at` and `score`, the cosine similarity of the question and the sentence from 0 to 1 (null for a fact without an embedding).
@@ -469,7 +474,7 @@ Each fact also has `sure`. It is `true` for one fact at most, the best one, when
 
 | Field | Default | Effect |
 |---|---|---|
-| `num_results` | `10` | Most facts to return |
+| `num_results` | `10` | Most facts to return, 1 to 200 |
 | `current_only` | `false` | Leaves out facts that are no longer true. Also skips the optional reranker, so the only model call is one embedding of the question. |
 | `min_score` | none | Leaves out facts below this score. Without it a search always returns the nearest facts, related or not. |
 

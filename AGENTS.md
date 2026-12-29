@@ -32,7 +32,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words returning; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words returning work preflight misuse; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -131,7 +131,7 @@ frontend/src/
 
 `in_sync: true` requires both a matching `root_hash` and embeddings for the active `(EMBEDDER_MODEL, EMBEDDING_DIM)`. Changing the model marks files for re-sync; changing the dimension recreates `code_chunk_vec`.
 
-The full OpenAPI schema is at `/docs` after sign-in.
+The full OpenAPI schema is at `/openapi.json`, with the session token of `POST /auth/login` as a Bearer header.
 
 ### Configuration
 
