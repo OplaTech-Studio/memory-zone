@@ -537,10 +537,13 @@ export default function GraphView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {selected.summary && <p className="text-xs text-ink-2 leading-relaxed mt-3">{selected.summary}</p>}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          {/* The summary scrolls with the facts: a long one would leave them no room. */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+            {selected.summary && (
+              <p className="px-1 pb-2 text-xs text-ink-2 leading-relaxed whitespace-pre-line break-words">{selected.summary}</p>
+            )}
             <h4 className="px-1 text-xs text-muted">
               {selectedFacts.length === 0
                 ? "No facts about it are drawn here."
