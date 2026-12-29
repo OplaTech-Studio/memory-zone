@@ -1,8 +1,8 @@
 // Run: node --experimental-strip-types src/lib/hooks.check.ts   (Node 22.15 or newer)
 //
 // Runs the data hooks by themselves, without a browser. What was loaded for one project must not be
-// shown once another one is open, or none, and what is said of a copy is about the text that was
-// copied last.
+// shown once another one is open, or none, no click may hide that the session is over, and what is
+// said of a copy is about the text that was copied last.
 import assert from "node:assert/strict";
 import * as nodeModule from "node:module";
 
@@ -104,13 +104,14 @@ const ANSWERS: [RegExp, unknown][] = [
   [/\/lineage$/, { edge: { uuid: "e" }, episodes: [] }],
 ];
 const asked: string[] = [];
+let status = 200;
 /** While it is set, the server does not answer; it does when this is called. */
 let held: (() => void)[] | null = null;
 globalThis.fetch = (async (url: string, init: RequestInit = {}) => {
   asked.push(url);
   if (held) await new Promise<void>((go) => held!.push(go));
   if (init.signal?.aborted) throw new DOMException("aborted", "AbortError");
-  return new Response(JSON.stringify(ANSWERS.find(([path]) => path.test(url))![1]));
+  return new Response(JSON.stringify(ANSWERS.find(([path]) => path.test(url))?.[1] ?? {}), { status });
 }) as typeof fetch;
 const release = async (work: Promise<void>) => {
   const waiting = held!;
@@ -172,6 +173,33 @@ const release = async (work: Promise<void>) => {
 }
 
 {
+  // The session is over: whatever is clicked leads to the sign-in page, not to "Try again".
+  const { useDashboardData } = await import("../hooks/useDashboardData.ts");
+  const { useSearch } = await import("../hooks/useSearch.ts");
+  let ended = 0;
+  (globalThis as any).window = { dispatchEvent: () => ended++ };
+  const page = run(() => useDashboardData("token", "a", () => {})).now;
+  const search = run(() => useSearch("a", "token", []));
+  search.now.setGlobalSearchQuery("q");
+  status = 401;
+  const clicks: Record<string, () => Promise<unknown>> = {
+    refresh: page.fetchData,
+    source: () => page.handleFetchLineage("e"),
+    "delete a fact": () => page.handleDeleteEdge("e"),
+    "end a fact": () => page.handleInvalidateEdge("e"),
+    "delete an episode": () => page.handleDeleteEpisode("ep"),
+    "summarize the sagas": page.handleRunSagas,
+    search: () => search.now.handleGlobalSearch({ preventDefault() {} } as any),
+  };
+  for (const [what, click] of Object.entries(clicks)) {
+    ended = 0;
+    await click();
+    assert.ok(ended > 0, `"${what}" does not say that the session is over`);
+  }
+  status = 200;
+}
+
+{
   const { useCopied } = await import("../hooks/useCopied.ts");
   let refuses = false;
   Object.defineProperty(globalThis, "navigator", {
@@ -207,4 +235,4 @@ const release = async (work: Promise<void>) => {
   assert.equal(said(), "");
 }
 
-console.log("ok: a project takes what was loaded with it, and a copy is told of its own text");
+console.log("ok: a project takes what was loaded with it, a session that is over is told, and so is a copy");

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { API_BASE, NO_CONNECTION } from "@/lib/api";
+import { NO_CONNECTION, jwtFetch } from "@/lib/api";
 import { latestRequest } from "@/lib/latestRequest";
 import { dayBounds } from "@/lib/formatDate";
 import type { MemoryEntity, MemoryFact } from "@/types";
@@ -17,7 +17,6 @@ export interface ContextBudget {
 
 export function useSearch(
   projectId: string,
-  // Either credential works: verify_caller accepts this session's JWT or an API key.
   authToken: string | null,
   entities: MemoryEntity[],
 ) {
@@ -67,13 +66,10 @@ export function useSearch(
     setContextBudget(null);
     try {
       const endpoint = searchType === "context" ? "/memory/context" : "/memory/search";
-      const res = await fetch(`${API_BASE}${endpoint}`, {
+      const res = await jwtFetch(endpoint, authToken, {
         method: "POST",
         signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           project_id: projectId,
           // No agent_id: the backend then resolves EVERY subgroup under the project, which is

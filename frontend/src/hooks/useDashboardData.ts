@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useMemo, useRef } from "react";
-import { API_BASE, NO_CONNECTION, jwtFetch } from "@/lib/api";
+import { NO_CONNECTION, jwtFetch } from "@/lib/api";
 import {
   describeRebuild,
   describeRefusal,
@@ -143,10 +143,9 @@ export function useDashboardData(
     if (!localStorage.getItem(rebuildKey(projectId))) {
       setRebuilds((all) => ({ ...all, [projectId]: undefined }));
     }
-    const init = { headers: { Authorization: `Bearer ${authToken}` }, signal };
 
     try {
-      const statsRes = await fetch(`${API_BASE}/projects/${projectId}/stats`, init);
+      const statsRes = await jwtFetch(`/projects/${projectId}/stats`, authToken, { signal });
       if (statsRes.ok) {
         const data = await statsRes.json();
         if (signal.aborted) return;
@@ -156,7 +155,7 @@ export function useDashboardData(
         showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
       }
 
-      const memRes = await fetch(`${API_BASE}/projects/${projectId}/memories`, init);
+      const memRes = await jwtFetch(`/projects/${projectId}/memories`, authToken, { signal });
       if (memRes.ok) {
         const data = await memRes.json();
         if (signal.aborted) return;
@@ -173,7 +172,7 @@ export function useDashboardData(
         setFailed(true);
       }
 
-      const epRes = await fetch(`${API_BASE}/projects/${projectId}/episodes`, init);
+      const epRes = await jwtFetch(`/projects/${projectId}/episodes`, authToken, { signal });
       if (epRes.ok) {
         const data = await epRes.json();
         if (signal.aborted) return;
@@ -197,10 +196,7 @@ export function useDashboardData(
   const handleRunSagas = useCallback(async () => {
     setRunningSagas(true);
     try {
-      const res = await fetch(`${API_BASE}/projects/${projectId}/sagas/run`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
+      const res = await jwtFetch(`/projects/${projectId}/sagas/run`, authToken, { method: "POST" });
       if (res.ok) {
         const data = await res.json();
         showNotice(
@@ -282,10 +278,7 @@ export function useDashboardData(
   const handleFetchLineage = useCallback(async (edgeUuid: string) => {
     const signal = lineage.start();
     try {
-      const res = await fetch(`${API_BASE}/edges/${edgeUuid}/lineage`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-        signal,
-      });
+      const res = await jwtFetch(`/edges/${edgeUuid}/lineage`, authToken, { signal });
       const data = res.ok ? await res.json() : null;
       if (signal.aborted) return;
       if (data) {
@@ -300,10 +293,7 @@ export function useDashboardData(
 
   const handleDeleteEdge = useCallback(async (uuid: string) => {
     try {
-      const res = await fetch(`${API_BASE}/edges/${uuid}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
+      const res = await jwtFetch(`/edges/${uuid}`, authToken, { method: "DELETE" });
       if (res.ok) {
         showNotice("Fact deleted.");
         fetchData();
@@ -317,10 +307,7 @@ export function useDashboardData(
 
   const handleInvalidateEdge = useCallback(async (uuid: string) => {
     try {
-      const res = await fetch(`${API_BASE}/edges/${uuid}/invalidate`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
+      const res = await jwtFetch(`/edges/${uuid}/invalidate`, authToken, { method: "POST" });
       if (res.ok) {
         showNotice("Fact marked as no longer true.");
         fetchData();
@@ -334,10 +321,7 @@ export function useDashboardData(
 
   const handleDeleteEpisode = useCallback(async (uuid: string) => {
     try {
-      const res = await fetch(`${API_BASE}/episodes/${uuid}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
+      const res = await jwtFetch(`/episodes/${uuid}`, authToken, { method: "DELETE" });
       if (res.ok) {
         showNotice("Episode deleted, with the facts first learned from it.");
         fetchData();

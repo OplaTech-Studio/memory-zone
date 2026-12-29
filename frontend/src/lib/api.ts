@@ -22,15 +22,11 @@ export function mcpUrl(): string {
 export const SESSION_EXPIRED_EVENT = "auth:session-expired";
 
 /**
- * fetch() for endpoints authenticated by the *JWT*, which expires (1 day, server-side).
+ * fetch() with the session of the dashboard, for every request but the sign-in. A session ends after
+ * a day, at a sign-out and when the password changes.
  *
- * A 401 here means the session is gone, and the app must stop pretending otherwise: without
- * this the dashboard kept rendering because its data calls use a separate API key — those
- * never expire — so the user sat on a live-looking dashboard where every management action
- * silently failed and only logout worked.
- *
- * Use plain fetch() for API-key endpoints: a 401 there means one revoked key, not a dead
- * session, and signing the user out over it would be wrong.
+ * A 401 means that it is over, and the app must stop pretending otherwise. A request that goes past
+ * this one leaves the person on a page that looks alive and answers every click with "Try again".
  */
 export async function jwtFetch(
   path: string,
