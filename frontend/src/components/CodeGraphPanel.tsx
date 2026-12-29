@@ -509,7 +509,9 @@ export default function CodeGraphPanel({
             }`}
           >
             {simData.nodes.length > 0 ? (
-              <Suspense fallback={null}>
+              <Suspense
+                fallback={<p className="h-full flex items-center justify-center text-xs text-muted">Loading the graph…</p>}
+              >
                 <ForceGraph2D
                   ref={attachGraph as never}
                   width={canvasSize.width}
