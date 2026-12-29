@@ -26,6 +26,7 @@ for (const messy of ["my app", "qc.agent", "proj__x", "  ", "!!!", "___", "Tên 
 }
 
 assert.equal(projectIdFromName("  Blog Backend! "), "blog-backend");
+assert.equal(projectIdFromName("Cửa hàng trà sữa Đà Lạt"), "cua-hang-tra-sua-da-lat", "a letter with a mark is still that letter");
 assert.equal(projectIdFromName("???"), "", "a name without a usable character has no id");
 
 assert.equal(shortProjectName("github.com/acme/shop"), "acme/shop");

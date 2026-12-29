@@ -5,6 +5,8 @@
 // is also the primary key, so a bad one cannot be renamed afterwards — the project is simply
 // broken and every memory call against it 500s. Normalize before it can be submitted.
 
+import { withoutMarks } from "./marks.ts";
+
 const VALID_PROJECT_ID = /^[a-zA-Z0-9_-]+$/;
 
 export function isValidProjectId(value: string): boolean {
@@ -18,9 +20,9 @@ export function toProjectId(raw: string): string {
     .replace(/_{2,}/g, "_"); // "__" is the reserved agent separator
 }
 
-/** The id a new project gets from its name: "Blog Backend" -> "blog-backend". */
+/** The id a new project gets from its name: "Blog Backend" -> "blog-backend", "Đồ án" -> "do-an". */
 export function projectIdFromName(name: string): string {
-  return toProjectId(name.trim().toLowerCase()).replace(/^-+|-+$/g, "");
+  return toProjectId(withoutMarks(name.trim())).replace(/^-+|-+$/g, "");
 }
 
 /** A repository's name without its host: "github.com/acme/shop" -> "acme/shop". */

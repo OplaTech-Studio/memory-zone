@@ -37,6 +37,8 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
   const [busy, setBusy] = useState(false);
 
   const derivedId = idTouched ? newId : projectIdFromName(newName);
+  // A name in letters that an id cannot have: the field below has to be filled in by hand.
+  const needsId = newName.trim() !== "" && !derivedId;
   // The server answers a taken id with the project that has it, which would look like a new one.
   const taken = props.projects.find((p) => p.id === derivedId);
 
@@ -111,10 +113,12 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
               placeholder="e.g. blog-backend"
               className={`${inputCls} w-full font-mono`}
             />
-            <p id="new-project-id-note" className={`text-[11px] pt-1 ${taken ? "text-amber-300" : "text-muted"}`}>
+            <p id="new-project-id-note" className={`text-[11px] pt-1 ${taken || needsId ? "text-amber-300" : "text-muted"}`}>
               {taken
                 ? `"${taken.name}" already has this id. Choose another one.`
-                : "Agents find the project by this id. It cannot be changed later."}
+                : needsId
+                  ? "This name has no letter from a to z and no digit. Write an id here that has one."
+                  : "Agents find the project by this id. It cannot be changed later."}
             </p>
           </div>
           <div className="pt-[20.5px]">
