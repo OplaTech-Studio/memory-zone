@@ -79,15 +79,17 @@ export default function Dashboard() {
     [projectId],
   );
 
+  /** `push`: a step of its own for the Back button, when a person chose the project. */
   const setProjectId = useCallback(
-    (id: string) => {
+    (id: string, push = false) => {
       setProjectIdState(id);
       localStorage.setItem("selected_project_id", id);
       // The address knows the tab before the state does: on load the project is chosen first.
-      writeUrlState(readUrlTab() ?? activeTab, id, false);
+      writeUrlState(readUrlTab() ?? activeTab, id, push);
     },
     [activeTab],
   );
+  const openProject = useCallback((id: string) => setProjectId(id, true), [setProjectId]);
 
   // Sync initial tab/project from URL (falling back to localStorage) and honor browser Back/Forward.
   useEffect(() => {
@@ -248,7 +250,7 @@ export default function Dashboard() {
           <ProjectSwitcher
             projects={proj.projects}
             projectId={projectId}
-            setProjectId={setProjectId}
+            setProjectId={openProject}
             onCreateProject={proj.createProject}
             loadFailed={proj.listState === "failed"}
           />
@@ -394,7 +396,7 @@ export default function Dashboard() {
                 <ProjectsPanel
                   projects={proj.projects}
                   projectId={projectId}
-                  setProjectId={setProjectId}
+                  setProjectId={openProject}
                   createProject={proj.createProject}
                   renameProject={proj.renameProject}
                   flushProject={proj.flushProject}
