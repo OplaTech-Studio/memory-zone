@@ -7,6 +7,7 @@ import { useLayer } from "@/hooks/useLayer";
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
 import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
+import { drawNames } from "@/lib/graphNames";
 import { finds } from "@/lib/marks";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
@@ -272,7 +273,7 @@ export default function GraphView({
     else fgRef.current?.zoomToFit(500, 60);
   }, [selected, focusNode]);
 
-  // 2D: draw our own node — dot, ring when focused, label when zoomed in or relevant.
+  // 2D: draw our own node — dot, ring when focused. The names come after all dots, in paintNames.
   const paintNode = useCallback(
     (n: GNode, ctx: CanvasRenderingContext2D, scale: number) => {
       if (n.x === undefined || n.y === undefined) return;
@@ -294,20 +295,29 @@ export default function GraphView({
         ctx.strokeStyle = "#ffffff";
         ctx.stroke();
       }
-      const showLabel =
-        (lit ? lit.has(n.id) : data.nodes.length <= 60) || scale > 1.6 || (n.degree >= 6 && scale > 0.7);
-      if (showLabel) {
-        const fs = Math.max(11 / scale, 1.5);
-        ctx.font = `${n.id === focusId ? 600 : 500} ${fs}px ui-sans-serif, system-ui, sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "top";
-        ctx.fillStyle = dim ? "#7a8093" : "rgba(233,235,241,0.92)";
-        const name = clip(n.name, 32);
-        ctx.fillText(name, n.x, n.y + r + 2 / scale);
-      }
       ctx.globalAlpha = 1;
     },
-    [data, lit, selectedId, hoverId, focusId],
+    [lit, selectedId, hoverId],
+  );
+
+  // What a person looks at comes first, then its neighbours, then the best connected.
+  const byWeight = useMemo(() => {
+    const rank = (n: GNode) => (n.id === focusId ? 0 : n.id === selectedId ? 1 : lit?.has(n.id) ? 2 : 3);
+    return [...data.nodes].sort((a, b) => rank(a) - rank(b) || b.degree - a.degree);
+  }, [data, lit, selectedId, focusId]);
+  const paintNames = useCallback(
+    (ctx: CanvasRenderingContext2D, scale: number) => {
+      const dots = byWeight.map((n) => ({
+        name: clip(n.name, 32),
+        x: n.x,
+        y: n.y,
+        radius: Math.sqrt(n.val) * REL_SIZE,
+        color: lit && !lit.has(n.id) ? "rgba(122,128,147,0.12)" : "rgba(233,235,241,0.92)",
+        bold: n.id === focusId,
+      }));
+      drawNames(ctx, scale, dots, "ui-sans-serif, system-ui, sans-serif");
+    },
+    [byWeight, lit, focusId],
   );
 
   const matches = useMemo(() => {
@@ -381,6 +391,7 @@ export default function GraphView({
                 {...common}
                 backgroundColor="rgba(0,0,0,0)"
                 nodeCanvasObject={paintNode as never}
+                onRenderFramePost={paintNames}
                 d3VelocityDecay={0.3}
               />
             ) : (

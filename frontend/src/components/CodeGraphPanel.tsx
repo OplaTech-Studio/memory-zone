@@ -16,6 +16,7 @@ import { AlertCircle, Crosshair, Loader2, Maximize2, Minimize2, X } from "lucide
 import { useLayer } from "@/hooks/useLayer";
 import { jwtFetch } from "@/lib/api";
 import { cleanPathPrefix } from "@/lib/codeFolderFilter";
+import { drawNames } from "@/lib/graphNames";
 import { TOKEN_CLASS, tokenizeCodeLine } from "@/lib/highlightCode";
 import { isAbortError, latestRequest } from "@/lib/latestRequest";
 
@@ -378,6 +379,7 @@ export default function CodeGraphPanel({
     for (const n of nodes.values()) n.val = Math.min(8, 1.5 + Math.sqrt(n.val) * 1.4);
     return { nodes: [...nodes.values()], links };
   }, [graph]);
+  const byWeight = useMemo(() => [...simData.nodes].sort((a, b) => b.val - a.val), [simData]);
 
   const nodeKinds = [...new Set(simData.nodes.map((n) => n.symbol_kind))];
   const linkKinds = [...new Set(simData.links.map((l) => l.kind))];
@@ -544,19 +546,20 @@ export default function CodeGraphPanel({
                     const { symbol_name, rel_path } = n as GraphNode;
                     void inspect(symbol_name || rel_path);
                   }}
-                  nodeCanvasObjectMode={() => "after"}
-                  nodeCanvasObject={(n, ctx, globalScale) => {
-                    // A small graph has room for its names also when all of it is in view.
-                    if (globalScale < (simData.nodes.length <= 40 ? 0.6 : 1.05)) return;
-                    const { x, y, val, label } = n as GraphNode;
-                    if (x === undefined || y === undefined) return;
-                    // 11 px on screen at every zoom level; a floor in graph units grew without bound.
-                    ctx.font = `${11 / globalScale}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "top";
-                    ctx.fillStyle = "#c4c4cc";
-                    ctx.fillText(label, x, y + Math.sqrt(val ?? 1) * NODE_SIZE + 3 / globalScale);
-                  }}
+                  onRenderFramePost={(ctx, scale) =>
+                    drawNames(
+                      ctx,
+                      scale,
+                      byWeight.map(({ label, x, y, val }) => ({
+                        name: label,
+                        x,
+                        y,
+                        radius: Math.sqrt(val) * NODE_SIZE,
+                        color: "#c4c4cc",
+                      })),
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    )
+                  }
                 />
               </Suspense>
             ) : (
