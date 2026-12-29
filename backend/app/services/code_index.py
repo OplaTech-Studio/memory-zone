@@ -500,21 +500,22 @@ async def _can_ask_folded(driver: Any) -> bool:
     return _folded_filled
 
 
-async def ask_vector_size(graphiti: Any) -> None:
+async def ask_vector_size(graphiti: Any) -> int:
     """Learn at the start how many numbers the embedder answers with now. The index only knows how
     many they were: after EMBEDDING_DIM was changed, every checkout went on reporting in sync. The
     setting does not know it either, as many models answer with fewer, and going by it would have
     kode send all its code again after each start. An embedder that is away tells with its first
-    vector."""
+    vector. Returns the size, 0 while it is not known."""
     global _embed_dim
     if not _spec(graphiti)[0]:
-        return
+        return 0
     try:
         vecs = await asyncio.wait_for(
             graphiti.embedder.create_batch(["ready?"]), timeout=QUESTION_EMBED_SECONDS)
         _embed_dim = len(vecs[0]) or _embed_dim
     except Exception as e:
         logger.warning("The embedder did not say how long its vectors are: %s: %s", type(e).__name__, e)
+    return _embed_dim
 
 
 async def _ensure_vector_index(driver: Any, dim: int) -> None:

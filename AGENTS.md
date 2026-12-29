@@ -31,7 +31,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words returning work preflight misuse; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words search_meaning returning work preflight misuse; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -73,7 +73,7 @@ backend/
     eval_benchmark.py    Offline & live Neo4j retrieval, reranking, and temporal eval harness
     models/              SQLAlchemy schema (SQLite, WAL) and Pydantic models
     routes/              memory, projects, graph, code, hooks, api_keys, auth, health
-    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, search_words, kb, queue, fact_log
+    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, search_words, search_meaning, kb, queue, fact_log
 frontend/src/
   app/                   App Router shell and design tokens
   components/            Dashboard views
@@ -105,6 +105,7 @@ frontend/src/
 - Contradicted facts are expired (`expired_at`), not deleted. `delete_fact` is for facts that were never true. A deleted fact also empties the summaries of the communities of its entities, which only a rebuild writes again.
 - Every graph write that adds, invalidates or removes a `RELATES_TO` edge appends to the fact change log after it commits. `GET /projects/{id}/facts/feed` serves that log to mirrors such as `kode`, which must never miss a change. Each start goes on with numbers that no database before has given (`number_anew`), so a client that has read further than a restored backup is told to start over. The log of shared work does the same.
 - Searches by words go through `services/search_words.py`, which takes the place of graphiti's four full-text searches at the start. Each full-text index has a `_folded` one beside it that ignores tone marks; the start creates it when it is missing.
+- Searches by meaning go through `services/search_meaning.py`: a vector index over all facts and one over all entities, asked for 20 times what is wanted, as they know no projects. Where a project has too few among the hits, and while an index is filled or missing, its facts are compared one by one as graphiti does. The start creates the indexes for the size of the embedder's vectors and does not wait for them.
 - `sure` marks at most one fact of an answer, the one a client may show unasked (`search_words.is_sure`). A wrong one there costs more than a missing one, so weigh a change of the rule with the "unasked" rows of `app.test_search_quality`, and with more than one embedding model.
 - A search must answer without the embedder: by words alone, with `words_only: true` in the answer.
 - `get_context` must never shorten its answer silently. When it drops items to fit `max_tokens` it appends `[Shortened to fit max_tokens=...: N facts withheld]` so the agent can ask again with a larger budget.

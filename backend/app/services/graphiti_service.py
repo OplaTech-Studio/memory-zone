@@ -16,6 +16,7 @@ from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from openai import AsyncOpenAI
 
 from app.config import settings
+from app.services.search_meaning import patch_search_by_meaning
 from app.services.search_words import create_folded_indexes, patch_word_search
 
 logger = logging.getLogger(__name__)
@@ -446,6 +447,7 @@ async def init_graphiti(*, checks: bool = True) -> Graphiti:
     os.environ["GRAPHITI_TELEMETRY_ENABLED"] = str(settings.graphiti_telemetry_enabled).lower()
     patch_label_propagation()
     patch_word_search()
+    patch_search_by_meaning()
     patch_facts_that_return()
     # Each of the three gets its own endpoint — see Settings._endpoint. With one shared
     # gateway they all resolve to the same URL; with per-model vLLM URIs they don't.
