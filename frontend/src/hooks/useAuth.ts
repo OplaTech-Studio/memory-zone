@@ -30,7 +30,10 @@ export function useAuth() {
         setLoginPassword("");
       } else {
         const errData = await res.json().catch(() => ({}));
-        setLoginError(errorText(errData.detail, "Could not sign in. Try again in a few minutes."));
+        const why = res.status === 422 // longer than any name or password can be
+          ? "Incorrect username or password"
+          : "Could not sign in. Try again in a few minutes.";
+        setLoginError(errorText(errData.detail, why));
       }
     } catch {
       setLoginError(NO_CONNECTION);
