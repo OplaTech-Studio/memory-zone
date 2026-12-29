@@ -10,6 +10,7 @@ export default function ConfirmDialog({
   title,
   message,
   confirmLabel,
+  cancelLabel = "Cancel",
   loading,
   variant = "danger",
 }: {
@@ -19,6 +20,7 @@ export default function ConfirmDialog({
   title: string;
   message: string;
   confirmLabel: string;
+  cancelLabel?: string;
   loading?: boolean;
   variant?: "danger" | "warning";
 }) {
@@ -67,7 +69,7 @@ export default function ConfirmDialog({
             disabled={loading}
             className="btn-second px-3.5 py-1.5 text-xs cursor-pointer disabled:opacity-50"
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             type="button"

@@ -324,6 +324,7 @@ export default function DocumentDrawer({
         title="Discard your changes?"
         message="The text you changed is not saved yet."
         confirmLabel="Discard changes"
+        cancelLabel="Keep editing"
       />
     </div>
   );
