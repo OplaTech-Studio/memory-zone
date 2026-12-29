@@ -571,6 +571,35 @@ def test_a_clock_that_is_set_back_hides_no_job():
     print("ok: a clock that is set back hides no job of a document, and counts no older one")
 
 
+def test_listing_reads_what_it_shows():
+    """The dashboard asks for the list every few seconds while something is under way. That does not
+    read the text of the documents, nor all jobs that the server ever had."""
+    from sqlalchemy import event
+
+    from app.models.schemas import KbDiffEntry, KbDiffRequest
+    from app.routes.memory import diff_documents
+
+    db, user = _fresh_db()
+    asyncio.run(upload_document(project_id=PID, file=_Upload("a_b.md", b"# A\n\none"),
+                                doc_id=None, title=None, force=False, api_user=user, db=db))
+    db.expunge_all()
+    asked = []
+    note = lambda _c, _cur, statement, params, *_: asked.append((statement, params))  # noqa: E731
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        assert list_documents(project_id=PID, api_user=user, db=db)["documents"][0]["chars"] == 8
+        diff_documents(KbDiffRequest(project_id=PID, files=[KbDiffEntry(path="a_b.md")]), api_user=user, db=db)
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert len(asked) == 3 and not any("kb_documents.text" in statement for statement, _ in asked), asked
+    with engine.connect() as conn:
+        plans = [row[-1] for statement, params in asked
+                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)]
+    assert not any("SCAN ingestion_jobs" in plan for plan in plans), plans
+    db.close()
+    print("ok: the listing reads neither the texts nor the jobs of others")
+
+
 def _make_pptx(slides: list[list[str]]) -> bytes:
     """A minimal but real .pptx, built with zipfile so no library is needed to make one.
 
@@ -1115,6 +1144,7 @@ if __name__ == "__main__":
     test_oversized_document_is_refused()
     test_delete_queues_the_graph_sweep()
     test_a_clock_that_is_set_back_hides_no_job()
+    test_listing_reads_what_it_shows()
     test_pptx_reads_slides_and_nothing_else()
     test_xlsx_keeps_values_and_says_what_it_cut()
     test_unchanged_upload_costs_nothing()

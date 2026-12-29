@@ -1434,6 +1434,7 @@ def list_documents(
     """
     docs = (
         db.query(DBKbDocument)
+        .options(defer(DBKbDocument.text))  # not shown here, and the dashboard asks every few seconds
         .filter(DBKbDocument.project_id == project_id)
         .order_by(DBKbDocument.updated_at.desc())
         .all()
@@ -1447,11 +1448,12 @@ def list_documents(
     # and its failures, as this one's.
     rows = (
         db.query(DBIngestionJob.saga, DBIngestionJob.status, DBIngestionJob.created_at)
-        .filter(
-            DBIngestionJob.group_id == project_id,
-            DBIngestionJob.saga.startswith(DOC_SAGA_PREFIX, autoescape=True)
-            | DBIngestionJob.saga.startswith(SWEEP_PREFIX, autoescape=True),
-        )
+        # By the whole name, which the index on saga finds. To look for what starts like one read
+        # every job that any project ever had.
+        .join(DBKbDocument, DBIngestionJob.saga.in_(
+            [DOC_SAGA_PREFIX + DBKbDocument.doc_id, SWEEP_PREFIX + DBKbDocument.doc_id]
+        ))
+        .filter(DBKbDocument.project_id == project_id, DBIngestionJob.group_id == project_id)
         .all()
     )
     by_saga: dict[str, list] = {}
@@ -1526,6 +1528,7 @@ def diff_documents(
     rows = {
         r.doc_id: r
         for r in db.query(DBKbDocument)
+        .options(defer(DBKbDocument.text))
         .filter(DBKbDocument.project_id == req.project_id)
         .all()
     }
