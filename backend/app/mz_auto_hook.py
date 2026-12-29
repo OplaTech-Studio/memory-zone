@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -330,6 +331,37 @@ def collect_worktree_files(root: Path, use_git: bool = True) -> dict[str, tuple[
     return collected
 
 
+def _forget_removed_worktrees(
+    cfg: dict[str, str], headers: dict[str, str], transport: TransportFn, timeout: float
+) -> None:
+    """Delete from the server the checkouts of linked worktrees that git has removed. The id of a
+    checkout comes from the name of its worktree, so nothing else would ever touch them again.
+
+    Each is written down in the repository when it is synced, so this is about worktrees of this
+    repository on this machine, and never about what another machine has sent."""
+    git_dir = Path(cfg["git_dir"]) if cfg["git_dir"] else None
+    if git_dir is None:
+        return
+    common = common_git_dir(git_dir)
+    notes = common / "mz-worktrees"
+    try:
+        if common != git_dir:
+            notes.mkdir(exist_ok=True)
+            (notes / cfg["tree_id"]).write_text(f"{cfg['project_id']}\n{git_dir.name}\n", encoding="utf-8")
+        if not notes.is_dir():
+            return
+        for note in notes.iterdir():
+            project_id, _, name = note.read_text(encoding="utf-8", errors="replace").strip().partition("\n")
+            if not name or (common / "worktrees" / name).exists():
+                continue
+            url = f"{cfg['url']}/code/{urllib.parse.quote(project_id, safe='')}/{note.name}"
+            status, _ = transport("DELETE", url, headers, None, timeout)
+            if status == 200:
+                note.unlink()
+    except OSError:
+        pass  # the next sync tries again
+
+
 def sync_code_worktree(
     cfg: dict[str, str],
     transport: TransportFn = default_transport,
@@ -364,17 +396,21 @@ def sync_code_worktree(
     )
     if status != 200 or not isinstance(diff_body, dict):
         return {"status": "error", "code": status, "detail": diff_body}
+    _forget_removed_worktrees(cfg, headers, transport, timeout)
 
+    # The server names what it does not take, by its path here and by its content below.
+    rejected = list(diff_body.get("rejected_paths") or [])
     to_upload = [rel for rel in (diff_body.get("missing_or_changed") or []) if rel in files]
     to_delete = list(diff_body.get("extra_on_server") or [])
     if not to_upload and not to_delete:
         return {
-            "status": "unchanged",
+            "status": "partial" if rejected else "unchanged",
             "repo_key": repo_key,
             "tree_id": tree_id,
             "checked_files": len(files),
             "uploaded_files": 0,
             "deleted_files": 0,
+            "rejected_paths": rejected,
         }
 
     batches: list[list[dict[str, str]]] = []
@@ -411,17 +447,20 @@ def sync_code_worktree(
         )
         if st_code != 200:
             return {"status": "error", "code": st_code, "detail": res}
-        uploaded += len(batch)
+        refused = (res.get("rejected_paths") or []) if isinstance(res, dict) else []
+        rejected += refused
+        uploaded += len({f["rel_path"] for f in batch} - {r.get("rel_path") for r in refused})
         if isinstance(res, dict):
             last_res = res
 
     return {
-        "status": "synced",
+        "status": "partial" if rejected else "synced",
         "repo_key": repo_key,
         "tree_id": tree_id,
         "uploaded_files": uploaded,
         "deleted_files": len(to_delete),
         "indexed_files": last_res.get("indexed_files", len(files)),
+        "rejected_paths": rejected,
     }
 
 

@@ -194,6 +194,66 @@ def check_git_hooks_and_incremental_sync() -> None:
     print("ok: git hook installer preserves existing hooks, syncs incrementally, and deduplicates commits")
 
 
+def check_what_the_server_refuses_and_what_git_removed() -> None:
+    """A file that the server does not take is named, and the checkout of a worktree that git has
+    removed goes from the server with the next sync."""
+    home = Path(tempfile.mkdtemp()).resolve()
+    main_dir, linked = home / "shop", home / "shop-fix"
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", *args],
+                       cwd=main_dir, check=True, capture_output=True)
+
+    main_dir.mkdir()
+    git("init", "-q")
+    (main_dir / "a.go").write_text("package main\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    git("worktree", "add", "-q", str(linked))
+    hook.install_git_hooks(main_dir, project_id="shop")
+
+    asked: list[tuple[str, str]] = []
+    up, by_name, by_content = {"yes": True}, [], []
+
+    def server(method: str, url: str, _headers: dict, payload: dict | None, _timeout: float):
+        asked.append((method, url.removeprefix(BASE)))
+        if method == "DELETE":
+            return (200, {}) if up["yes"] else (503, {})
+        if url.endswith("/code/diff"):
+            missing = [f["rel_path"] for f in payload["files"] if f["rel_path"] not in by_name]
+            return 200, {"missing_or_changed": missing, "extra_on_server": [],
+                         "rejected_paths": [{"rel_path": p, "reason": "no"} for p in by_name]}
+        return 200, {"indexed_files": 1, "rejected_paths": [{"rel_path": p, "reason": "no"} for p in by_content]}
+
+    def sync(where: Path) -> tuple[dict, list[str]]:
+        asked.clear()
+        cfg = {**hook.load_config(where), "url": BASE, "api_key": "k"}
+        return hook.sync_code_worktree(cfg, transport=server), [u for m, u in asked if m == "DELETE"]
+
+    res, gone = sync(main_dir)
+    assert (res["status"], res["uploaded_files"], res["rejected_paths"]) == ("synced", 1, []), res
+    (main_dir / "b\nc.go").write_text("package main\n", encoding="utf-8")
+    by_name.append("b\nc.go")
+    res, _ = sync(main_dir)
+    assert (res["status"], res["uploaded_files"]) == ("partial", 1), res
+    assert [r["rel_path"] for r in res["rejected_paths"]] == by_name, res
+    by_content.append("a.go")
+    res, _ = sync(main_dir)
+    assert (res["status"], res["uploaded_files"], len(res["rejected_paths"])) == ("partial", 0, 2), res
+    by_name.clear(), by_content.clear()
+
+    res, gone = sync(linked)
+    tree = res["tree_id"]
+    assert not gone and not sync(main_dir)[1], "a worktree that is there was deleted"
+    git("worktree", "remove", "--force", str(linked))
+    up["yes"] = False
+    assert sync(main_dir)[1] == [f"/code/shop/{tree}"]
+    up["yes"] = True
+    assert sync(main_dir)[1] == [f"/code/shop/{tree}"], "not tried again after the server was away"
+    assert not sync(main_dir)[1], "deleted more than once"
+    print("ok: the hook names what was refused, and deletes the checkout of a worktree that is gone")
+
+
 def check_linked_worktree_and_missed_commits() -> None:
     """The hook as git runs it: a commit in a linked worktree belongs to the same project and has
     the code of that worktree, and commits of the time without a server are told later."""
@@ -446,6 +506,7 @@ def main() -> None:
     setup_app()
     check_route_and_redaction()
     check_git_hooks_and_incremental_sync()
+    check_what_the_server_refuses_and_what_git_removed()
     check_linked_worktree_and_missed_commits()
     check_claude_code_hooks()
     check_each_repository_keeps_its_project()
