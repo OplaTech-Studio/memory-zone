@@ -4,6 +4,8 @@ import { useState, useCallback, useEffect } from "react";
 import { API_BASE, NO_CONNECTION, SESSION_EXPIRED_EVENT, endSession, errorText } from "@/lib/api";
 
 export function useAuth() {
+  /** false until the browser was asked for a session: who has one must not see the sign-in form first. */
+  const [ready, setReady] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [username, setUsername] = useState<string | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
@@ -49,11 +51,9 @@ export function useAuth() {
 
   // Restore an existing session only — every visitor must sign in explicitly.
   useEffect(() => {
-    const storedToken = localStorage.getItem("token");
-    if (storedToken) {
-      setToken(storedToken);
-      setUsername(localStorage.getItem("username"));
-    }
+    setToken(localStorage.getItem("token"));
+    setUsername(localStorage.getItem("username"));
+    setReady(true);
   }, []);
 
   // The server rejected our JWT: back to the login screen rather than a dashboard that
@@ -70,6 +70,7 @@ export function useAuth() {
   }, [forgetSession, token]);
 
   return {
+    ready,
     token,
     username,
     loginUsername,

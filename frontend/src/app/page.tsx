@@ -168,6 +168,7 @@ export default function Dashboard() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  if (!auth.ready) return null;
   if (!auth.token) {
     return (
       <Login
