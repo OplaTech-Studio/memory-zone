@@ -284,13 +284,13 @@ export default function Dashboard() {
                 value={search.globalSearchQuery}
                 onChange={(e) => search.setGlobalSearchQuery(e.target.value)}
                 placeholder="Search memory…"
-                className="block w-full h-8 pl-8 pr-11 rounded-lg border border-line bg-panel-2 text-xs text-ink focus:border-line-strong focus:bg-panel transition-colors"
+                className="block w-full h-8 pl-8 pr-14 rounded-lg border border-line bg-panel-2 text-xs text-ink focus:border-line-strong focus:bg-panel transition-colors"
               />
               <kbd
                 aria-hidden="true"
                 className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-muted border border-line-strong rounded px-1 py-0.5 leading-none"
               >
-                ⌘K
+                {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K"}
               </kbd>
             </form>
             <button
