@@ -407,6 +407,7 @@ def check_search(facts: dict) -> None:
     assert len(reranked) == 1, "current_only must not wait for a reranker"
     hybrid = search(search_type="hybrid", current_only=True)
     assert hybrid["edges"][0]["contributed_by"] == ["admin"] and "score" in hybrid["edges"][0]
+    assert hybrid["best_first"] is True, "a client that does not hear it sorts by score"
     call("POST", "/memory/search", 422, json={"project_id": "p1", "query": "x", "min_score": 2})
     print("ok: search names both ends and scores each fact; current_only and min_score filter")
 

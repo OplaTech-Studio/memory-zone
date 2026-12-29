@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import unicodedata
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from uuid import uuid4
@@ -313,9 +314,8 @@ def _estimate_tokens(text: str) -> int:
     non-ASCII character counts as a whole token and ASCII as a quarter; English estimates are
     unchanged, and other scripts are overestimated rather than under.
     """
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    ascii_chars = len(text) - non_ascii
-    return (ascii_chars + 3) // 4 + non_ascii
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    return (ascii_chars + 3) // 4 + len(text) - ascii_chars
 
 
 def _assemble_context(
@@ -352,10 +352,10 @@ def _assemble_context(
     presented as context is worse than its absence, and a model cannot tell it was cut. So a
     single episode larger than the whole budget costs every episode, which is the right trade.
 
-    The final string is measured, not predicted: item costs are estimated to choose what fits,
-    then the rendered block is re-measured and one more item dropped until it really is under
-    budget. Estimating alone would make the bound approximate, and an approximate cap is not a
-    guarantee anyone can build on.
+    The final string is measured, not predicted: how many items of a section fit is searched by
+    halves, over rendered blocks. Adding up estimates of the items would make the bound
+    approximate, and an approximate cap is not a guarantee anyone can build on. Dropping them one
+    by one took five seconds for 200 long messages, in which the server answered nobody.
 
     No COMMUNITIES section — excluded upstream (see get_context), because a cluster summary
     cannot be attributed to any single subject.
@@ -397,8 +397,15 @@ def _assemble_context(
         drop_order = ("episodes", "code", "entities", "facts")
 
     for name in drop_order:
-        while _estimate_tokens(_render_context(facts, entities, episodes, code)) > max_tokens and sections[name]:
-            sections[name].pop()
+        items = sections[name]
+
+        def tokens(kept: int) -> int:
+            return _estimate_tokens(_render_context(**{"code": code, **sections, name: items[:kept]}))
+
+        if tokens(len(items)) <= max_tokens:
+            break
+        fitting = bisect_right(range(len(items)), max_tokens, key=tokens)  # of 0, 1, 2, ... items
+        del items[max(0, fitting - 1):]
     kept = {"facts": len(facts), "entities": len(entities), "episodes": len(episodes)}
     if has_code:
         kept["code"] = len(code)
@@ -676,6 +683,7 @@ async def search_memory(
             return {
                 "status": "success",
                 **words_only,
+                "best_first": True,
                 "search_type": "hybrid",
                 # Entities are omitted entirely under a date range rather than returned
                 # unfiltered — they have no validity interval to filter on.
@@ -752,7 +760,7 @@ async def _gather_code_context(
         idents = code_graph.extract_code_identifiers(entity_names, max_items=4)
         if idents:
             anchored = await code_graph.find_symbols_by_names(
-                graphiti.driver, project_id, resolved_tree, idents, limit=2,
+                graphiti.driver, project_id, resolved_tree, idents, limit=min(2, code_limit),
             )
             for a in anchored:
                 cid = a.get("chunk_id")

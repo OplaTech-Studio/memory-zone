@@ -559,6 +559,8 @@ def check_incremental_graph_and_isolation() -> None:
         code_limit=2,
     ))
     assert code_items[0].get("symbol") == "func ComputeTax" and code_items[0].get("callers"), code_items
+    fewest = asyncio.run(_gather_code_context(g, REPO, "checkout", ["ComputeTax", "CheckoutCart"], T1, 1))
+    assert len(fewest) == 1, "code_limit is the most there is, also of what the names lead to"
 
     results = SimpleNamespace(
         edges=[SimpleNamespace(uuid="e1", fact="ComputeTax rounds down", valid_at="2026-12-01", invalid_at=None)],

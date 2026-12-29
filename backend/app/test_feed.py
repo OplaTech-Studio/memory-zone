@@ -16,6 +16,8 @@ Pins what a mirroring client (kode) relies on:
    database has another name.
 7. A mirror that has read further than a restored backup is told to start over, also when facts
    were stored after the restore. One that is not further is not, however often the service starts.
+8. The context is cut to its budget in a few steps, to the same items as one step at a time.
+9. An entity is the same one in both ways to place a Vietnamese tone mark.
 
 Stubs graphiti; needs no Neo4j or LLM.
 """
@@ -37,8 +39,9 @@ from app.models.database import (  # noqa: E402
     Base, DBFactChange, DBProject, DBSchemaMark, DBUser, SessionLocal, engine, init_db, instance_id,
 )
 from app.routes import projects as proj  # noqa: E402
+from app.routes import memory as memory_routes  # noqa: E402
 from app.routes.memory import _estimate_tokens  # noqa: E402
-from app.services import fact_log  # noqa: E402
+from app.services import fact_log, facts  # noqa: E402
 
 PID = "kode-repo"
 NOW = datetime(2026, 12, 15, tzinfo=timezone.utc)
@@ -297,6 +300,52 @@ def check_token_estimate() -> None:
     print("9 OK  English estimates unchanged, Vietnamese no longer undercounted")
 
 
+def check_context_budget() -> None:
+    """200 long messages took 194 renderings of the block, five seconds in which nobody was answered."""
+    found = SimpleNamespace(
+        edges=[SimpleNamespace(uuid=f"e{i}", fact=f"sự thật {i} " * (i % 5 + 1), valid_at=NOW, invalid_at=None)
+               for i in range(9)],
+        nodes=[SimpleNamespace(name=f"n{i}", summary="s" * 90 * (i % 3)) for i in range(7)],
+        episodes=[SimpleNamespace(source_description="dev", content=f"{i} " + "x" * 700 * (i % 4)) for i in range(60)],
+    )
+    code = [{"rel_path": f"a{i}.go", "content": "y" * 300} for i in range(4)]
+    render, rendered = memory_routes._render_context, []
+
+    def one_by_one(budget: int) -> dict[str, int]:
+        block, all_of_it = memory_routes._assemble_context(found, {}, 0, code)
+        left = dict(all_of_it["offered"])
+        lists = {"facts": [{"fact": e.fact, "valid_at": str(e.valid_at), "invalid_at": "Present", "contributed_by": []}
+                           for e in found.edges],
+                 "entities": [{"entity_name": n.name, "summary": n.summary} for n in found.nodes],
+                 "episodes": [vars(e) for e in found.episodes], "code": list(code)}
+        assert render(**lists) == block
+        for name in ("episodes", "code", "entities", "facts"):
+            while lists[name] and _estimate_tokens(render(**lists)) > budget:
+                lists[name].pop()
+                left[name] -= 1
+        return left
+
+    memory_routes._render_context = lambda *a, **kw: (rendered.append(1), render(*a, **kw))[1]
+    try:
+        for budget in (60, 150, 260, 500, 900, 1500, 4000, 12_000, 10**6):
+            rendered.clear()
+            block, report = memory_routes._assemble_context(found, {}, budget, code)
+            assert report["kept"] == one_by_one(budget), (budget, report["kept"])
+            assert _estimate_tokens(block) <= budget and len(rendered) < 30, len(rendered)
+    finally:
+        memory_routes._render_context = render
+    print("11 OK  the context is cut to its budget in a few steps")
+
+
+def check_names() -> None:
+    for one, other in (("Hóa đơn", "Hoá đơn"), ("Thủy điện  Hòa Bình", "thuỷ điện  hoà bình "), ("Khóa", "KHOÁ")):
+        assert one != other and facts._key(one) == facts._key(other), (one, other)
+        assert other.strip().lower() in facts._spellings(one), "it is looked for as it may be stored"
+    assert "hóa đơn thuỷ" in facts._spellings("Hóa đơn thuỷ"), "a name that has both ways in it"
+    assert len({facts._key(n) for n in ("mã", "ma", "má", "của", "cua", "quá", "qua", "Café", "Cafe")}) == 9
+    print("12 OK  a name is the same in both ways to place its tone marks, and no other name is")
+
+
 if __name__ == "__main__":
     check_feed()
     check_snapshot()
@@ -304,4 +353,6 @@ if __name__ == "__main__":
     check_token_estimate()
     check_instance()
     check_restored_backup()
+    check_context_budget()
+    check_names()
     print("\ntest_feed OK")
