@@ -1,6 +1,7 @@
 """Self-check for what an agent sees of the MCP server. Run with: python -m app.test_mcp_facts
 
-remember_fact must send one complete fact to /facts and say plainly when it was not stored, the
+remember_fact must send one complete fact to /facts and say plainly when it was not stored, every
+tool must explain that the project is not an argument, the
 instructions must fit what clients show, they and the skills must name only tools that exist, and
 every tool must say whether it reads, writes or deletes. Stubs httpx; needs no backend.
 """
@@ -17,6 +18,7 @@ os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
 
 import httpx  # noqa: E402
 from fastmcp import Client  # noqa: E402
+from fastmcp.exceptions import ToolError  # noqa: E402
 from fastmcp.skills import SkillsClientExtension  # noqa: E402
 
 import mcp_server  # noqa: E402
@@ -63,6 +65,18 @@ async def check() -> None:
             assert said.startswith("Not stored"), said
 
         tools = {t.name: t for t in await client.list_tools()}
+        # An agent reads "the project" and passes one. Each tool then says where it comes from, and
+        # "Invalid request parameters", which looks like a broken server, comes from none.
+        for name, tool in tools.items():
+            args = {a: "x" for a in tool.input_schema.get("required", [])}
+            try:
+                await client.call_tool(name, {**args, "project_id": "p1"})
+                raise AssertionError(f"{name} went ahead for the project it was passed")
+            except ToolError as e:
+                assert "Do not pass project_id" in str(e), f"{name}: {e}"
+        sent.clear()
+        await remember(subject="a", relation="b", object="c", project_id=None)
+        assert sent, "null is no project"
         for name, tool in tools.items():
             hints = tool.annotations
             assert hints is not None and hints.read_only_hint == (name in READS), name

@@ -1,4 +1,4 @@
-"""Authentication endpoint — /auth/login for the single admin account."""
+"""Authentication endpoints — /auth/login and /auth/logout for the single admin account."""
 
 import datetime
 import functools
@@ -7,10 +7,19 @@ import secrets
 import threading
 from collections import Counter
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Security, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
-from app.auth import create_access_token, get_password_hash, password_mark, verify_password
+from app.auth import (
+    create_access_token,
+    end_session,
+    get_current_user,
+    get_password_hash,
+    password_mark,
+    security,
+    verify_password,
+)
 from app.config import settings
 from app.dependencies import get_db
 from app.models.database import DBLoginAttempt, DBUser
@@ -171,6 +180,8 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         "user_id": user.id,
         "role": user.role,
         "pw": password_mark(user),
+        # Two sign-ins of one second would get the same token, and end together.
+        "jti": secrets.token_hex(16),
     }
     access_token = create_access_token(data=token_data)
 
@@ -180,3 +191,13 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         role=user.role,
         username=user.username,
     )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    credentials: HTTPAuthorizationCredentials = Security(security),
+    _: DBUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    """End the session whose token this is. It answers 401 from then on."""
+    end_session(credentials.credentials, db)

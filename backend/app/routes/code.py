@@ -27,24 +27,32 @@ TREE_ID_PATTERN = r"^[a-f0-9]{32}$"
 
 
 class BodyLimitRoute(APIRoute):
-    """Answer 413 for a body over MAX_BODY_BYTES, counting the stream itself so a chunked
-    request without Content-Length is capped too, before anything is parsed."""
+    """Answer 413 for a body over ``limit``, counting the stream itself so a chunked request
+    without Content-Length is capped too, while it is read and before all of it is kept."""
+
+    def limit(self) -> tuple[int, str]:
+        """The bytes a body may have, and what a client reads when it has more."""
+        return MAX_BODY_BYTES, f"body over {MAX_BODY_BYTES} bytes"
 
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def limited(request: Request):
+            most, detail = self.limit()
             declared = request.headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-                raise HTTPException(status_code=413, detail=f"body over {MAX_BODY_BYTES} bytes")
-            parts, size = [], 0
-            async for part in request.stream():
-                size += len(part)
-                if size > MAX_BODY_BYTES:
-                    raise HTTPException(status_code=413, detail=f"body over {MAX_BODY_BYTES} bytes")
-                parts.append(part)
-            request._body = b"".join(parts)  # what Request.body() caches; the handler reads it
-            return await handler(request)
+            if declared.isdigit() and int(declared) > most:
+                raise HTTPException(status_code=413, detail=detail)
+            size = 0
+
+            async def receive():
+                nonlocal size
+                message = await request.receive()
+                size += len(message.get("body") or b"")
+                if size > most:
+                    raise HTTPException(status_code=413, detail=detail)
+                return message
+
+            return await handler(Request(request.scope, receive))
 
         return limited
 

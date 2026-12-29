@@ -18,7 +18,7 @@ globalThis.fetch = (async (url: string, init: Init) => {
   return { status: nextStatus, ok: nextStatus < 400 } as Response;
 }) as unknown as typeof fetch;
 
-const { normalizeApiBase, jwtFetch, mcpUrl, errorText, SESSION_EXPIRED_EVENT } = await import(
+const { normalizeApiBase, jwtFetch, mcpUrl, endSession, errorText, SESSION_EXPIRED_EVENT } = await import(
   "./api.ts"
 );
 
@@ -57,6 +57,17 @@ assert.deepEqual(fired, [SESSION_EXPIRED_EVENT]);
 nextStatus = 500;
 await jwtFetch("/projects", "tok");
 assert.equal(fired.length, 1, "only 401 signs the user out");
+
+// Signing out ends the session on the server too. It was over already, or the server is away:
+// neither is news to somebody who has just signed out.
+nextStatus = 401;
+await endSession("mine");
+assert.deepEqual([lastUrl, lastInit.method, lastInit.headers?.Authorization], ["/auth/logout", "POST", "Bearer mine"]);
+assert.equal(fired.length, 1, "a sign-out is no expired session");
+const answering = globalThis.fetch;
+globalThis.fetch = (async () => { throw new TypeError("Failed to fetch"); }) as unknown as typeof fetch;
+await endSession("mine");
+globalThis.fetch = answering;
 
 // Texts written for a person pass as they are; the ones for programs do not reach the page.
 assert.equal(errorText("Project not found", "Could not delete the project."), "Project not found");

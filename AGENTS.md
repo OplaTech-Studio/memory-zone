@@ -89,6 +89,8 @@ frontend/src/
 - Run exactly one server process. Syncs of a checkout are serialized by an in-process `asyncio.Lock` per `(repo_key, tree_id)`, and the ingestion workers are threads of the same process. A second uvicorn worker or replica breaks both.
 - Keep every MCP tool `async def` over `httpx.AsyncClient`. Synchronous tools calling the API over loopback exhaust anyio's thread pool once several agents call at once, and calls start timing out.
 - The MCP layer has no privileges of its own. `mcp_app.py` validates the Bearer key and forwards the caller's `Authorization` header unchanged to the REST API, so a tool can never do more than the caller's key allows. Key lookups are cached for `MCP_KEY_CACHE_SECONDS` (default 60), so a revoked key keeps working for up to that long.
+- `POST /auth/logout` ends the session whose token it is sent with, and no other. The row that says so is in `schema_marks`, next to those of revoked default keys.
+- A stop has about 20 seconds: `GRACEFUL_SHUTDOWN_SECONDS` for open connections and once more for all workers together. Kubernetes kills after 30, so nothing that waits may be added per worker.
 
 ### Memory
 

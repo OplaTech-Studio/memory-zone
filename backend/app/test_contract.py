@@ -32,11 +32,11 @@ from graphiti_core.search.search_config import SearchResults  # noqa: E402
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware  # noqa: E402
 
 import mcp_server  # noqa: E402
-from app.auth import hash_api_key  # noqa: E402
+from app.auth import create_access_token, hash_api_key, password_mark  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import (  # noqa: E402
-    DBAPIKey, DBIngestionJob, DBProject, SessionLocal, init_db,
+    DBAPIKey, DBIngestionJob, DBProject, DBUser, SessionLocal, init_db,
 )
 from app.routes import memory as memory_routes  # noqa: E402
 from app.services import facts as facts_service, forgetting  # noqa: E402
@@ -466,7 +466,22 @@ def check_sign_in() -> None:
     assert works(session)
     restart("owner", "second-password")
     assert not works(session), "a session outlives the password it was opened with"
-    session = sign_in("owner", "second-password").json()["access_token"]
+    # Signing out ends that session and no other, not even one that began in the same second.
+    session, other = (sign_in("owner", "second-password").json()["access_token"] for _ in range(2))
+    leave = client.post("/auth/logout", headers={"Authorization": f"Bearer {other}"})
+    assert leave.status_code == 204, leave.text
+    # The last letter of a signature can be another one that means the same.
+    twins = [other[:-1] + c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"]
+    assert not any(works(t) for t in twins), "a token works after its session was signed out"
+    assert works(session), "signing out ended another session"
+    assert client.post("/auth/logout", headers={"Authorization": f"Bearer {other}"}).status_code == 401
+    assert client.post("/auth/logout", headers=AUTH).status_code == 401, "a key is no session"
+    before_ids = {"sub": "owner", "pw": password_mark(SessionLocal().query(DBUser).filter_by(username="owner").one())}
+    old = create_access_token(before_ids)  # as the version before made it
+    assert works(old)
+    client.post("/auth/logout", headers={"Authorization": f"Bearer {old}"})
+    assert not works(old) and works(session)
+    print("ok: signing out ends that session on the server")
     restart("other", "third-password")
     assert sign_in("owner", "second-password").status_code == 401, "the old login still works"
     assert not works(session)

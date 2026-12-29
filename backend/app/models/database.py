@@ -337,7 +337,8 @@ class DBWorkItem(Base):
 
 
 class DBSchemaMark(Base):
-    """One-time maintenance steps that already ran (for example the project_groups backfill)."""
+    """What has happened once and for all: maintenance steps that already ran (for example the
+    project_groups backfill), a default key that was revoked, a session that was signed out."""
 
     __tablename__ = "schema_marks"
 

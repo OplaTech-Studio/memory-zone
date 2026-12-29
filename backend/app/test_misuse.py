@@ -291,6 +291,146 @@ def check_text_in_boxes() -> None:
     assert kb.parse_document("a.docx", out.getvalue()) == "Cover\n\neu-west\tAna\n\nIn a box\n\nRegion | eu-west-1"
 
 
+def check_headers_and_footers() -> None:
+    """Each line that stands above or below the pages is told once, however many sections have it."""
+    import docx
+    from docx.oxml import parse_xml
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+    def number(shown: int) -> list:
+        """The number of the page, as Word stores it with what it last showed."""
+        return [parse_xml(f"<w:r {w}>{x}</w:r>") for x in (
+            '<w:fldChar w:fldCharType="begin"/>', "<w:instrText> PAGE </w:instrText>",
+            '<w:fldChar w:fldCharType="separate"/>', f"<w:t>{shown}</w:t>", '<w:fldChar w:fldCharType="end"/>')]
+
+    doc = docx.Document()
+    doc.add_paragraph("Rotate the key every 90 days.")
+    for n, name in enumerate(("Handbook", "Handbook", "Appendix")):
+        section = doc.sections[0] if n == 0 else doc.add_section()
+        section.header.is_linked_to_previous = section.footer.is_linked_to_previous = False
+        section.header.paragraphs[0].text = f"ACME {name}"
+        section.footer.paragraphs[0].text = "Internal, page "
+        section.footer.paragraphs[0]._p.extend(number(n + 3))
+        section.footer.add_paragraph()._p.append(parse_xml(
+            f'<w:fldSimple {w} w:instr=" PAGE "><w:r><w:t>{n + 3}</w:t></w:r></w:fldSimple>'))
+    doc.add_section()  # has those of the section before
+    doc.sections[0].first_page_header.paragraphs[0].text = "Not shown: the first page is like the others"
+    doc.sections[1].different_first_page_header_footer = True
+    doc.sections[1].first_page_header.is_linked_to_previous = False
+    doc.sections[1].first_page_header.paragraphs[0].text = "Draft"
+    out = io.BytesIO()
+    doc.save(out)
+    said = kb.parse_document("a.docx", out.getvalue())
+    assert said == "ACME Handbook\n\nInternal, page\n\nDraft\n\nACME Appendix\n\nRotate the key every 90 days.", said
+    empty = docx.Document()
+    empty.sections[0].header.paragraphs[0].text = "ACME"
+    out = io.BytesIO()
+    empty.save(out)
+    assert "no text" in refused("scan.docx", out.getvalue()), "pictures under a header were taken for a text"
+
+
+def check_large_upload() -> None:
+    """A file that is too large is refused on its way in, and not after it has filled the disk."""
+    limit, settings.kb_max_upload_bytes = settings.kb_max_upload_bytes, 300_000
+    read = 0
+
+    def form(size: int):
+        nonlocal read
+        yield (b'--x\r\nContent-Disposition: form-data; name="project_id"\r\n\r\napp\r\n--x\r\n'
+               b'Content-Disposition: form-data; name="file"; filename="big.txt"\r\n\r\n')
+        for _ in range(size // 10_000):
+            read += 10_000
+            yield b"0123456789" * 1000
+        yield b"\r\n--x--\r\n"
+
+    async def send(size: int) -> int:
+        nonlocal read
+        read = 0
+        parts, status = form(size), []
+
+        async def receive():
+            part = next(parts, None)
+            return {"type": "http.request", "body": part or b"", "more_body": part is not None}
+
+        async def answer(message):
+            if message["type"] == "http.response.start":
+                status.append(message["status"])
+
+        await api({
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": "/kb/documents", "raw_path": b"/kb/documents", "query_string": b"", "root_path": "",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=x"),
+                        (b"authorization", KEY["Authorization"].encode())],
+            "client": ("127.0.0.1", 1), "server": ("t", 80),
+        }, receive, answer)
+        return status[0]
+
+    try:
+        assert asyncio.run(send(5_000_000)) == 413 and read < 400_000, f"{read} bytes were taken in first"
+        assert asyncio.run(send(300_000)) == 200, "a file of just the size that is allowed"
+        declared = client.post("/kb/documents", headers=KEY, data={"project_id": "app"},
+                               files={"file": ("big.txt", b"x" * 400_000)})
+        assert (declared.status_code, declared.json()["detail"]) == (
+            413, "File is larger than the 300000 byte limit")
+    finally:
+        settings.kb_max_upload_bytes = limit
+
+
+def check_community_forgets() -> None:
+    """What is deleted is not told by the community of its entities either. A fact that only ended
+    leaves it: that is what a community was, until it is made anew."""
+    from app.services import forgetting
+
+    asked = []
+
+    async def execute_query(query, **params):
+        asked.append((query, params))
+        ends = query == forgetting._ENDS and [{
+            "uuid": "0" * 32, "fact": "x", "nodes": ["a", "b"], "episodes": ["e"], "current": True,
+            "communities": ["c2", "c1", "c1"],
+        }]
+        return SimpleNamespace(records=ends or [])
+
+    graph = SimpleNamespace(
+        driver=SimpleNamespace(execute_query=execute_query),
+        edges=SimpleNamespace(entity=SimpleNamespace(delete_by_uuids=nothing)),
+    )
+    for do, cleared in ((forgetting.delete_facts, [["c1", "c2"]]), (forgetting.forget_ended, [])):
+        asked.clear()
+        asyncio.run(do(graph, ["0" * 32]))
+        assert [p["uuids"] for q, p in asked if q == forgetting._FORGET_COMMUNITIES] == cleared, do
+
+
+def check_stop() -> None:
+    """The counts are written before a job that is still running is waited for: the process may be
+    killed meanwhile. And once more after it."""
+    from app import main as service_main
+
+    did = []
+
+    async def graph(**_):
+        async def close():
+            did.append("close")
+        return SimpleNamespace(driver=Driver(), embedder=None, close=close)
+
+    kept = {n: getattr(service_main, n) for n in ("init_graphiti", "start_workers", "stop_workers", "flush_token_usage")}
+    service_main.init_graphiti = graph
+    service_main.start_workers = lambda: []
+    service_main.stop_workers = lambda _: did.append("wait")
+    service_main.flush_token_usage = lambda force: did.append("count")
+
+    async def run():
+        async with service_main.lifespan(api):
+            pass
+
+    try:
+        asyncio.run(run())
+    finally:
+        for name, value in kept.items():
+            setattr(service_main, name, value)
+    assert did == ["count", "wait", "count", "close"], did
+
+
 def check_other_machines() -> None:
     from app.models.database import DBWorkItem
     from app.services.work import KEEP, replace_item
@@ -404,7 +544,9 @@ def main() -> None:
     start()
     check_revoked_key_stays_revoked(check_sign_in())
     for check in (check_neighbours, check_ids_with_a_path, check_messages, check_documents,
-                  check_two_uploads_at_once, check_text_in_boxes, check_other_machines, check_models, check_numbers, check_code, check_facts, check_hook):
+                  check_two_uploads_at_once, check_text_in_boxes, check_headers_and_footers, check_large_upload,
+                  check_community_forgets, check_other_machines, check_models, check_numbers, check_code,
+                  check_facts, check_hook, check_stop):
         check()
         print(f"ok: {check.__name__[6:].replace('_', ' ')}")
     print("test_misuse: OK")

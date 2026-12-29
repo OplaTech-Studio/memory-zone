@@ -47,6 +47,23 @@ export async function jwtFetch(
   return res;
 }
 
+/**
+ * Ends the session on the server, where its token would work for a day: also a copy of it, or
+ * one left in the browser of another machine. Never throws. Whoever signs out is signed out here
+ * at once, also when the server is away, and a 401 only says that the session was over before.
+ */
+export async function endSession(token: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      keepalive: true, // the page may be closed right after
+    });
+  } catch {
+    // The token then ends by itself, a day after the sign-in.
+  }
+}
+
 /** What every view says when fetch() itself fails. */
 export const NO_CONNECTION = "Could not reach the server. Check your connection and try again.";
 

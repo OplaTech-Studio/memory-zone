@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
-import { API_BASE, NO_CONNECTION, SESSION_EXPIRED_EVENT, errorText } from "@/lib/api";
+import { API_BASE, NO_CONNECTION, SESSION_EXPIRED_EVENT, endSession, errorText } from "@/lib/api";
 
 export function useAuth() {
   const [token, setToken] = useState<string | null>(null);
@@ -35,12 +35,17 @@ export function useAuth() {
     }
   }, [loginUsername, loginPassword]);
 
-  const handleLogout = useCallback(() => {
+  const forgetSession = useCallback(() => {
     setToken(null);
     setUsername(null);
     localStorage.removeItem("token");
     localStorage.removeItem("username");
   }, []);
+
+  const handleLogout = useCallback(() => {
+    if (token) void endSession(token);
+    forgetSession();
+  }, [forgetSession, token]);
 
   // Restore an existing session only — every visitor must sign in explicitly.
   useEffect(() => {
@@ -57,12 +62,12 @@ export function useAuth() {
     const onExpired = (e: Event) => {
       // A slow answer to a request of the session before says nothing about this one.
       if ((e as CustomEvent).detail !== token) return;
-      handleLogout();
+      forgetSession();
       setLoginError("Your session has expired. Sign in again.");
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
-  }, [handleLogout, token]);
+  }, [forgetSession, token]);
 
   return {
     token,

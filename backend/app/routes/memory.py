@@ -45,6 +45,7 @@ from app.models.schemas import (
     RetrieveContextRequest,
     SearchRequest,
 )
+from app.routes.code import BodyLimitRoute
 from app.services import code_graph, code_index, reranker
 from app.services.kb import (
     DOC_SAGA_PREFIX,
@@ -63,6 +64,9 @@ from app.services.search_words import is_sure
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Memory"])
+
+# What the form of an upload may have beside the file: its other fields, and the lines between them.
+FORM_BYTES = 64 * 1024
 
 
 def _record_retrieval(project_id: str, token_estimate: int) -> None:
@@ -1120,7 +1124,15 @@ async def _republish(
     ]
 
 
-@router.post("/kb/documents")
+class _UploadRoute(BodyLimitRoute):
+    """The whole file is on the disk before the handler runs, so what is too large has to be
+    refused on its way in."""
+
+    def limit(self) -> tuple[int, str]:
+        most = settings.kb_max_upload_bytes
+        return most + FORM_BYTES, f"File is larger than the {most} byte limit"
+
+
 async def upload_document(
     project_id: str = Form(...),
     file: UploadFile = File(...),
@@ -1173,6 +1185,11 @@ async def upload_document(
         return await _take_in(
             db, project_id, doc_id, bool(chosen), filename, data, title, force, api_user.username
         )
+
+
+router.add_api_route(
+    "/kb/documents", upload_document, methods=["POST"], route_class_override=_UploadRoute
+)
 
 
 async def _take_in(

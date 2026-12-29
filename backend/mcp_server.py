@@ -9,6 +9,7 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers, get_http_request
+from fastmcp.server.middleware import Middleware
 from fastmcp.skills.provider import SkillsDirectoryProvider
 
 from app.config import settings
@@ -149,6 +150,21 @@ def _reject_project_id(project_id: str | None) -> None:
             "this connection, and one connection serves exactly one project. Retry without it. "
             f"This connection is bound to project {_resolve_project_id()!r}."
         )
+
+
+class _NoProjectArgument(Middleware):
+    """The same answer from every tool, also from those that do not list the argument: a new one
+    in their schema would have clients that pin the tools ask their user again."""
+
+    async def on_call_tool(self, context, call_next):
+        args = context.message.arguments or {}
+        if "project_id" in args:
+            _reject_project_id(args["project_id"])
+            del args["project_id"]  # null says nothing
+        return await call_next(context)
+
+
+mcp.add_middleware(_NoProjectArgument())
 
 
 @mcp.tool(annotations=WRITES)

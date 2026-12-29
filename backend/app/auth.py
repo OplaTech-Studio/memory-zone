@@ -11,7 +11,7 @@ from passlib.context import CryptContext
 from sqlalchemy.orm import Session, selectinload
 
 from app.dependencies import get_db
-from app.models.database import DBAPIKey, DBUser
+from app.models.database import DBAPIKey, DBSchemaMark, DBUser, utcnow
 from app.config import settings
 
 # Security schemes
@@ -54,6 +54,22 @@ def hash_api_key(key: str) -> str:
 def password_mark(user: DBUser) -> str:
     """Stands in a session for the password it was opened with, so that a new password ends it."""
     return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:16]
+
+
+def _ended_mark(token: str) -> str:
+    """The row that says a session was signed out. Without the signature, which can be written in
+    more than one way."""
+    return f"ended:{hashlib.sha256(token.rpartition('.')[0].encode()).hexdigest()}"
+
+
+def end_session(token: str, db: Session) -> None:
+    """Refuse this token from now on; other sessions stay. Kept for as long as it would be valid."""
+    over = utcnow() - datetime.timedelta(minutes=2 * ACCESS_TOKEN_EXPIRE_MINUTES)
+    db.query(DBSchemaMark).filter(
+        DBSchemaMark.name.startswith("ended:"), DBSchemaMark.done_at < over
+    ).delete(synchronize_session=False)
+    db.merge(DBSchemaMark(name=_ended_mark(token)))
+    db.commit()
 
 
 def create_access_token(data: dict[str, Any], expires_delta: datetime.timedelta | None = None) -> str:
@@ -100,7 +116,7 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
         )
-    if payload.get("pw") != password_mark(user):
+    if payload.get("pw") != password_mark(user) or db.get(DBSchemaMark, _ended_mark(token)):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="This session has ended, sign in again",
