@@ -15,12 +15,15 @@ What this pins, in the order the failures actually cost something:
    would create a document row, a saga and zero facts while answering 200. The team would
    believe their handbook is in memory and get nothing back from it, forever.
 
-4. **The removal is queued first, and the chunks wait for it.** That they also do when it has to
+4. **What belongs to a version is not told by the clock.** It can be set back between an upload and
+   its jobs, and the failed ones were then not seen, nor tried again.
+
+5. **The removal is queued first, and the chunks wait for it.** That they also do when it has to
    be tried again is what app.test_queue pins. It still carries the time of the upload, for a
    server that is set back to an older version, where the chunks do not wait: without it, that
    one would delete part of the upload that just replaced the document.
 
-5. **A document is project-level.** Chunks must be queued with ``agent_id=None`` or only one
+6. **A document is project-level.** Chunks must be queued with ``agent_id=None`` or only one
    agent can read the document, with nothing logged.
 
 Stubs the upload file and the broker, and uses SQLite: no Kafka, Postgres, Neo4j or LLM.
@@ -493,6 +496,46 @@ def test_delete_queues_the_graph_sweep():
         assert e.status_code == 404, e.status_code
     db.close()
     print("ok: delete removes the index row and queues the graph sweep")
+
+
+def test_a_clock_that_is_set_back_hides_no_job():
+    import datetime
+    from types import SimpleNamespace
+
+    from app import worker
+    from app.models import database
+    from app.services.queue import decode, encode
+
+    db, user = _fresh_db()
+    body = b"# A\n\none\n\n# B\n\ntwo"
+    kw = dict(project_id=PID, doc_id=None, title=None, force=False, api_user=user, db=db)
+
+    def run(messages, *outcomes):
+        for message, outcome in zip([decode(encode(m)) for m in messages], outcomes, strict=True):
+            assert worker._claim(message) == (True, 1)
+            worker._finish(message["job_id"], outcome)
+
+    def shown() -> tuple[int, int]:
+        row = list_documents(project_id=PID, api_user=user, db=db)["documents"][0]
+        return row["pending"], row["failed"]
+
+    try:
+        asyncio.run(upload_document(file=_Upload("a.md", body), **kw))
+        an_hour_ago = lambda tz: datetime.datetime.now(tz) - datetime.timedelta(hours=1)  # noqa: E731
+        database.datetime = SimpleNamespace(UTC=datetime.UTC, datetime=SimpleNamespace(now=an_hour_ago))
+        run(published, "done", "failed")
+        assert shown() == (0, 1), shown()
+        published.clear()
+        again = asyncio.run(upload_document(file=_Upload("a.md", body), **kw))
+        assert again["status"] == "success", f"a part failed, and nothing is tried again: {again}"
+        # One part is kept. What the version before left behind does not count for this one.
+        assert shown() == (1, 0), shown()
+        run(published, "failed", "done")
+        assert shown() == (0, 1), f"the removal failed: {shown()}"
+    finally:
+        database.datetime = datetime
+    db.close()
+    print("ok: a clock that is set back hides no job of a document, and counts no older one")
 
 
 def _make_pptx(slides: list[list[str]]) -> bytes:
@@ -1038,6 +1081,7 @@ if __name__ == "__main__":
     test_document_detail_survives_a_dead_graph()
     test_oversized_document_is_refused()
     test_delete_queues_the_graph_sweep()
+    test_a_clock_that_is_set_back_hides_no_job()
     test_pptx_reads_slides_and_nothing_else()
     test_xlsx_keeps_values_and_says_what_it_cut()
     test_unchanged_upload_costs_nothing()

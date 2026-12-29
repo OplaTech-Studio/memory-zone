@@ -84,6 +84,7 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
     the process died before its queue row was deleted. Running it again would duplicate the
     episode and its LLM bill. It is None when the ledger could not be written.
     """
+    queued = payload.get("produced_at")  # in UTC
     db = SessionLocal()
     try:
         job = db.query(DBIngestionJob).filter(DBIngestionJob.id == payload["job_id"]).first()
@@ -102,6 +103,9 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
                         sweep_saga(doc_id_of(payload.get("saga")) or "")
                         if payload.get("kind") == KB_DELETE else payload.get("saga")
                     ),
+                    # Not before it was queued, also when the clock was set back since: a document
+                    # counts the jobs that were started after its last upload.
+                    created_at=max(utcnow(), queued.replace(tzinfo=None)) if queued else utcnow(),
                 )
             )
             db.commit()

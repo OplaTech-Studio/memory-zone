@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -24,8 +24,9 @@ from graphiti_core.search.search_filters import (
     SearchFilters,
 )
 from graphiti_core.prompts.prompt_helpers import to_prompt_json
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.auth import verify_caller
 from app.config import settings
@@ -35,8 +36,10 @@ from app.models.database import (
     DBIngestionJob,
     DBKbDocument,
     DBKbDocumentChunk,
+    DBQueueItem,
     DBUser,
     SessionLocal,
+    utcnow,
 )
 from app.models.schemas import (
     AddMessageRequest,
@@ -924,8 +927,8 @@ async def _kb_publish(
     keep_hashes: dict[str, int] | None = None,
     version: datetime | None = None,
 ) -> str:
-    """Queue one knowledge-base job. Returns the job id. ``version`` is when the document was
-    saved that a chunk belongs to: one of a version that was replaced meanwhile is dropped.
+    """Queue one knowledge-base job. Returns the job id. ``version`` is that of the document it
+    belongs to (``_new_version``): a chunk of one that was replaced meanwhile is dropped.
 
     The queue is consumed in order, and a document's removal that is tried again does not let
     the chunks replacing it pass (``queue.next_item``), so it only removes the previous version.
@@ -954,6 +957,21 @@ async def _kb_publish(
         payload["keep_hashes"] = keep_hashes
     await publish(payload)
     return job_id
+
+
+def _new_version(db: Session, project_id: str, doc_id: str) -> datetime:
+    """The time that a new version of a document is known by. A job counts for it when it was
+    started later, so this is later than every job of the versions before, also of those that were
+    started before the clock was set back. ``worker._claim`` sees to the other side."""
+    last = (
+        db.query(func.max(DBIngestionJob.created_at))
+        .filter(
+            DBIngestionJob.group_id == project_id,
+            DBIngestionJob.saga.in_([saga_for(doc_id), sweep_saga(doc_id)]),
+        )
+        .scalar()
+    )
+    return max(utcnow(), last + timedelta(microseconds=1)) if last else utcnow()
 
 
 def _chunk_sha256(body: str) -> str:
@@ -1116,7 +1134,8 @@ async def _republish(
 ):
     """Remove a document's obsolete episodes, then queue the new chunks. Returns the job ids."""
     await _kb_publish(
-        project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes
+        project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes,
+        version=cutoff,
     )
     return [
         await _kb_publish(project_id, saga, username, kind=INGEST, message=body, version=cutoff)
@@ -1289,7 +1308,7 @@ async def _take_in(
     saga = saga_for(doc_id)
     # One instant for the whole upload: it is the version that the document and its chunks carry,
     # and a chunk of another one is dropped. See _is_stale in app/worker.py.
-    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    base = _new_version(db, project_id, doc_id)
     old_chunk_total = existing.chunks if existing else 0
     plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
         db=db,
@@ -1691,7 +1710,7 @@ async def _edit(doc_id: str, req: KbEditRequest, api_user: DBUser, db: Session) 
     db.commit()
     chunks = await asyncio.to_thread(_chunk_or_refuse, text, title)
 
-    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    base = _new_version(db, req.project_id, doc_id)
     plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
         db=db,
         project_id=req.project_id,
@@ -1783,7 +1802,7 @@ async def reingest_document(
     text, title = (unicodedata.normalize("NFC", t) for t in (row.text, row.title))
     db.commit()
     chunks = await asyncio.to_thread(_chunk_or_refuse, text, title)
-    base = datetime.now(timezone.utc).replace(tzinfo=None)
+    base = _new_version(db, project_id, doc_id)
     row.chunks = len(chunks)
     row.reused_chunks = 0
     row.updated_at = base
