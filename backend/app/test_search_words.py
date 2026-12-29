@@ -18,6 +18,7 @@ from graphiti_core.driver.neo4j.operations.entity_node_ops import Neo4jEntityNod
 from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: E402
 
 from app.services import search_words  # noqa: E402
+from app.services.communities import communities_of  # noqa: E402
 from app.services.search_words import MAX_CLAUSES, word_query  # noqa: E402
 
 
@@ -148,7 +149,9 @@ def main() -> None:
     assert len(seen) == 4
     for query in seen:
         assert "properties(" not in query and "_embedding: null} AS attributes" in query, query
-    print("10 OK  facts and entities are read without their embeddings")
+    asyncio.run(communities_of(Driver(), ["p"]))
+    assert len(seen) == 5 and "null AS name_embedding" in seen[4] and "c.name_embedding" not in seen[4], seen[4:]
+    print("10 OK  facts, entities and communities are read without their embeddings")
 
     print("test_search_words: OK")
 

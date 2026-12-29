@@ -185,6 +185,7 @@ _FACT_RETURNS = get_entity_edge_return_query(NEO4J).replace(
     "properties(e) AS attributes", "e {.*, fact_embedding: null} AS attributes")
 _ENTITY_RETURNS = get_entity_node_return_query(NEO4J).replace(
     "properties(n) AS attributes", "n {.*, name_embedding: null} AS attributes")
+COMMUNITY_RETURNS = COMMUNITY_NODE_RETURN.replace("c.name_embedding AS", "null AS")
 
 
 class _Kind(NamedTuple):
@@ -210,7 +211,7 @@ _EPISODES = _Kind(
 )
 _COMMUNITIES = _Kind(
     "community_name", "(c:Community)", "c", ("name",),
-    COMMUNITY_NODE_RETURN, get_community_node_from_record,
+    COMMUNITY_RETURNS, get_community_node_from_record,
 )
 
 

@@ -29,6 +29,7 @@ from app.models.database import (
 from app.models.schemas import ProjectCreate, ProjectCreated, ProjectResponse, ProjectUpdate
 from app.routes.code import BodyLimitRoute
 from app.services import code_index
+from app.services.communities import communities_of
 from app.services.fact_log import hydrate_edges, latest_seq, log_reset, read_changes
 from app.services.queue import COMMUNITIES, publish
 from app.services.work import forget_items
@@ -968,7 +969,7 @@ async def get_project_communities(
     try:
         gids = await resolve_group_ids(project_id, agent_id)
         communities = enforce_scope(
-            await graphiti.nodes.community.get_by_group_ids(gids), project_id, "/communities"
+            await communities_of(graphiti.driver, gids), project_id, "/communities"
         )
         return {
             "status": "success",

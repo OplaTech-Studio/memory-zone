@@ -15,9 +15,12 @@ Here the new communities are complete before the old ones of the project go.
 
 import asyncio
 
+from graphiti_core.nodes import CommunityNode, get_community_node_from_record
 from graphiti_core.prompts.models import Message
 from graphiti_core.utils.maintenance import community_operations
 from pydantic import BaseModel, Field
+
+from app.services.search_words import COMMUNITY_RETURNS
 
 # Communities that are summarized at the same time. Each asks the model several times over, and
 # providers refuse bursts.
@@ -51,6 +54,16 @@ async def _name_topic(llm_client, summary: str) -> str:
 
 # build_community looks it up in its module when it is called.
 community_operations.generate_summary_description = _name_topic
+
+
+async def communities_of(driver, group_ids: list[str]) -> list[CommunityNode]:
+    """All communities of the groups, newest id first, without their embeddings: graphiti fetches
+    1,000 numbers with each, which nobody here reads, and unpacking them holds up every other request."""
+    records, _, _ = await driver.execute_query(
+        f"MATCH (c:Community) WHERE c.group_id IN $group_ids RETURN {COMMUNITY_RETURNS} ORDER BY uuid DESC",
+        group_ids=group_ids, routing_="r",
+    )
+    return [get_community_node_from_record(r) for r in records]
 
 
 async def rebuild_communities(graphiti, group_ids: list[str]) -> int:
