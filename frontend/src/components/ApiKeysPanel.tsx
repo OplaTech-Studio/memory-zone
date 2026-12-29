@@ -41,7 +41,7 @@ export default function ApiKeysPanel({
       <div className="p-5 space-y-4">
         <form onSubmit={handleGenerateKey} className="flex items-end gap-2">
           <label className="flex-1 min-w-0">
-            <span className="block text-[11px] font-medium text-muted mb-1">What is it for?</span>
+            <span className="block text-[0.6875rem] font-medium text-muted mb-1">What is it for?</span>
             <input
               type="text"
               required
@@ -71,7 +71,7 @@ export default function ApiKeysPanel({
                     <span className={`text-xs block truncate ${k.name ? "font-medium text-ink" : "text-muted"}`}>
                       {k.name || "No name"}
                     </span>
-                    <span className="block text-[11px] text-muted">
+                    <span className="block text-[0.6875rem] text-muted">
                       <code className="font-mono">{k.prefix}</code>
                       {" · "}
                       <span className="whitespace-nowrap">created {formatDate(k.created_at)}</span>
@@ -88,7 +88,7 @@ export default function ApiKeysPanel({
                 </li>
               ))}
             </ul>
-            <p className="text-[11px] text-muted leading-relaxed">
+            <p className="text-[0.6875rem] text-muted leading-relaxed">
               When you revoke a key, every agent that uses it is cut off within a minute. A lost key cannot be shown
               again: revoke it and create a new one.
             </p>

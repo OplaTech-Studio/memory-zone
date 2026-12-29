@@ -194,7 +194,7 @@ python3 ~/.local/bin/mz_auto_hook.py install-git --project-id "${projectId}"
 
         <div className="border border-line rounded-lg overflow-hidden">
           <div className="flex items-center justify-between gap-3 pl-4 pr-2 py-1.5 bg-panel-2 border-b border-line">
-            <span className="text-[11px] text-muted break-words min-w-0">{active.place}</span>
+            <span className="text-[0.6875rem] text-muted break-words min-w-0">{active.place}</span>
             <button
               type="button"
               onClick={copy}

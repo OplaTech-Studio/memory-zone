@@ -139,7 +139,7 @@ export default function DocumentTree({
                     <span className="min-w-0 break-words">
                       <span className="block font-medium text-ink group-hover:underline">{node.name}</span>
                       {node.doc.title !== node.doc.filename && node.doc.title !== node.name && (
-                        <span className="block text-[11px] text-muted">{node.doc.title}</span>
+                        <span className="block text-[0.6875rem] text-muted">{node.doc.title}</span>
                       )}
                     </span>
                   </button>

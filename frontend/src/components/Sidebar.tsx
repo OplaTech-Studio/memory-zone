@@ -76,11 +76,11 @@ export default function Sidebar({
         <div className="flex items-center gap-2.5 min-w-0">
           <span
             aria-hidden="true"
-            className="size-5 rounded-[5px] bg-ink text-canvas flex items-center justify-center text-[11px] font-mono font-semibold shrink-0"
+            className="size-5 rounded-[5px] bg-ink text-canvas flex items-center justify-center text-[0.6875rem] font-mono font-semibold shrink-0"
           >
             M
           </span>
-          <span className="text-[13px] font-semibold tracking-tight text-ink truncate">
+          <span className="text-[0.8125rem] font-semibold tracking-tight text-ink truncate">
             Memory Zone
           </span>
         </div>
@@ -99,7 +99,7 @@ export default function Sidebar({
       <nav aria-label="Primary" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5">
         {NAV.map((section) => (
           <div key={section.label} className="space-y-0.5">
-            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted">
+            <div className="px-2.5 pb-1.5 text-[0.6875rem] font-medium text-muted">
               {section.label}
             </div>
             {section.items.map(({ tab, icon: Icon, label, hint }) => {
@@ -111,7 +111,7 @@ export default function Sidebar({
                   onClick={() => select(tab)}
                   aria-current={active ? "page" : undefined}
                   title={hint}
-                  className={`relative w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
+                  className={`relative w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[0.8125rem] transition-colors cursor-pointer ${
                     active
                       ? "bg-panel-3 text-ink font-medium"
                       : "text-muted hover:text-ink hover:bg-panel-2"
@@ -136,7 +136,7 @@ export default function Sidebar({
         <div className="flex items-center gap-2 min-w-0 px-1.5">
           <span
             aria-hidden="true"
-            className="size-6 rounded-full bg-panel-3 border border-line-strong flex items-center justify-center text-[11px] font-medium text-ink-2 shrink-0"
+            className="size-6 rounded-full bg-panel-3 border border-line-strong flex items-center justify-center text-[0.6875rem] font-medium text-ink-2 shrink-0"
           >
             {username ? Array.from(username)[0].toUpperCase() : "U"}
           </span>

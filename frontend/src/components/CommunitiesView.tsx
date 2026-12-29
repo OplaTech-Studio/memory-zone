@@ -83,7 +83,7 @@ export default function CommunitiesView({
           {shown.map((comm) => (
             <li key={comm.uuid} className="px-5 py-4">
               <h2 className="text-sm font-semibold text-ink">{comm.name}</h2>
-              <p className="mt-1 max-w-3xl text-pretty text-[13px] leading-relaxed text-ink-2">
+              <p className="mt-1 max-w-3xl text-pretty text-[0.8125rem] leading-relaxed text-ink-2">
                 {comm.summary || <span className="text-muted">No summary.</span>}
               </p>
             </li>

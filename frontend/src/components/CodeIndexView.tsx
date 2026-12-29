@@ -287,7 +287,7 @@ function FileList({ token, tree }: TreeProps) {
           className={`${INPUT} sm:w-72`}
         />
         {page && page.files.length < page.total && (
-          <p className="text-[11px] text-muted">
+          <p className="text-[0.6875rem] text-muted">
             The first {page.files.length} of {countFiles(page.total)}. Filter to see others.
           </p>
         )}
@@ -602,7 +602,7 @@ export default function CodeIndexView({
                         {!activeProjectId && `${nameOf(t.repo_key)}, `}
                         Updated {formatAgo(t.updated_at)}
                       </span>
-                      <span className="block text-[11px] text-muted mt-0.5">
+                      <span className="block text-[0.6875rem] text-muted mt-0.5">
                         {countFiles(t.file_count)}
                         {t.pending_files > 0 && (
                           <>

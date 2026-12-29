@@ -142,7 +142,7 @@ export default function FactLedger({
                   <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs text-muted">
                     <span className="flex flex-wrap items-baseline gap-x-2">
                       {filterBy(fact.source_node_name)}
-                      <span className="text-[11px]">{fact.name}</span>
+                      <span className="text-[0.6875rem]">{fact.name}</span>
                       {filterBy(fact.target_node_name)}
                     </span>
                     <span>saved {formatDate(fact.created_at)}</span>

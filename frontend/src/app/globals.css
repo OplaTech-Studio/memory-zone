@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
+/* No size of letters here, and none in px elsewhere: the setting of the browser counts. */
 html {
-  font-size: 16px;
   color-scheme: dark;
 }
 

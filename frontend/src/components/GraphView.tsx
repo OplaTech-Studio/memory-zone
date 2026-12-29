@@ -442,7 +442,7 @@ export default function GraphView({
               >
                 <span aria-hidden="true" className="size-2 rounded-full shrink-0" style={{ background: n.color }} />
                 <span className="truncate flex-1">{n.name}</span>
-                <span className="text-[11px] text-muted tabular-nums shrink-0">{n.degree} connected</span>
+                <span className="text-[0.6875rem] text-muted tabular-nums shrink-0">{n.degree} connected</span>
               </button>
             ))}
           </div>
@@ -494,7 +494,7 @@ export default function GraphView({
         className={`absolute bottom-4 inset-x-4 z-10 flex flex-col gap-2 pointer-events-none [&>*]:pointer-events-auto ${selected ? "max-sm:hidden sm:right-[352px]" : ""}`}
       >
         {children}
-        <p className="text-[11px] text-muted">
+        <p className="text-[0.6875rem] text-muted">
           {data.nodes.length.toLocaleString("en")} entities and {data.links.length.toLocaleString("en")} facts are drawn.
           Choose an entity to read its facts, scroll or pinch to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
           {no3D && " This browser cannot draw in 3D."}
@@ -565,7 +565,7 @@ export default function GraphView({
                   </p>
                   <NoLongerTrue fact={f} />
                   <div className="flex items-center gap-1.5 text-xs text-muted">
-                    <span className="text-[11px] truncate">{f.name}</span>
+                    <span className="text-[0.6875rem] truncate">{f.name}</span>
                     <ArrowRight
                       aria-label={outgoing ? "to" : "from"}
                       className={`w-3 h-3 shrink-0 ${outgoing ? "" : "rotate-180"}`}

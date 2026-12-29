@@ -66,9 +66,9 @@ export default function ProjectSwitcher({
         className="flex items-center gap-2 h-8 pl-2.5 pr-2 rounded-lg border border-line bg-panel-2 hover:border-line-strong transition-colors cursor-pointer max-w-full sm:max-w-64"
       >
         {current ? (
-          <span className="text-[13px] font-medium text-ink truncate">{shortProjectName(current.name)}</span>
+          <span className="text-[0.8125rem] font-medium text-ink truncate">{shortProjectName(current.name)}</span>
         ) : (
-          <span className="text-[13px] text-muted truncate">Choose a project</span>
+          <span className="text-[0.8125rem] text-muted truncate">Choose a project</span>
         )}
         <ChevronsUpDown className="w-3.5 h-3.5 text-muted shrink-0" aria-hidden="true" />
       </button>
@@ -119,8 +119,8 @@ export default function ProjectSwitcher({
                     className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-panel-3 text-left transition-colors cursor-pointer"
                   >
                     <span className="flex-1 min-w-0">
-                      <span className="block text-[13px] font-medium text-ink truncate">{name}</span>
-                      {hasTwin && <span className="block text-[11px] font-mono text-muted truncate">{p.id}</span>}
+                      <span className="block text-[0.8125rem] font-medium text-ink truncate">{name}</span>
+                      {hasTwin && <span className="block text-[0.6875rem] font-mono text-muted truncate">{p.id}</span>}
                     </span>
                     {p.id === projectId && <Check className="w-3.5 h-3.5 text-ink shrink-0" aria-hidden="true" />}
                   </button>
@@ -156,7 +156,7 @@ export default function ProjectSwitcher({
                 </button>
               </div>
               {newName.trim() && (
-                <p id="switcher-new-project-note" className="text-[11px] text-muted px-1 pt-1.5 break-words">
+                <p id="switcher-new-project-note" className="text-[0.6875rem] text-muted px-1 pt-1.5 break-words">
                   {!newId ? (
                     "Use at least one letter from a to z or a digit."
                   ) : taken ? (

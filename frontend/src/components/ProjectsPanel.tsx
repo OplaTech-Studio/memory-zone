@@ -90,7 +90,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
         <h2 className="text-sm font-semibold text-ink">New project</h2>
         <div className="flex flex-wrap gap-2.5 items-start">
           <div className="flex-1 min-w-[200px]">
-            <label htmlFor="new-project-name" className="block text-[11px] font-medium text-muted mb-1">
+            <label htmlFor="new-project-name" className="block text-[0.6875rem] font-medium text-muted mb-1">
               Name
             </label>
             <input
@@ -103,7 +103,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
             />
           </div>
           <div className="flex-1 min-w-[180px]">
-            <label htmlFor="new-project-id" className="block text-[11px] font-medium text-muted mb-1">
+            <label htmlFor="new-project-id" className="block text-[0.6875rem] font-medium text-muted mb-1">
               Id
             </label>
             <input
@@ -118,7 +118,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
               placeholder="e.g. blog-backend"
               className={`${inputCls} w-full font-mono`}
             />
-            <p id="new-project-id-note" className={`text-[11px] pt-1 ${taken || needsId ? "text-amber-300" : "text-muted"}`}>
+            <p id="new-project-id-note" className={`text-[0.6875rem] pt-1 ${taken || needsId ? "text-amber-300" : "text-muted"}`}>
               {taken
                 ? `"${taken.name}" already has this id. Choose another one.`
                 : needsId
@@ -180,15 +180,15 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
                       </div>
                     ) : (
                       <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-semibold text-ink break-words min-w-0">{p.name}</span>
+                        <span className="text-[0.8125rem] font-semibold text-ink break-words min-w-0">{p.name}</span>
                         {isCurrent && (
-                          <span className="text-[11px] font-medium text-ink-2 bg-panel-3 border border-line-strong px-1.5 py-0.5 rounded shrink-0">
+                          <span className="text-[0.6875rem] font-medium text-ink-2 bg-panel-3 border border-line-strong px-1.5 py-0.5 rounded shrink-0">
                             Open now
                           </span>
                         )}
                       </div>
                     )}
-                    <p className="text-[11px] text-muted break-words mt-0.5">
+                    <p className="text-[0.6875rem] text-muted break-words mt-0.5">
                       <span className="font-mono">{p.id}</span>
                       {" · "}
                       <span className="whitespace-nowrap">created {formatDate(p.created_at)}</span>

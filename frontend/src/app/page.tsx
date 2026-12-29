@@ -265,7 +265,7 @@ export default function Dashboard() {
           />
           <span aria-hidden="true" className="hidden sm:inline text-faint text-sm">/</span>
           <div className="min-w-0 hidden sm:flex items-baseline gap-2.5">
-            <h1 className="text-[13px] font-semibold text-ink truncate">{view.label}</h1>
+            <h1 className="text-[0.8125rem] font-semibold text-ink truncate">{view.label}</h1>
             <p className="text-xs text-muted truncate hidden xl:block">{view.hint}</p>
           </div>
 
@@ -286,7 +286,7 @@ export default function Dashboard() {
               />
               <kbd
                 aria-hidden="true"
-                className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-muted border border-line-strong rounded px-1 py-0.5 leading-none"
+                className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 text-[0.6875rem] font-mono text-muted border border-line-strong rounded px-1 py-0.5 leading-none"
               >
                 {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K"}
               </kbd>

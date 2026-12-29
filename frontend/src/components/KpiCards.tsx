@@ -48,11 +48,11 @@ export default function KpiCards({ stats, retrievalCost, overlay }: KpiCardsProp
         {groups.map(({ source, how, items }) => (
           <div key={source} className="px-3 flex flex-wrap items-baseline gap-x-3">
             {items.map(([label, value]) => (
-              <span key={label} className="text-[11px] text-muted">
-                {label} <span className="ml-0.5 text-[13px] font-semibold tabular-nums text-ink">{value}</span>
+              <span key={label} className="text-[0.6875rem] text-muted">
+                {label} <span className="ml-0.5 text-[0.8125rem] font-semibold tabular-nums text-ink">{value}</span>
               </span>
             ))}
-            <span title={how} className="text-[11px] text-muted">
+            <span title={how} className="text-[0.6875rem] text-muted">
               {source}
             </span>
           </div>
@@ -81,7 +81,7 @@ export default function KpiCards({ stats, retrievalCost, overlay }: KpiCardsProp
               </div>
             ))}
           </dl>
-          <p title={how} className="text-[11px] text-muted">
+          <p title={how} className="text-[0.6875rem] text-muted">
             {source}
             {note && `, ${note}`}
           </p>

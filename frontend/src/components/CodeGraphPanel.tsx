@@ -164,7 +164,7 @@ export function CodeSnippet({
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const maxDigits = String(startLine + lines.length - 1).length;
   return (
-    <pre className="py-2.5 bg-canvas text-[11px] leading-[1.6] font-mono overflow-x-auto max-h-72">
+    <pre className="py-2.5 bg-canvas text-[0.6875rem] leading-[1.6] font-mono overflow-x-auto max-h-72">
       <code>
         {lines.map((line, i) => (
           <div key={i} className="flex px-3 hover:bg-panel-2/40">
@@ -205,7 +205,7 @@ function Refs({
   if (items.length === 0) return null;
   return (
     <section>
-      <h4 className="text-[11px] font-medium text-muted mb-1">
+      <h4 className="text-[0.6875rem] font-medium text-muted mb-1">
         {title} ({items.length === limit ? `first ${limit}` : items.length})
       </h4>
       <ul className="space-y-1">
@@ -217,7 +217,7 @@ function Refs({
               <button
                 type="button"
                 onClick={() => onOpen(r.symbol_name || r.rel_path)}
-                className="w-full text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[11px] text-ink-2 hover:text-ink transition-colors cursor-pointer wrap-anywhere"
+                className="w-full text-left px-2.5 py-1.5 rounded-md bg-panel border border-line hover:border-line-strong font-mono text-[0.6875rem] text-ink-2 hover:text-ink transition-colors cursor-pointer wrap-anywhere"
               >
                 {name ? (
                   <>
@@ -580,7 +580,7 @@ export default function CodeGraphPanel({
             {loadingGraph && (
               <div
                 role="status"
-                className="absolute left-1/2 top-3 -translate-x-1/2 px-3 py-1.5 rounded-full bg-panel/95 border border-line text-[11px] text-ink-2 flex items-center gap-1.5 whitespace-nowrap pointer-events-none"
+                className="absolute left-1/2 top-3 -translate-x-1/2 px-3 py-1.5 rounded-full bg-panel/95 border border-line text-[0.6875rem] text-ink-2 flex items-center gap-1.5 whitespace-nowrap pointer-events-none"
               >
                 <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 Loading the graph…
@@ -588,7 +588,7 @@ export default function CodeGraphPanel({
             )}
 
             {simData.nodes.length > 0 && (
-              <div className="absolute left-3 bottom-3 max-w-[calc(100%-1.5rem)] px-2.5 py-1.5 rounded-lg bg-panel/90 border border-line text-[11px] text-muted flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none">
+              <div className="absolute left-3 bottom-3 max-w-[calc(100%-1.5rem)] px-2.5 py-1.5 rounded-lg bg-panel/90 border border-line text-[0.6875rem] text-muted flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none">
                 {nodeKinds.length > 1 &&
                   nodeKinds.map((kind) => (
                     <span key={kind} className="flex items-center gap-1.5">
@@ -641,7 +641,7 @@ export default function CodeGraphPanel({
                     )}
                     {inspection.related_facts.length > 0 && (
                       <section>
-                        <h4 className="text-[11px] font-medium text-muted mb-1">
+                        <h4 className="text-[0.6875rem] font-medium text-muted mb-1">
                           Facts that mention it ({inspection.related_facts.length})
                         </h4>
                         <ul className="space-y-1">
@@ -678,13 +678,13 @@ export default function CodeGraphPanel({
                     />
                     {inspection.definitions.length > 0 && (
                       <section>
-                        <h4 className="text-[11px] font-medium text-muted mb-1">
+                        <h4 className="text-[0.6875rem] font-medium text-muted mb-1">
                           Code{inspection.definitions.length === DEFINITION_LIMIT && ` (first ${DEFINITION_LIMIT} places)`}
                         </h4>
                         <ul className="space-y-2">
                           {inspection.definitions.map((d) => (
                             <li key={d.chunk_id} className="border border-line rounded-lg overflow-hidden">
-                              <p className="px-3 py-1.5 font-mono text-[11px] text-ink wrap-anywhere" title={d.signature}>
+                              <p className="px-3 py-1.5 font-mono text-[0.6875rem] text-ink wrap-anywhere" title={d.signature}>
                                 {d.rel_path}<span className="whitespace-nowrap">:{d.start_line}-{d.end_line}</span>
                               </p>
                               <CodeSnippet content={d.content} path={d.rel_path} startLine={d.start_line} />
@@ -704,7 +704,7 @@ export default function CodeGraphPanel({
         </div>
 
         {graph && (
-          <p className="text-[11px] text-muted">
+          <p className="text-[0.6875rem] text-muted">
             {simData.nodes.length} {mode} and {simData.links.length} connections (counted).
             {simData.nodes.length === NODE_LIMIT &&
               " One picture holds no more, so some may be missing. Enter a folder above to see it completely."}

@@ -63,7 +63,7 @@ export default function SagasView({
         <ul className="divide-y divide-line">
           {sagas.map((saga) => (
             <li key={saga.uuid} className="px-5 py-4">
-              <p className="max-w-3xl text-pretty text-[13px] leading-relaxed text-ink">
+              <p className="max-w-3xl text-pretty text-[0.8125rem] leading-relaxed text-ink">
                 {saga.summary || (
                   <span className="text-muted">
                     {saga.episodes_linked === 0
@@ -72,7 +72,7 @@ export default function SagasView({
                   </span>
                 )}
               </p>
-              <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted">
+              <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[0.6875rem] text-muted">
                 <span className="break-all">{saga.name.replace(/^doc__/, "Document ")}</span>
                 {saga.group_id.includes("__") && <span>What {saga.group_id.split("__")[1]} sent</span>}
                 {saga.created_at && <span>Started {formatDate(saga.created_at)}</span>}
