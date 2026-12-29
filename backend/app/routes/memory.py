@@ -1425,7 +1425,8 @@ def list_documents(
     ``failed`` is exact — it counts terminal rows the worker wrote. ``pending`` is
     ``chunks - done - failed``, an inference rather than an observation: it counts both "still
     queued" and "vanished without a trace". A document whose chunks all failed still appears — silently showing nothing
-    would be indistinguishable from never having uploaded it.
+    would be indistinguishable from never having uploaded it. ``waiting`` is the state of a job
+    that cannot go on by itself, "waiting for quota" or "waiting for the model", and null otherwise.
     """
     docs = (
         db.query(DBKbDocument)
@@ -1480,6 +1481,7 @@ def list_documents(
                 "created_at": doc.created_at.isoformat() if doc.created_at else None,
                 "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
                 "pending": max(0, target_chunks - done - failed),
+                "waiting": next((r.status for r in states + sweeps if r.status.startswith("waiting")), None),
                 # The removal of the version before counts too: its facts are still told.
                 "failed": failed + sum(1 for r in sweeps if r.status == "failed"),
             }

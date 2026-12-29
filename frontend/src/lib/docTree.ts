@@ -156,11 +156,19 @@ export function readingStatus({
   chunks,
   pending,
   failed,
+  waiting,
 }: {
   chunks: number;
   pending: number;
   failed: number;
+  waiting?: string | null;
 }): { failed: string | null; left: string | null } {
+  const why =
+    waiting === "waiting for quota"
+      ? ". The AI model of the server has reached its usage limit. Reading goes on by itself when the limit is lifted"
+      : waiting === "waiting for the model"
+        ? ". The AI model or the graph database of the server cannot be reached. Reading goes on by itself when it is back"
+        : "";
   return {
     failed:
       failed === 0
@@ -171,8 +179,7 @@ export function readingStatus({
     left:
       pending === 0
         ? null
-        : pending >= chunks
-          ? "Not read yet"
-          : `About ${pending} of ${chunks} parts left to read`,
+        : (pending >= chunks ? "Not read yet" : `About ${pending} of ${chunks} parts left to read`) +
+          (why && `${why}.`),
   };
 }

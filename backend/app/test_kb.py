@@ -228,9 +228,18 @@ def test_upload_then_reupload_replaces():
     # still holds. Nothing has finished, and the current version is one chunk.
     assert listed[0]["pending"] == 1 and listed[0]["failed"] == 0, listed[0]
 
+    assert listed[0]["waiting"] is None, listed[0]
+
+    # A wait for the model may last for hours, and the dashboard says what it is for.
+    job = DBIngestionJob(id="x1", status="waiting for quota", saga=saga_for(doc_id), group_id=PID)
+    db.add(job)
+    db.commit()
+    listed = list_documents(project_id=PID, api_user=user, db=db)["documents"]
+    assert listed[0]["pending"] == 1 and listed[0]["waiting"] == "waiting for quota", listed[0]
+
     # Once terminal rows exist, `failed` is exact and `pending` shrinks to match. This is the
     # only progress signal left, so it has to be right.
-    db.add(DBIngestionJob(id="x1", status="failed", saga=saga_for(doc_id), group_id=PID))
+    job.status = "failed"
     db.commit()
     listed = list_documents(project_id=PID, api_user=user, db=db)["documents"]
     assert listed[0]["failed"] == 1 and listed[0]["pending"] == 0, listed[0]

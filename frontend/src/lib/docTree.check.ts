@@ -123,6 +123,11 @@ assert.deepEqual(readingStatus({ chunks: 61, pending: 14, failed: 2 }), {
 });
 assert.equal(readingStatus({ chunks: 1, pending: 1, failed: 0 }).left, "Not read yet");
 assert.match(readingStatus({ chunks: 1, pending: 0, failed: 1 }).failed!, /^Could not be read\./);
+assert.match(
+  readingStatus({ chunks: 1, pending: 1, failed: 0, waiting: "waiting for quota" }).left!,
+  /^Not read yet\. .*usage limit.* by itself/,
+  "a wait of hours does not say what for",
+);
 
 // ── 6. dates: UTC without a zone and with an offset are the same moment ─────
 

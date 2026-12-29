@@ -33,6 +33,8 @@ export interface KbDocument {
   pending: number;
   /** Exact: terminal rows the worker wrote. */
   failed: number;
+  /** "waiting for quota" or "waiting for the model" while the reading cannot go on. */
+  waiting: string | null;
 }
 
 interface Upload {
