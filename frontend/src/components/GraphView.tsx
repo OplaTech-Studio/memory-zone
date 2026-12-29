@@ -7,7 +7,7 @@ import { useLayer } from "@/hooks/useLayer";
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
 import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
-import { drawNames } from "@/lib/graphNames";
+import { drawNames, onScreen, type Camera } from "@/lib/graphNames";
 import { finds } from "@/lib/marks";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
@@ -57,11 +57,13 @@ interface GraphHandle {
   zoom?: (k: number, ms?: number) => void;
   cameraPosition?: (pos: object, lookAt?: object, ms?: number) => void;
   controls?: () => { autoRotate: boolean; autoRotateSpeed: number } | undefined;
+  camera?: () => Camera; // 3D only
 }
 
 // Cluster palette, tuned for a near-black background.
 const PALETTE = ["#a78bfa", "#2dd4bf", "#f472b6", "#fbbf24", "#60a5fa", "#4ade80", "#fb7185", "#22d3ee", "#c084fc", "#facc15"];
 const REL_SIZE = 3;
+const NAME_FONT = "ui-sans-serif, system-ui, sans-serif";
 
 const hash = (s: string) => {
   let h = 0;
@@ -300,25 +302,60 @@ export default function GraphView({
     [lit, selectedId, hoverId],
   );
 
-  // What a person looks at comes first, then its neighbours, then the best connected.
-  const byWeight = useMemo(() => {
-    const rank = (n: GNode) => (n.id === focusId ? 0 : n.id === selectedId ? 1 : lit?.has(n.id) ? 2 : 3);
-    return [...data.nodes].sort((a, b) => rank(a) - rank(b) || b.degree - a.degree);
-  }, [data, lit, selectedId, focusId]);
+  // What a person looks at comes first, then its neighbours, then the rest.
+  const rank = useCallback(
+    (n: GNode) => (n.id === focusId ? 0 : n.id === selectedId ? 1 : lit?.has(n.id) ? 2 : 3),
+    [lit, selectedId, focusId],
+  );
+  const nameOf = useCallback(
+    (n: GNode) => ({ name: clip(n.name, 32), color: "rgba(233,235,241,0.92)", bold: n.id === focusId }),
+    [focusId],
+  );
+  // While one is looked at, only it and its neighbours have names. The others are dim.
+  const byWeight = useMemo(
+    () => data.nodes.filter((n) => !lit || lit.has(n.id)).sort((a, b) => rank(a) - rank(b) || b.degree - a.degree),
+    [data, lit, rank],
+  );
   const paintNames = useCallback(
     (ctx: CanvasRenderingContext2D, scale: number) => {
-      const dots = byWeight.map((n) => ({
-        name: clip(n.name, 32),
-        x: n.x,
-        y: n.y,
-        radius: Math.sqrt(n.val) * REL_SIZE,
-        color: lit && !lit.has(n.id) ? "rgba(122,128,147,0.12)" : "rgba(233,235,241,0.92)",
-        bold: n.id === focusId,
-      }));
-      drawNames(ctx, scale, dots, "ui-sans-serif, system-ui, sans-serif");
+      const dots = byWeight.map((n) => ({ ...nameOf(n), x: n.x, y: n.y, radius: Math.sqrt(n.val) * REL_SIZE }));
+      drawNames(ctx, scale, dots, NAME_FONT);
     },
-    [byWeight, lit, focusId],
+    [byWeight, nameOf],
   );
+
+  // 3D: the names lie on a canvas of their own above the scene.
+  const namesRef = useRef<HTMLCanvasElement>(null);
+  const layoutSteps = useRef(0);
+  useEffect(() => {
+    const canvas = namesRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    let frame = 0;
+    let drawn = "";
+    const draw = () => {
+      frame = requestAnimationFrame(draw);
+      const camera = fgRef.current?.camera?.();
+      if (!camera) return;
+      const now = `${layoutSteps.current} ${camera.matrixWorldInverse.elements}`;
+      if (now === drawn) return; // neither the camera nor a dot has moved
+      drawn = now;
+
+      const density = canvas.width / size.width;
+      ctx.setTransform(density, 0, 0, density, 0, 0);
+      ctx.clearRect(0, 0, size.width, size.height);
+      const dots = [];
+      for (const n of byWeight) {
+        if (n.x === undefined || n.y === undefined || n.z === undefined) continue;
+        const at = onScreen(camera, size.width, size.height, n.x, n.y, n.z);
+        if (at) dots.push({ ...nameOf(n), x: at.x, y: at.y, radius: Math.cbrt(n.val) * REL_SIZE * at.unit, rank: rank(n) });
+      }
+      // The largest on screen are the nearest and the best connected.
+      drawNames(ctx, 1, dots.sort((a, b) => a.rank - b.rank || b.radius - a.radius), NAME_FONT);
+    };
+    draw();
+    return () => cancelAnimationFrame(frame);
+  }, [graphMode, size, byWeight, rank, nameOf]);
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -363,6 +400,7 @@ export default function GraphView({
     onNodeHover: ((n: GNode | null) => setHoverId(n?.id ?? null)) as never,
     onNodeClick: ((n: GNode) => focusNode(n.id)) as never,
     onBackgroundClick: () => setSelectedId(null),
+    onEngineTick: () => void layoutSteps.current++,
     onEngineStop,
     cooldownTicks: big ? 120 : 300,
   };
@@ -414,6 +452,16 @@ export default function GraphView({
               </Without3D>
             )}
           </Suspense>
+        )}
+        {graphMode === "3d" && size.width > 0 && (
+          <canvas
+            ref={namesRef}
+            aria-hidden="true"
+            width={size.width * devicePixelRatio}
+            height={size.height * devicePixelRatio}
+            style={size}
+            className="absolute inset-0 pointer-events-none"
+          />
         )}
       </div>
 

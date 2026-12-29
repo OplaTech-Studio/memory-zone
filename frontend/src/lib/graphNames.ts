@@ -29,6 +29,26 @@ export function whichFit(boxes: Box[], most: number): boolean[] {
   });
 }
 
+/** What is used of a camera of three.js: two matrices of 16 numbers, column by column. */
+export interface Camera {
+  matrixWorldInverse: { elements: ArrayLike<number> };
+  projectionMatrix: { elements: ArrayLike<number> };
+}
+
+/** Where a point of the scene lies in a view of this size, and how many px one unit has there; null for
+ *  what is behind the camera. The method of the library does the same, one object per call. */
+export function onScreen(camera: Camera, width: number, height: number, x: number, y: number, z: number) {
+  const v = camera.matrixWorldInverse.elements;
+  const lens = camera.projectionMatrix.elements;
+  const depth = -(v[2] * x + v[6] * y + v[10] * z + v[14]);
+  if (depth <= 0) return null;
+  return {
+    x: (width / 2) * (1 + (lens[0] * (v[0] * x + v[4] * y + v[8] * z + v[12])) / depth),
+    y: (height / 2) * (1 - (lens[5] * (v[1] * x + v[5] * y + v[9] * z + v[13])) / depth),
+    unit: (height / 2) * (lens[5] / depth),
+  };
+}
+
 const SIZE = 11; // px on screen, at every zoom level
 const MOST = 40; // more hide a large graph behind its names; who zooms in gets those of the others
 const widths = new Map<string, number>();
