@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useSyncExternalStore } from "react";
 import {
   Waypoints,
   ListTree,
@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useLayer } from "@/hooks/useLayer";
+import { chooseAppearance, chosenAppearance, onAppearance, type Appearance } from "@/lib/appearance";
 import type { TabKey } from "@/types";
 
 const SIDEBAR_WIDTH = 224;
@@ -63,6 +64,7 @@ export default function Sidebar({
   mobileOpen = false,
   onCloseMobile,
 }: SidebarProps) {
+  const appearance = useSyncExternalStore(onAppearance, chosenAppearance, () => "dark");
   const box = useLayer(mobileOpen, () => onCloseMobile?.());
 
   const select = (tab: TabKey) => {
@@ -131,6 +133,19 @@ export default function Sidebar({
           </div>
         ))}
       </nav>
+
+      <label className="px-4 py-2 border-t border-line flex items-center justify-between gap-2 text-xs text-muted shrink-0">
+        Appearance
+        <select
+          value={appearance}
+          onChange={(e) => chooseAppearance(e.target.value as Appearance)}
+          className="h-7 bg-panel-2 border border-line rounded-lg px-1.5 text-xs text-ink cursor-pointer"
+        >
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
 
       <div className="p-2.5 border-t border-line flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0 px-1.5">

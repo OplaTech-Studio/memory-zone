@@ -5,7 +5,8 @@ html {
   color-scheme: dark;
 }
 
-/* Monochrome Dark design tokens (Linear / Vercel aesthetic).
+/* Monochrome design tokens (Linear / Vercel aesthetic). Dark is the default, [data-look="light"] below
+   has the values for light.
    Flat zinc surfaces, crisp hairline borders, high-contrast monochrome primary actions,
    and semantic status colors reserved strictly for data meaning. */
 @theme {
@@ -32,6 +33,37 @@ html {
   --animate-fade-in: fade-in 0.14s ease-out;
   --animate-slide-in: slide-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
   --animate-slide-left: slide-left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* The same names with other values, so no component knows which look is on. The colours of the palette
+   are the ones used for text, dark enough here for 4.5 to 1 on every surface and tint. */
+[data-look="light"] {
+  color-scheme: light;
+  --color-canvas: #fafafa;
+  --color-panel: #ffffff;
+  --color-panel-2: #f4f4f6;
+  --color-panel-3: #e8e8ec;
+  --color-line: #dedee4;
+  --color-line-strong: #c4c4cd;
+  --color-ink: #18181b;
+  --color-ink-2: #3f3f46;
+  --color-muted: #5d5d68;
+  --color-faint: #6b6b76;
+
+  --color-accent: #18181b;
+  --color-accent-strong: #3f3f46;
+  --color-accent-soft: #3f3f46;
+  --color-second: #71717a;
+  --color-second-strong: #3f3f46;
+
+  --color-amber-300: #854109;
+  --color-amber-400: #94480a;
+  --color-red-300: #991b1b;
+  --color-red-400: #b91c1c;
+  --color-emerald-400: #04694c;
+  --color-sky-400: #075f94;
+  --color-cyan-300: #0b5c70;
+  --color-black: #52525b; /* what lies behind a dialog, and shadows */
 }
 
 @keyframes fade-in {
@@ -69,7 +101,7 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid rgb(250 250 250 / 0.55);
+  outline: 2px solid color-mix(in srgb, var(--color-ink) 55%, transparent);
   outline-offset: 2px;
 }
 
@@ -101,12 +133,12 @@ input, textarea, select {
 input::placeholder, textarea::placeholder {
   color: var(--color-muted); /* faint is 2.4 to 1 on a field, too little to read */
 }
-input[type="date"]::-webkit-calendar-picker-indicator {
+[data-look="dark"] input[type="date"]::-webkit-calendar-picker-indicator {
   filter: invert(0.75);
 }
 
 ::selection {
-  background: rgb(250 250 250 / 0.18);
+  background: color-mix(in srgb, var(--color-ink) 18%, transparent);
   color: var(--color-ink);
 }
 
@@ -117,7 +149,7 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 
 /* Subtle floating surface for HUD controls over the 2D/3D graph canvas. */
 .glass {
-  background: rgb(14 14 17 / 0.90);
+  background: color-mix(in srgb, var(--color-panel) 90%, transparent);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--color-line-strong);
@@ -155,12 +187,12 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 /* Hover tooltip shared by force-graph and 3d-force-graph. */
 .float-tooltip-kap {
   z-index: 1; /* above the names of the 3D graph */
-  background: rgb(14 14 17 / 0.96) !important;
+  background: color-mix(in srgb, var(--color-panel) 96%, transparent) !important;
   border: 1px solid var(--color-line-strong);
   border-radius: 8px !important;
   padding: 7px 10px !important;
   font: 12px/1.45 var(--font-geist-sans), sans-serif !important;
   color: var(--color-ink-2) !important;
   max-width: 280px;
-  box-shadow: 0 8px 24px -6px rgb(0 0 0 / 0.65);
+  box-shadow: 0 8px 24px -6px color-mix(in srgb, var(--color-black) 65%, transparent);
 }

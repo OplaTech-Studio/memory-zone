@@ -54,8 +54,14 @@ const MOST = 40; // more hide a large graph behind its names; who zooms in gets 
 const widths = new Map<string, number>();
 
 /** Draws the names below their dots, the first ones first, and leaves out those that would cover
- *  another. A dark edge keeps a name readable where it crosses a dot. */
-export function drawNames(ctx: CanvasRenderingContext2D, scale: number, dots: NamedDot[], family: string) {
+ *  another. An edge in the colour of the background keeps a name readable where it crosses a dot. */
+export function drawNames(
+  ctx: CanvasRenderingContext2D,
+  scale: number,
+  dots: NamedDot[],
+  family: string,
+  edge: string,
+) {
   const view = ctx.getTransform().inverse();
   const { width, height } = ctx.canvas;
   const [from, to] = [view.transformPoint({ x: 0, y: 0 }), view.transformPoint({ x: width, y: height })];
@@ -78,7 +84,7 @@ export function drawNames(ctx: CanvasRenderingContext2D, scale: number, dots: Na
     if (!fits) return;
     const { name, x, color, bold } = seen[i];
     ctx.font = `${bold ? 600 : 500} ${SIZE / scale}px ${family}`;
-    ctx.strokeStyle = "rgba(9,9,11,0.8)";
+    ctx.strokeStyle = edge;
     ctx.strokeText(name, x!, boxes[i].top);
     ctx.fillStyle = color;
     ctx.fillText(name, x!, boxes[i].top);

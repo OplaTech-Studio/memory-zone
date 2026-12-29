@@ -71,3 +71,6 @@ project is left or too much time has passed, and `lib/communityRebuild.ts` has t
 - "Not known yet" is null, never 0 or an empty list. The page says "No sagas yet" and "0, counted" only
   when the server has said so.
 - Text sizes are in rem, so that the size set in the browser counts.
+- There are two looks. Components use the colour names only; `globals.css` has the values of both, and
+  a colour of the palette that is used for text needs a light value there. What is drawn on a canvas
+  takes its colours from a table by `useLook`. `lib/appearance.ts` sets the look before the first paint.

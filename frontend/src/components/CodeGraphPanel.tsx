@@ -14,6 +14,7 @@ import {
 import { AlertCircle, Crosshair, Loader2, Maximize2, Minimize2, X } from "lucide-react";
 
 import { useLayer } from "@/hooks/useLayer";
+import { useLook } from "@/hooks/useLook";
 import { jwtFetch } from "@/lib/api";
 import { cleanPathPrefix } from "@/lib/codeFolderFilter";
 import { drawNames } from "@/lib/graphNames";
@@ -84,22 +85,51 @@ interface Inspection {
   related_facts: { uuid: string; fact: string; active: boolean }[];
 }
 
-const KIND_COLOR: Record<string, string> = {
-  file: "#38bdf8",
-  func: "#22d3ee",
-  method: "#34d399",
-  struct: "#fbbf24",
-  class: "#fbbf24",
-  interface: "#a1a1aa",
-  type: "#a1a1aa",
-  enum: "#f59e0b",
-};
-const nodeColor = (kind: string) => KIND_COLOR[kind] ?? "#e4e4e7";
-
-const LINK_COLOR: Record<LinkKind, string> = {
-  imports: "rgba(161, 161, 170, 0.35)",
-  calls: "rgba(34, 211, 238, 0.42)",
-  implements: "rgba(52, 211, 153, 0.48)",
+// The colours of the canvas, which cannot use those of the styles.
+const COLORS: Record<
+  "dark" | "light",
+  { kinds: Record<string, string>; other: string; links: Record<LinkKind, string>; name: string; edge: string }
+> = {
+  dark: {
+    kinds: {
+      file: "#38bdf8",
+      func: "#22d3ee",
+      method: "#34d399",
+      struct: "#fbbf24",
+      class: "#fbbf24",
+      interface: "#a1a1aa",
+      type: "#a1a1aa",
+      enum: "#f59e0b",
+    },
+    other: "#e4e4e7",
+    links: {
+      imports: "rgba(161, 161, 170, 0.35)",
+      calls: "rgba(34, 211, 238, 0.42)",
+      implements: "rgba(52, 211, 153, 0.48)",
+    },
+    name: "#c4c4cc",
+    edge: "rgba(9,9,11,0.8)",
+  },
+  light: {
+    kinds: {
+      file: "#0369a1",
+      func: "#0e7490",
+      method: "#047857",
+      struct: "#b45309",
+      class: "#b45309",
+      interface: "#71717a",
+      type: "#71717a",
+      enum: "#c2410c",
+    },
+    other: "#3f3f46",
+    links: {
+      imports: "rgba(82, 82, 91, 0.45)",
+      calls: "rgba(14, 116, 144, 0.55)",
+      implements: "rgba(4, 120, 87, 0.6)",
+    },
+    name: "#27272a",
+    edge: "rgba(250,250,250,0.85)",
+  },
 };
 
 const esc = (s: string) =>
@@ -245,6 +275,8 @@ export default function CodeGraphPanel({
   repoKey: string;
   treeId: string;
 }) {
+  const colors = COLORS[useLook()];
+  const nodeColor = (kind: string) => colors.kinds[kind] ?? colors.other;
   const [mode, setMode] = useState<GraphMode>("files");
   const [folderInput, setFolderInput] = useState("");
   const [folder, setFolder] = useState("");
@@ -518,7 +550,7 @@ export default function CodeGraphPanel({
                   ref={attachGraph as never}
                   width={canvasSize.width}
                   height={canvasSize.height}
-                  backgroundColor="#09090b"
+                  backgroundColor="rgba(0,0,0,0)" // the box around it has the colour of the canvas
                   graphData={simData}
                   nodeRelSize={NODE_SIZE}
                   nodeColor={(n) => nodeColor((n as GraphNode).symbol_kind)}
@@ -528,7 +560,7 @@ export default function CodeGraphPanel({
                       ? `<b>${esc(`${symbol_kind} ${symbol_name}`)}</b><br>${esc(`${rel_path}:${start_line}`)}`
                       : esc(rel_path);
                   }}
-                  linkColor={(l) => LINK_COLOR[(l as GraphLink).kind]}
+                  linkColor={(l) => colors.links[(l as GraphLink).kind]}
                   linkWidth={(l) => Math.min(3, 1 + Math.log2((l as GraphLink).weight || 1))}
                   linkDirectionalArrowLength={4.5}
                   linkDirectionalArrowRelPos={1}
@@ -555,9 +587,10 @@ export default function CodeGraphPanel({
                         x,
                         y,
                         radius: Math.sqrt(val) * NODE_SIZE,
-                        color: "#c4c4cc",
+                        color: colors.name,
                       })),
                       "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      colors.edge,
                     )
                   }
                 />
@@ -604,7 +637,7 @@ export default function CodeGraphPanel({
                   ))}
                 {linkKinds.map((kind) => (
                   <span key={kind} className="flex items-center gap-1.5">
-                    <span className="w-4 h-0.5" style={{ background: LINK_COLOR[kind] }} />
+                    <span className="w-4 h-0.5" style={{ background: colors.links[kind] }} />
                     {kind}
                   </span>
                 ))}

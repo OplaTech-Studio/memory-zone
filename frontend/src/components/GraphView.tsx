@@ -4,6 +4,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { ArrowRight, Loader2, Maximize2, Minimize2, Scan, Search, X } from "lucide-react";
 
 import { useLayer } from "@/hooks/useLayer";
+import { useLook } from "@/hooks/useLook";
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
 import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
@@ -37,7 +38,8 @@ interface GNode {
   summary: string;
   labels: string[];
   degree: number;
-  color: string;
+  /** Its place in COLORS[look].clusters. */
+  cluster: number;
   val: number;
   x?: number;
   y?: number;
@@ -60,8 +62,35 @@ interface GraphHandle {
   camera?: () => Camera; // 3D only
 }
 
-// Cluster palette, tuned for a near-black background.
-const PALETTE = ["#a78bfa", "#2dd4bf", "#f472b6", "#fbbf24", "#60a5fa", "#4ade80", "#fb7185", "#22d3ee", "#c084fc", "#facc15"];
+// The colours of what is drawn on a canvas, which cannot use those of the styles. `clusters` have the
+// same hues in the same places, each at least 4.5 to 1 on its background.
+const COLORS = {
+  dark: {
+    clusters: ["#a78bfa", "#2dd4bf", "#f472b6", "#fbbf24", "#60a5fa", "#4ade80", "#fb7185", "#22d3ee", "#c084fc", "#facc15"],
+    name: "rgba(233,235,241,0.92)",
+    edge: "rgba(9,9,11,0.8)",
+    ring: "#ffffff",
+    link: "rgba(120,128,150,0.28)",
+    dimLink: "rgba(120,128,150,0.08)",
+    litLink: "rgba(196,181,253,0.9)",
+    particle: "#c4b5fd",
+    dim: "rgba(90,96,115,0.25)",
+  },
+  light: {
+    clusters: ["#7c3aed", "#0f766e", "#be185d", "#b45309", "#2563eb", "#15803d", "#e11d48", "#0e7490", "#9333ea", "#a16207"],
+    name: "rgba(24,24,27,0.95)",
+    edge: "rgba(250,250,250,0.85)",
+    ring: "#18181b",
+    link: "rgba(90,96,115,0.38)",
+    dimLink: "rgba(90,96,115,0.1)",
+    litLink: "rgba(109,40,217,0.8)",
+    particle: "#6d28d9",
+    dim: "rgba(120,126,145,0.25)",
+  },
+};
+/** Places in `clusters`. */
+const AMBER = 3;
+const GREEN = 5;
 const REL_SIZE = 3;
 const NAME_FONT = "ui-sans-serif, system-ui, sans-serif";
 
@@ -112,18 +141,18 @@ function buildGraph(entities: MemoryEntity[], edges: (MemoryFact & FactEnd)[]) {
 
   const nodes: GNode[] = entities.map((e) => {
     const labels = e.labels ?? [];
-    const color = labels.includes("Episodic")
-      ? "#4ade80"
+    const cluster = labels.includes("Episodic")
+      ? GREEN
       : labels.includes("Community")
-        ? "#fbbf24"
-        : PALETTE[hash(hubOf(e.uuid)) % PALETTE.length];
+        ? AMBER
+        : hash(hubOf(e.uuid)) % COLORS.dark.clusters.length;
     return {
       id: e.uuid,
       name: e.name,
       summary: e.summary || "",
       labels: labels.filter((l) => l !== "Entity"),
       degree: degree(e.uuid),
-      color,
+      cluster,
       val: 1 + Math.sqrt(degree(e.uuid)) * 1.5,
     };
   });
@@ -191,6 +220,8 @@ export default function GraphView({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [no3D, setNo3D] = useState(false);
 
+  const colors = COLORS[useLook()];
+  const colorOf = useCallback((n: GNode) => colors.clusters[n.cluster], [colors]);
   const { data, neighbors, usable } = useMemo(() => buildGraph(entities, edges), [entities, edges]);
   const nodeById = useMemo(() => new Map(data.nodes.map((n) => [n.id, n])), [data]);
   const big = data.nodes.length > 800;
@@ -254,19 +285,19 @@ export default function GraphView({
 
   const nodeLabel = useCallback(
     (n: GNode) =>
-      `<div style="font-weight:600;color:#e9ebf1;margin-bottom:2px">${esc(n.name)}</div>` +
+      `<div style="font-weight:600;color:var(--color-ink);margin-bottom:2px">${esc(n.name)}</div>` +
       (n.summary ? `<div>${esc(clip(n.summary, 220))}</div>` : ""),
     [],
   );
   const linkLabel = useCallback(
     (l: GLink) =>
-      `<div style="color:#e9ebf1;margin-bottom:2px">${esc(l.fact)}</div>` +
+      `<div style="color:var(--color-ink);margin-bottom:2px">${esc(l.fact)}</div>` +
       `<div>${esc(l.label)}${l.ended ? " · no longer true" : ""}</div>`,
     [],
   );
   const linkColor = useCallback(
-    (l: GLink) => (isLitLink(l) ? "rgba(196,181,253,0.9)" : lit ? "rgba(120,128,150,0.08)" : "rgba(120,128,150,0.28)"),
-    [isLitLink, lit],
+    (l: GLink) => (isLitLink(l) ? colors.litLink : lit ? colors.dimLink : colors.link),
+    [isLitLink, lit, colors],
   );
   const onEngineStop = useCallback(() => {
     if (fitted.current) return;
@@ -285,21 +316,21 @@ export default function GraphView({
       if (lit?.has(n.id)) {
         ctx.beginPath();
         ctx.arc(n.x, n.y, r * 1.6, 0, 2 * Math.PI);
-        ctx.fillStyle = n.color + "26";
+        ctx.fillStyle = colorOf(n) + "26";
         ctx.fill();
       }
       ctx.beginPath();
       ctx.arc(n.x, n.y, r, 0, 2 * Math.PI);
-      ctx.fillStyle = n.color;
+      ctx.fillStyle = colorOf(n);
       ctx.fill();
       if (n.id === selectedId || n.id === hoverId) {
         ctx.lineWidth = 1.5 / scale;
-        ctx.strokeStyle = "#ffffff";
+        ctx.strokeStyle = colors.ring;
         ctx.stroke();
       }
       ctx.globalAlpha = 1;
     },
-    [lit, selectedId, hoverId],
+    [lit, selectedId, hoverId, colors, colorOf],
   );
 
   // What a person looks at comes first, then its neighbours, then the rest.
@@ -308,8 +339,8 @@ export default function GraphView({
     [lit, selectedId, focusId],
   );
   const nameOf = useCallback(
-    (n: GNode) => ({ name: clip(n.name, 32), color: "rgba(233,235,241,0.92)", bold: n.id === focusId }),
-    [focusId],
+    (n: GNode) => ({ name: clip(n.name, 32), color: colors.name, bold: n.id === focusId }),
+    [focusId, colors],
   );
   // While one is looked at, only it and its neighbours have names. The others are dim.
   const byWeight = useMemo(
@@ -319,9 +350,9 @@ export default function GraphView({
   const paintNames = useCallback(
     (ctx: CanvasRenderingContext2D, scale: number) => {
       const dots = byWeight.map((n) => ({ ...nameOf(n), x: n.x, y: n.y, radius: Math.sqrt(n.val) * REL_SIZE }));
-      drawNames(ctx, scale, dots, NAME_FONT);
+      drawNames(ctx, scale, dots, NAME_FONT, colors.edge);
     },
-    [byWeight, nameOf],
+    [byWeight, nameOf, colors],
   );
 
   // 3D: the names lie on a canvas of their own above the scene.
@@ -351,11 +382,11 @@ export default function GraphView({
         if (at) dots.push({ ...nameOf(n), x: at.x, y: at.y, radius: Math.cbrt(n.val) * REL_SIZE * at.unit, rank: rank(n) });
       }
       // The largest on screen are the nearest and the best connected.
-      drawNames(ctx, 1, dots.sort((a, b) => a.rank - b.rank || b.radius - a.radius), NAME_FONT);
+      drawNames(ctx, 1, dots.sort((a, b) => a.rank - b.rank || b.radius - a.radius), NAME_FONT, colors.edge);
     };
     draw();
     return () => cancelAnimationFrame(frame);
-  }, [graphMode, size, byWeight, rank, nameOf]);
+  }, [graphMode, size, byWeight, rank, nameOf, colors]);
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -396,7 +427,7 @@ export default function GraphView({
     linkDirectionalParticles: ((l: GLink) => (isLitLink(l) ? 2 : 0)) as never,
     linkDirectionalParticleWidth: 2.2,
     linkDirectionalParticleSpeed: 0.006,
-    linkDirectionalParticleColor: (() => "#c4b5fd") as never,
+    linkDirectionalParticleColor: (() => colors.particle) as never,
     onNodeHover: ((n: GNode | null) => setHoverId(n?.id ?? null)) as never,
     onNodeClick: ((n: GNode) => focusNode(n.id)) as never,
     onBackgroundClick: () => setSelectedId(null),
@@ -444,7 +475,7 @@ export default function GraphView({
                   backgroundColor="rgba(0,0,0,0)"
                   showNavInfo={false}
                   controlType="orbit"
-                  nodeColor={((n: GNode) => (lit && !lit.has(n.id) ? "rgba(90,96,115,0.25)" : n.color)) as never}
+                  nodeColor={((n: GNode) => (lit && !lit.has(n.id) ? colors.dim : colorOf(n))) as never}
                   nodeOpacity={0.95}
                   nodeResolution={big ? 6 : 14}
                   linkOpacity={0.5}
@@ -499,7 +530,7 @@ export default function GraphView({
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-xs text-ink-2 hover:bg-panel-3 transition-colors cursor-pointer"
               >
-                <span aria-hidden="true" className="size-2 rounded-full shrink-0" style={{ background: n.color }} />
+                <span aria-hidden="true" className="size-2 rounded-full shrink-0" style={{ background: colorOf(n) }} />
                 <span className="truncate flex-1">{n.name}</span>
                 <span className="text-[0.6875rem] text-muted tabular-nums shrink-0">{n.degree} connected</span>
               </button>
@@ -585,7 +616,7 @@ export default function GraphView({
               <span
                 aria-hidden="true"
                 className="mt-1.5 size-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: selected.color }}
+                style={{ backgroundColor: colorOf(selected) }}
               />
               <div className="flex-1 min-w-0">
                 <h3 className="text-sm font-semibold text-ink leading-snug break-words">{selected.name}</h3>
