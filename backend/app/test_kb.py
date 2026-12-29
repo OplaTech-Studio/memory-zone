@@ -15,10 +15,10 @@ What this pins, in the order the failures actually cost something:
    would create a document row, a saga and zero facts while answering 200. The team would
    believe their handbook is in memory and get nothing back from it, forever.
 
-4. **The removal is bounded by a cutoff, not by queue position.** Partition order puts it
-   first, but a message that fails is re-produced and loses that place. Without the cutoff the
-   removal then deletes part of the upload that just replaced it — silently, leaving a document
-   the index calls complete.
+4. **The removal is queued first, and the chunks wait for it.** That they also do when it has to
+   be tried again is what app.test_queue pins. It still carries the time of the upload, for a
+   server that is set back to an older version, where the chunks do not wait: without it, that
+   one would delete part of the upload that just replaced the document.
 
 5. **A document is project-level.** Chunks must be queued with ``agent_id=None`` or only one
    agent can read the document, with nothing logged.
@@ -194,9 +194,8 @@ def test_upload_then_reupload_replaces():
     # publish order is consume order — and that is what keeps both versions from coexisting.
     assert kinds == ["ingest", "ingest", "kb_delete", "ingest"], kinds
     assert rows[2]["saga"] == saga_for(doc_id)
-    # Publish order is the optimisation; the cutoff is the guarantee. A message that fails is
-    # re-produced and loses its place, so what keeps the re-upload intact is that the removal
-    # only touches episodes older than the upload it belongs to.
+    # A server that is set back to an older version lets the chunks pass a removal that failed,
+    # and then this keeps it from touching them.
     delete_msg = rows[2]
     assert delete_msg["reference_time"] is not None, "the removal carries no cutoff"
     # Every project's messages share one key, or the ordering above is not guaranteed at all.

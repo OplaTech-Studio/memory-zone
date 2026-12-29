@@ -47,6 +47,7 @@ from app.services.queue import (
     INGEST,
     KB_DELETE,
     delete_item,
+    has_row,
     next_item,
     postpone,
     release_waiting,
@@ -165,27 +166,34 @@ def _is_stale(payload: dict) -> str | None:
     was just cleared), or the project no longer exists (the episode would land in the graph of
     whoever next creates a project with that id), or the job is a chunk of a document that was
     replaced or deleted while it waited (its removal has run already and would not run again).
+
+    None of it goes by the time, as a clock can be set back: a message sent after a flush then
+    looked older than it. A flush takes the rows of the project with it, and a chunk carries the
+    version it belongs to. Only the jobs of older versions (no ``by_row``) go by the time.
     """
-    produced_at = payload.get("produced_at")
+    produced_at, by_row = payload.get("produced_at"), payload.get("by_row")
     db = SessionLocal()
     try:
         project = db.query(DBProject).filter(DBProject.id == payload["project_id"]).first()
         if project is None:
             return "project no longer exists"
+        if "queue_id" in payload and not has_row(payload["queue_id"]):
+            return "the memory of the project was cleared after this was queued"
         if produced_at is None:
             return None
         # Naive UTC on the column, aware on the payload. Compare in one frame.
         if produced_at.tzinfo is not None:
             produced_at = produced_at.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         flushed = project.memory_flushed_at
-        if flushed is not None and produced_at < flushed:
+        if not by_row and flushed is not None and produced_at < flushed:
             return f"project memory was flushed at {flushed.isoformat()}, after this was queued"
-        if project.created_at is not None and produced_at < project.created_at:
+        if not by_row and project.created_at is not None and produced_at < project.created_at:
             return "the project was deleted after this was queued; this is a new one with its id"
         saga = payload.get("saga")
         if payload.get("kind") == INGEST and saga and is_doc_saga(saga):
             doc = db.get(DBKbDocument, (payload["project_id"], doc_id_of(saga)))
-            if doc is None or produced_at < (doc.updated_at or doc.created_at):
+            version = doc and (doc.updated_at or doc.created_at)
+            if doc is None or (produced_at != version if by_row else produced_at < version):
                 return "the document was replaced or deleted after this was queued"
         return None
     except Exception:
@@ -237,8 +245,9 @@ async def _build_communities(graphiti, payload: dict) -> None:
 async def _delete_doc(graphiti, payload: dict) -> None:
     """Remove every episode of one knowledge-base document, plus what only they produced.
 
-    Bounded by ``cutoff`` (the upload instant, carried in reference_time): a retried removal can
-    run after the chunks of the re-upload that replaced it, and must not delete those.
+    The chunks of the version that replaces it wait until this is done, see ``next_item``. Those
+    of a removal queued by an older version of the service did not, so there what is newer than
+    ``cutoff``, the time of the upload in reference_time, is spared.
     ``remove_episode`` rather than a DETACH DELETE over the saga, so entities and edges that only
     the document produced go with it instead of lingering orphaned in search results.
     """
@@ -247,7 +256,7 @@ async def _delete_doc(graphiti, payload: dict) -> None:
     job_id = payload["job_id"]
     saga = payload["saga"]
     group_id = memory_group_id(payload["project_id"], payload["agent_id"])
-    cutoff = payload.get("reference_time")
+    cutoff = None if payload.get("by_row") else payload.get("reference_time")
     if cutoff is not None and cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=datetime.timezone.utc)
     keep_hashes: dict[str, int] = {
@@ -646,10 +655,12 @@ def start_workers() -> list[threading.Thread]:
 
 
 def stop_workers(threads: list[threading.Thread]) -> None:
-    """Ask the loops to stop after their current job. A job still running at the timeout is
-    abandoned with the process; its queue row survives, so it reruns on the next start."""
+    """Ask the loops to stop after their current job. A job still running at the timeout, which is
+    one for all of them, is abandoned with the process; its queue row survives, so it reruns on the
+    next start. Docker and Kubernetes end a process that takes longer than they wait."""
     _shutdown.set()
     for topic in wake:
         wake[topic].set()
+    deadline = time.monotonic() + settings.graceful_shutdown_seconds
     for t in threads:
-        t.join(timeout=settings.graceful_shutdown_seconds)
+        t.join(timeout=max(0.0, deadline - time.monotonic()))

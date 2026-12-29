@@ -167,8 +167,12 @@ class DBQueueItem(Base):
     job_id = Column(String, nullable=True, index=True)
     # So the worker can still take jobs that need no LLM while the quota is used up.
     kind = Column(String, nullable=True)
+    # So the parts of a document can wait for the removal of its version before.
+    saga = Column(String, nullable=True)
     # A job that waits for its next attempt is left alone until then. NULL = ready.
     not_before = Column(DateTime, nullable=True)
+
+    __table_args__ = (Index("ix_queue_kind_saga", "kind", "saga"),)
 
 
 class DBIngestionJob(Base):
@@ -489,7 +493,7 @@ def _add_job_columns() -> None:
     wanted = {
         "queue": {
             "project_id": "VARCHAR", "job_id": "VARCHAR", "kind": "VARCHAR",
-            "not_before": "DATETIME",
+            "not_before": "DATETIME", "saga": "VARCHAR",
         },
         "ingestion_jobs": {"parts_done": "INTEGER NOT NULL DEFAULT 0", "edges": "TEXT"},
         "projects": {"memory_flushed_at": "DATETIME"},
@@ -517,12 +521,13 @@ def _add_job_columns() -> None:
             except ValueError:
                 continue
             conn.execute(
-                text("UPDATE queue SET project_id = :p, job_id = :j, kind = :k WHERE id = :i"),
+                text("UPDATE queue SET project_id = :p, job_id = :j, kind = :k, saga = :s WHERE id = :i"),
                 {"p": body.get("project_id"), "j": body.get("job_id"), "k": body.get("kind"),
-                 "i": row_id},
+                 "s": body.get("saga"), "i": row_id},
             )
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_project_id ON queue (project_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_job_id ON queue (job_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_queue_kind_saga ON queue (kind, saga)"))
     logger.info("Added columns %s", names)
 
 

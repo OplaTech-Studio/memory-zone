@@ -923,9 +923,9 @@ async def _kb_publish(
     """Queue one knowledge-base job. Returns the job id. ``version`` is when the document was
     saved that a chunk belongs to: one of a version that was replaced meanwhile is dropped.
 
-    The queue is consumed in order, so a document's removal runs before the chunks replacing
-    it. ``cutoff`` is the guarantee — a job that is tried again lets later ones pass, and the
-    removal must still only remove the previous version. See _delete_doc.
+    The queue is consumed in order, and a document's removal that is tried again does not let
+    the chunks replacing it pass (``queue.next_item``), so it only removes the previous version.
+    ``cutoff`` says the same for a server that is set back to an older version.
     """
     job_id = str(uuid4())
     payload = {
@@ -940,7 +940,7 @@ async def _kb_publish(
         "message": message,
         "saga": saga,
         "role": None,
-        # Only a kb_delete uses this, as the "delete nothing newer than" cutoff.
+        # Only a kb_delete has this, as the "delete nothing newer than" of older versions.
         "reference_time": cutoff,
         "username": username,
     }
@@ -1141,8 +1141,7 @@ async def upload_document(
     Re-uploading the same ``doc_id`` replaces it. That is not tidiness: without the removal the
     graph holds both versions, the old one keeps asserting what the document used to say, and
     nothing anywhere reports a contradiction. The removal is queued *before* the new chunks,
-    so it runs first — and it carries a cutoff so it is
-    still correct if a retry reorders them.
+    which wait for it, also when it has to be tried again.
 
     404 for a project that does not exist, as in ``/memory/add``: the worker would drop every
     chunk.
@@ -1271,9 +1270,8 @@ async def _take_in(
     )
 
     saga = saga_for(doc_id)
-    # One instant for the whole upload, carried on the removal as the cutoff it must not delete
-    # past. Partition order puts the removal ahead of the new chunks; the cutoff is what keeps
-    # it correct anyway if a retry reorders them. See _delete_doc in app/worker.py.
+    # One instant for the whole upload: it is the version that the document and its chunks carry,
+    # and a chunk of another one is dropped. See _is_stale in app/worker.py.
     base = datetime.now(timezone.utc).replace(tzinfo=None)
     old_chunk_total = existing.chunks if existing else 0
     plan, reused_count, removed_count, keep_hashes = _plan_kb_chunk_diff(
@@ -1813,7 +1811,6 @@ async def delete_document(
     if doc is None:
         raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
     db.commit()  # gives the connection back while the job is queued
-    # The cutoff spares a version that is uploaded while a removal that failed waits for its retry.
     job_id = await _kb_publish(
         project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,
         cutoff=datetime.now(timezone.utc),

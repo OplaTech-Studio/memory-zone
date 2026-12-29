@@ -396,8 +396,8 @@ async def _flush_project_graph(
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Delete a project's graph and mark it flushed. Shared by flush + delete.
 
-    Queued work is handled at read time: ``memory_flushed_at`` is stamped here, and the worker
-    drops any job produced before it.
+    Queued work goes with its rows, and the worker drops a job that it has taken already but whose
+    row is gone. ``memory_flushed_at`` does the same for rows that an older version has left there.
 
     What that does not cover is a job already past its staleness check when the flush lands: it
     finishes and writes into the cleared graph. The window is one job per consumer rather than
@@ -426,9 +426,8 @@ async def _flush_project_graph(
 
     def _delete_rows() -> dict[str, int]:
         counts = {
-            # Stamping the project is what stops jobs still queued from refilling the graph
-            # (the worker drops anything produced before it). Same transaction as the rest so
-            # a partial cleanup cannot leave the graph empty and the stamp unset.
+            # Same transaction as the rest, so a partial cleanup cannot leave the graph empty and
+            # the stamp unset.
             "projects_flushed": db.query(DBProject)
             .filter(DBProject.id == project_id)
             .update(
@@ -442,8 +441,8 @@ async def _flush_project_graph(
                 | (DBIngestionJob.group_id.startswith(prefix, autoescape=True))
             )
             .delete(synchronize_session=False),
-            # The worker would drop them, but until then they answer "pending", keep the text of
-            # the messages, and refuse the same job id when it is sent again.
+            # What stops them from refilling the graph. Left there they would also answer
+            # "pending", keep the text of the messages, and refuse the same job id sent again.
             "queued": db.query(DBQueueItem)
             .filter(DBQueueItem.project_id == project_id)
             .delete(synchronize_session=False),
@@ -594,6 +593,10 @@ async def delete_project(
             # Someone may make a project of this name again; the machines then hear of it.
             "work_items": forget_items(db, project_id),
         }
+        # What was sent while the rest was deleted, or a new project of this name would get it.
+        db.query(DBQueueItem).filter(DBQueueItem.project_id == project_id).delete(
+            synchronize_session=False
+        )
         db.delete(project)
         counts["projects"] = 1
         db.commit()

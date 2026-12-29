@@ -217,10 +217,11 @@ docker run --rm -v memory-zone_app_data:/app_data python:3.11-alpine \
   python -c "import sqlite3; c = sqlite3.connect('/app_data/memory-zone.db'); c.execute('DELETE FROM instance'); c.commit()"
 ```
 
-**Kubernetes.** The image runs unchanged, with two constraints:
+**Kubernetes.** The image runs unchanged, with three constraints:
 
 - Run exactly **one replica** with the `Recreate` strategy. Code syncs are serialized by an in-process lock, and ingestion workers are threads of that process. A second replica, or a rolling update that briefly runs two, breaks both.
 - Use `GET /healthz` for liveness and `GET /health` for readiness. Put the SQLite data directory (`/app/data`) on a persistent volume, and Neo4j on its own StatefulSet.
+- A stop takes up to twice `GRACEFUL_SHUTDOWN_SECONDS` (10), so the 30 seconds that Kubernetes waits are enough. Raise `terminationGracePeriodSeconds` with it.
 
 ## Connect an Agent
 

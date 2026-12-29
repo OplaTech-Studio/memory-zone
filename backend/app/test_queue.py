@@ -7,6 +7,8 @@ flush, or for a document replaced since, is dropped. A provider that answers "qu
 costs a job no attempt: it waits with growing pauses for up to 14 days, and the worker sends one
 probe instead of one request per waiting job. So does one that is away. A long message that runs
 out of time goes on with its next part, and a database that refuses once does not end the worker.
+What came first is told by the rows and never by the clock, which can be set back; only jobs that an
+older version has queued go by their times. The workers share one time to stop in.
 No Neo4j, no LLM; graphiti's add_episode is faked, the ingestion around it is real.
 """
 
@@ -14,7 +16,9 @@ import asyncio
 import datetime
 import json
 import os
+import sqlite3
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 
@@ -30,8 +34,10 @@ from graphiti_core.llm_client.errors import RateLimitError  # noqa: E402
 from app import worker  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.models.database import (  # noqa: E402
-    Base, DBIngestionJob, DBKbDocument, DBProject, DBQueueItem, SessionLocal, engine, utcnow,
+    Base, DBIngestionJob, DBKbDocument, DBProject, DBQueueItem, DBUser, SessionLocal, engine,
+    init_db, utcnow,
 )
+from app.routes.projects import flush_project_memory  # noqa: E402
 from app.services import queue  # noqa: E402
 from app.services.queue import (  # noqa: E402
     COMMUNITIES, INGEST, KB_DELETE, delete_item, next_item, postpone, publish,
@@ -54,6 +60,12 @@ def _fresh():
 def _job(job_id, kind=INGEST, **kw):
     return {"job_id": job_id, "kind": kind, "project_id": "p", "agent_id": None,
             "message": "m", "saga": None, "username": "admin", "role": None, **kw}
+
+
+def _older(payload):
+    """Queue a job as the version before did, which had only the times to go by."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    queue.enqueue({"attempts": 0, "produced_at": now, **payload})
 
 
 def _set_clock(now=None):
@@ -285,7 +297,7 @@ def check_recreated_project():
     worker._run_job = REAL_RUN_JOB
     _fresh()
     _set_clock()
-    asyncio.run(publish(_job("ghost", produced_at=datetime.datetime(2024, 12, 31).isoformat())))
+    _older(_job("ghost", produced_at=datetime.datetime(2024, 12, 31).isoformat()))
     g = _Graphiti()
     _drain(INGEST, g)
     assert _status("ghost")[0] == "failed" and "deleted" in _error("ghost") and not g.bodies
@@ -372,12 +384,162 @@ def check_replaced_document():
     db.commit()
     db.close()
     for jid, doc, at in (("v1", "spec", old), ("v2", "spec", new), ("gone", "deleted", new)):
-        asyncio.run(publish(_job(jid, saga=f"doc__{doc}", produced_at=at.isoformat())))
+        _older(_job(jid, saga=f"doc__{doc}", produced_at=at.isoformat()))
     g = _Graphiti()
     _drain(INGEST, g)
     assert [_status(j)[0] for j in ("v1", "v2", "gone")] == ["failed", "done", "failed"]
     assert len(g.bodies) == 1
+
+    # Saved again after the clock was set back: the version counts, and not which is later.
+    later = db.query(DBKbDocument).one()
+    later.updated_at = saved = new - datetime.timedelta(minutes=5)
+    db.commit()
+    db.close()
+    for jid, at in (("v3", new - datetime.timedelta(minutes=1)), ("v4", saved)):
+        asyncio.run(publish(_job(jid, saga="doc__spec", produced_at=at.isoformat())))
+    _drain(INGEST, g)
+    assert [_status(j)[0] for j in ("v3", "v4")] == ["failed", "done"]
     print("ok: a waiting chunk of a replaced or deleted document is dropped")
+
+
+def _flush():
+    """DELETE /projects/p/memory, with a graph that has nothing in it."""
+    async def execute_query(*_, **__):
+        return SimpleNamespace(records=[])
+
+    db = SessionLocal()
+    try:
+        asyncio.run(flush_project_memory(
+            "p", confirm="p", caller=DBUser(username="admin"), db=db,
+            graphiti=SimpleNamespace(driver=SimpleNamespace(execute_query=execute_query)),
+        ))
+    finally:
+        db.close()
+
+
+def check_flush_and_clock():
+    """What was sent after a flush is kept, whatever the clock says, and nothing from before."""
+    worker._run_job = REAL_RUN_JOB
+    _fresh()
+    _set_clock()
+    asyncio.run(publish(_job("before")))
+    _, taken = next_item(INGEST)  # by the worker, which has not looked at it yet
+    _flush()
+    db = SessionLocal()
+    db.query(DBProject).update({
+        # The clock was set back: both look as if they were still to come.
+        "memory_flushed_at": utcnow() + datetime.timedelta(minutes=5),
+        "created_at": utcnow() + datetime.timedelta(minutes=4),
+    })
+    db.commit()
+    db.close()
+    asyncio.run(publish(_job("after")))
+    g = _Graphiti()
+    assert asyncio.run(worker.handle_message(g, taken)) == "stale" and not g.bodies
+    assert _drain(INGEST, g) == ["after"] and _status("after")[0] == "done", _error("after")
+
+    # A job that was running at the flush has no row any more, and takes nobody else's at its end.
+    asyncio.run(publish(_job("running")))
+    item_id, payload = next_item(INGEST)
+    _flush()
+    asyncio.run(publish(_job("next")))
+    postpone(item_id, {**payload, "not_before": utcnow()})
+    delete_item(item_id)
+    assert next_item(INGEST)[1]["job_id"] == "next", "a message went with a job of before the flush"
+    print("ok: a flush drops what was sent before it and nothing after it, also when the clock is set back")
+
+
+def check_removal_comes_first():
+    """The chunks of a new version wait for a removal that has to be tried again, or it would take
+    them too. Other jobs of the project do not."""
+    _fresh()
+    now = datetime.datetime(2026, 1, 1)
+    _set_clock(now)
+    ran, broken = [], {"sweep"}
+
+    async def fake_run(_graphiti, payload):
+        ran.append(payload["job_id"])
+        if payload["job_id"] in broken:
+            raise RuntimeError("the graph did not answer")
+
+    worker._run_job = fake_run
+    base = datetime.datetime(2025, 6, 1)
+    db = SessionLocal()
+    for doc in ("spec", "other"):
+        db.add(DBKbDocument(project_id="p", doc_id=doc, title="t", text="x", uploaded_by="u", updated_at=base))
+    db.commit()
+    db.close()
+    for jid, kind, saga in (("sweep", KB_DELETE, "doc__spec"), ("c1", INGEST, "doc__spec"),
+                            ("message", INGEST, "chat"), ("o1", INGEST, "doc__other"), ("c2", INGEST, "doc__spec")):
+        asyncio.run(publish(_job(jid, kind, saga=saga, produced_at=base.isoformat())))
+    assert _drain(INGEST) == ["sweep", "message", "o1"], ran
+    assert next_item(INGEST, probe=True) is None, "a probe let a chunk pass its removal"
+    broken.clear()
+    _set_clock(now + datetime.timedelta(seconds=worker.RETRY_PAUSES[0]))
+    assert _drain(INGEST) == ["sweep", "c1", "c2"], ran
+
+    # Nothing of the new version is there yet, so all that is there goes, whatever its time.
+    asked = []
+
+    async def execute_query(query, **params):
+        asked.append((query, params))
+        return SimpleNamespace(records=[])
+
+    graph = SimpleNamespace(driver=SimpleNamespace(execute_query=execute_query))
+    sweep = _job("s", KB_DELETE, saga="doc__spec", reference_time=base)
+    for by_row, bounded in ((True, False), (None, True)):
+        asked.clear()
+        asyncio.run(worker._delete_doc(graph, {**sweep, "by_row": by_row}))
+        assert ("created_at" in asked[0][0]) is bounded, asked[0]
+    _set_clock()
+    print("ok: the chunks of a new version wait for the removal of the one before")
+
+
+def check_queue_of_the_version_before():
+    """Its table has no ``saga``: the start adds it from what the jobs say, and they still run."""
+    _fresh()
+    _older(_job("sweep", KB_DELETE, saga="doc__spec"))
+    _older(_job("old", saga="chat"))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_queue_kind_saga")
+        conn.exec_driver_sql("ALTER TABLE queue DROP COLUMN saga")
+    init_db()
+    init_db()
+    path = engine.url.database
+    folder, name = os.path.split(path)
+    copies = [f for f in os.listdir(folder) if f.startswith(f"{name}.bak-")]
+    assert len(copies) == 1, copies
+    copy = sqlite3.connect(os.path.join(folder, copies[0]))
+    assert copy.execute("SELECT count(*) FROM queue").fetchone() == (2,)
+    copy.close()
+    db = SessionLocal()
+    assert [r.saga for r in db.query(DBQueueItem).order_by(DBQueueItem.id)] == ["doc__spec", "chat"]
+    db.close()
+    ran = []
+
+    async def fake_run(_graphiti, payload):
+        ran.append(payload["job_id"])
+
+    worker._run_job = fake_run
+    _drain(INGEST)
+    assert ran == ["sweep", "old"], ran
+    print("ok: a queue of the version before is taken over, after a copy of the database")
+
+
+def check_stopping():
+    let_go = threading.Event()
+    busy = [threading.Thread(target=let_go.wait, daemon=True) for _ in range(3)]
+    for t in busy:
+        t.start()
+    saved, settings.graceful_shutdown_seconds = settings.graceful_shutdown_seconds, 1
+    began = time.monotonic()
+    try:
+        worker.stop_workers(busy)
+    finally:
+        settings.graceful_shutdown_seconds = saved
+        let_go.set()
+    assert 0.9 < time.monotonic() - began < 1.8, f"{time.monotonic() - began:.1f}s for three workers"
+    print("ok: the workers share one time to stop in")
 
 
 def check_one_probe():
@@ -486,10 +648,10 @@ def main():
     assert calls == ["dup"], calls
     print("ok: a finished job is not run twice")
 
-    # A job queued before a flush is dropped.
+    # A job queued before a flush is dropped, also one that an older version has left there.
     _fresh()
     calls.clear()
-    asyncio.run(publish(_job("old")))
+    _older(_job("old"))
     db = SessionLocal()
     db.query(DBProject).update({"memory_flushed_at": datetime.datetime.utcnow() + datetime.timedelta(seconds=1)})
     db.commit()
@@ -506,6 +668,10 @@ def main():
     check_database_hiccup()
     check_split_message_resumes()
     check_replaced_document()
+    check_flush_and_clock()
+    check_removal_comes_first()
+    check_queue_of_the_version_before()
+    check_stopping()
     check_one_probe()
 
     print("\ntest_queue OK")

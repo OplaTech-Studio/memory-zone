@@ -13,11 +13,10 @@ ways the sweep can be silently wrong:
    a sweep that matches only the bare id leaves every agent's memory behind while answering
    200 — and the leftovers still carry the project id, so nothing downstream flags them.
 
-3. Work already queued must not refill the graph. With the queue on Kafka there are no rows to
-   delete and no claim to inspect, so the flush stamps ``memory_flushed_at`` and the consumer
-   drops anything produced before it (see _is_stale in app/worker.py). If that stamp is not
-   written, every message still on the topic replays into the graph that was just cleared —
-   silently, and looking exactly like memory that was never wiped.
+3. Work already queued must not refill the graph. The flush takes the queued rows along, which
+   app.test_queue pins, and stamps ``memory_flushed_at`` for a row that an older version has left
+   there (see _is_stale in app/worker.py). Without either, such a message replays into the graph
+   that was just cleared — silently, and looking exactly like memory that was never wiped.
 
 Stubs graphiti and uses SQLite, so it needs no Postgres, Neo4j or LLM.
 """
@@ -110,8 +109,7 @@ def main() -> None:
     assert not g.driver.calls, "graph was touched despite a bad confirm"
     assert db.query(DBProject).filter(DBProject.id == PID).first().memory_flushed_at is None
 
-    # 2. the flush stamps the project, which is the only thing that stops queued work from
-    #    replaying into the cleared graph. There is nothing to delete and no claim to check.
+    # 2. the flush stamps the project, which stops what an older version left in the queue.
     # 3. the happy path: graph gone, project stamped, everything else kept.
     _seed(db)
     g = _FakeGraphiti()
@@ -125,10 +123,9 @@ def main() -> None:
 
     assert {j.group_id for j in db.query(DBIngestionJob)} == {OTHER}, "agent job rows survived"
 
-    # The stamp, and only on this project. Without it the consumer has no way to tell work
-    # queued before the flush from work queued after it.
+    # The stamp, and only on this project.
     flushed = db.query(DBProject).filter(DBProject.id == PID).first().memory_flushed_at
-    assert flushed is not None, "flush did not stamp memory_flushed_at; queued work will replay"
+    assert flushed is not None, "flush did not stamp memory_flushed_at"
     assert db.query(DBProject).filter(DBProject.id == OTHER).first().memory_flushed_at is None
 
     # The point of flush: the project and its ledgers stay.

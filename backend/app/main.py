@@ -112,6 +112,7 @@ async def lifespan(app: FastAPI):
         async with mcp_app.lifespan(mcp_app):
             yield
     finally:
+        flush_token_usage(force=True)  # first: the process may be killed while a job is waited for
         stop_workers(workers)
         flush_token_usage(force=True)
         await graphiti.close()

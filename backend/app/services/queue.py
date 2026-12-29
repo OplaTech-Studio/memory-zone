@@ -8,7 +8,8 @@ than losing it; the ``attempts`` count in ``ingestion_jobs`` bounds that loop.
 Within a project, rows are consumed in insertion order and never two at a time, which keeps a
 project's jobs ordered: a knowledge-base document's removal lands before the chunks replacing
 it. A job that failed keeps its row and its place, but is left alone until ``not_before``; the
-jobs behind it go ahead meanwhile. Different projects run concurrently (see INGEST_CONCURRENCY
+jobs behind it go ahead meanwhile, except the chunks of a document whose removal waits: they would
+be removed with the version before. Different projects run concurrently (see INGEST_CONCURRENCY
 in app/worker.py), so one project's long document does not hold up another project's memory.
 """
 
@@ -17,6 +18,9 @@ import datetime
 import json
 import logging
 import threading
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import aliased
 
 from app.models.database import DBQueueItem, SessionLocal, utcnow
 
@@ -53,18 +57,30 @@ def decode(raw: str) -> dict:
     return body
 
 
+# SQLite gives the number of a deleted last row to the next one. A job that runs while its project
+# is flushed has lost its row, and at its end would take the one of a message sent since.
+_last_id = 0
+_ids = threading.Lock()
+
+
 def enqueue(payload: dict) -> None:
     """Append one job. Sync — callers on an event loop go through ``publish``."""
+    global _last_id
     topic = topic_for(payload["kind"])
     db = SessionLocal()
     try:
+        with _ids:
+            _last_id = max(_last_id, db.query(func.max(DBQueueItem.id)).scalar() or 0) + 1
+            item_id = _last_id
         db.add(
             DBQueueItem(
+                id=item_id,
                 topic=topic,
                 payload=encode(payload),
                 project_id=payload.get("project_id"),
                 job_id=payload.get("job_id"),
                 kind=payload["kind"],
+                saga=payload.get("saga"),
             )
         )
         db.commit()
@@ -78,6 +94,8 @@ async def publish(payload: dict) -> None:
     payload = dict(payload)
     payload.setdefault("attempts", 0)
     payload.setdefault("produced_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    # The jobs of older versions have it not, and only their times tell what came after them.
+    payload.setdefault("by_row", True)
     await asyncio.to_thread(enqueue, payload)
 
 
@@ -90,18 +108,26 @@ def next_item(
 ) -> tuple[int, dict] | None:
     """The oldest job on ``topic`` that is due, whose project is not in ``busy_projects`` and
     that is not already running, or None. Skipping a busy project's rows, rather than taking a
-    later row of it, is what keeps each project's jobs in order. An undecodable row is dropped
-    and logged — it can never become readable, and leaving it would block the topic forever.
+    later row of it, is what keeps each project's jobs in order. A job of a document waits for a
+    removal of it that was queued before, also for one that waits for its next attempt. An
+    undecodable row is dropped and logged — it can never become readable, and leaving it would
+    block the topic forever. The payload carries the number of its row as ``queue_id``.
 
     ``llm=False`` takes only jobs that make no LLM call. ``probe=True`` prefers the job that
     was not tried for the longest time, so that a job the provider refuses for its own sake is
     not the only one ever tried."""
+    removal = aliased(DBQueueItem)
+    removal_first = select(removal.id).where(
+        removal.kind == KB_DELETE, removal.saga == DBQueueItem.saga,
+        removal.project_id == DBQueueItem.project_id, removal.id < DBQueueItem.id,
+    ).exists()
     db = SessionLocal()
     try:
         while True:
             query = db.query(DBQueueItem).filter(
                 DBQueueItem.topic == topic,
                 (DBQueueItem.not_before.is_(None)) | (DBQueueItem.not_before <= utcnow()),
+                ~removal_first,
             )
             if not llm:
                 query = query.filter(DBQueueItem.kind == KB_DELETE)
@@ -120,11 +146,19 @@ def next_item(
             if row is None:
                 return None
             try:
-                return row.id, decode(row.payload)
+                return row.id, {**decode(row.payload), "queue_id": row.id}
             except Exception:
                 logger.exception("Dropping undecodable queue row %s", row.id)
                 db.delete(row)
                 db.commit()
+    finally:
+        db.close()
+
+
+def has_row(item_id: int) -> bool:
+    db = SessionLocal()
+    try:
+        return db.get(DBQueueItem, item_id) is not None
     finally:
         db.close()
 
