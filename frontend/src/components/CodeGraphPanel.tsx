@@ -201,7 +201,7 @@ export function CodeSnippet({
           <div key={i} className="flex px-3 hover:bg-panel-2/40">
             <span
               aria-hidden="true"
-              className="select-none text-faint text-right pr-3 shrink-0 tabular-nums"
+              className="select-none text-muted text-right pr-3 shrink-0 tabular-nums"
               style={{ minWidth: `${maxDigits + 2}ch` }}
             >
               {startLine + i}

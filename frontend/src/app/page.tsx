@@ -263,7 +263,7 @@ export default function Dashboard() {
             onCreateProject={proj.createProject}
             loadFailed={proj.listState === "failed"}
           />
-          <span aria-hidden="true" className="hidden sm:inline text-faint text-sm">/</span>
+          <span aria-hidden="true" className="hidden sm:inline text-muted text-sm">/</span>
           <div className="min-w-0 hidden sm:flex items-baseline gap-2.5">
             <h1 className="text-[0.8125rem] font-semibold text-ink truncate">{view.label}</h1>
             <p className="text-xs text-muted truncate hidden xl:block">{view.hint}</p>
