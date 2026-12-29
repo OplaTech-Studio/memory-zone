@@ -135,7 +135,7 @@ export default function Sidebar({
             aria-hidden="true"
             className="size-6 rounded-full bg-panel-3 border border-line-strong flex items-center justify-center text-[11px] font-medium text-ink-2 shrink-0"
           >
-            {username ? username[0].toUpperCase() : "U"}
+            {username ? Array.from(username)[0].toUpperCase() : "U"}
           </span>
           <span className="text-xs text-ink-2 truncate">{username ?? "User"}</span>
         </div>

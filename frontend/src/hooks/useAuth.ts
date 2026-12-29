@@ -54,13 +54,15 @@ export function useAuth() {
   // The server rejected our JWT: back to the login screen rather than a dashboard that
   // looks alive but cannot act.
   useEffect(() => {
-    const onExpired = () => {
+    const onExpired = (e: Event) => {
+      // A slow answer to a request of the session before says nothing about this one.
+      if ((e as CustomEvent).detail !== token) return;
       handleLogout();
       setLoginError("Your session has expired. Sign in again.");
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
-  }, [handleLogout]);
+  }, [handleLogout, token]);
 
   return {
     token,

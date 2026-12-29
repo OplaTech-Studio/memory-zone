@@ -16,3 +16,13 @@ export function formatDate(iso: string | null | undefined): string {
   const date = parseDate(iso ?? "");
   return Number.isNaN(date.getTime()) ? "" : DATE.format(date);
 }
+
+/** The moments that "from" one day and "before" another mean where the reader is. */
+export function dayBounds(from: string, before: string) {
+  const start = (day: string) => new Date(`${day}T00:00:00`).getTime();
+  return {
+    start_date: from ? new Date(start(from)).toISOString() : null,
+    // The server takes the end as part of the range.
+    end_date: before ? new Date(start(before) - 1).toISOString() : null,
+  };
+}

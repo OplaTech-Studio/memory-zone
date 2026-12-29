@@ -360,6 +360,7 @@ export default function Dashboard() {
                     handleGenerateKey={apiKeys.handleGenerateKey}
                     apiKeys={apiKeys.apiKeys}
                     handleRevokeKey={apiKeys.handleRevokeKey}
+                    creating={apiKeys.creating}
                     loadFailed={apiKeys.loadFailed}
                   />
                   <McpGuide dashboardApiKey={apiKeys.oneTimeSecret ?? ""} projectId={projectId} />
@@ -396,6 +397,7 @@ export default function Dashboard() {
                   flushProject={proj.flushProject}
                   deleteProject={proj.deleteProject}
                   showNotice={showNotice}
+                  refresh={refresh}
                   loadFailed={proj.listState === "failed"}
                 />
               )}

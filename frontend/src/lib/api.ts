@@ -17,7 +17,8 @@ export function mcpUrl(): string {
   return `${origin}/mcp`;
 }
 
-/** Dispatched when a JWT-authenticated request comes back 401 — the session is over. */
+/** Dispatched when a JWT-authenticated request comes back 401, with the token it was sent with:
+ *  that session is over, which need not be the one that is open now. */
 export const SESSION_EXPIRED_EVENT = "auth:session-expired";
 
 /**
@@ -41,7 +42,7 @@ export async function jwtFetch(
     headers: { ...init.headers, Authorization: `Bearer ${token}` },
   });
   if (res.status === 401) {
-    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT, { detail: token }));
   }
   return res;
 }

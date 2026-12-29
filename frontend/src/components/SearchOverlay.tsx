@@ -100,7 +100,7 @@ export default function SearchOverlay({
   handleFetchLineage,
 }: SearchOverlayProps) {
   const form = useRef<HTMLFormElement>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"" | "yes" | "failed">("");
 
   // Another kind of result needs another search; the form is not there while the panel is closed.
   useEffect(() => {
@@ -126,9 +126,13 @@ export default function SearchOverlay({
     (others ? others.nodes.length + others.episodes.length + others.communities.length : 0);
 
   const copy = async () => {
-    await navigator.clipboard.writeText(contextBlock);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(contextBlock);
+      setCopied("yes");
+      setTimeout(() => setCopied(""), 2000);
+    } catch {
+      setCopied("failed"); // a browser may refuse, for example while another window has the focus
+    }
   };
 
   return (
@@ -240,7 +244,7 @@ export default function SearchOverlay({
             ) : (
               !contextBlock && (
                 <p role="status" className="py-12 text-center text-muted leading-relaxed">
-                  Nothing in this memory fits, so an agent gets an empty answer.
+                  Nothing was found in this memory, so an agent gets an empty answer.
                 </p>
               )
             )}
@@ -253,13 +257,18 @@ export default function SearchOverlay({
                     onClick={copy}
                     className="ml-auto flex items-center gap-1.5 text-xs text-ink-2 hover:text-ink transition-colors cursor-pointer"
                   >
-                    {copied ? (
+                    {copied === "yes" ? (
                       <Check aria-hidden="true" className="w-3 h-3" />
                     ) : (
                       <Copy aria-hidden="true" className="w-3 h-3" />
                     )}
-                    {copied ? "Copied" : "Copy text"}
+                    {copied === "yes" ? "Copied" : "Copy text"}
                   </button>
+                )}
+                {copied === "failed" && (
+                  <p role="alert" className="text-xs text-muted">
+                    Could not copy. Select the text below and copy it yourself.
+                  </p>
                 )}
                 <pre className="bg-canvas border border-line text-ink rounded-lg p-3.5 text-xs leading-relaxed whitespace-pre-wrap break-words font-mono">
                   {contextBlock}

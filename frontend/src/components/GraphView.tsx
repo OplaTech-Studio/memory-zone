@@ -4,6 +4,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { ArrowRight, Loader2, Maximize2, Minimize2, Scan, Search, X } from "lucide-react";
 
 import { NoLongerTrue, NothingToShow } from "@/components/FactLedger";
+import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
@@ -229,7 +230,7 @@ export default function GraphView({
   const nodeLabel = useCallback(
     (n: GNode) =>
       `<div style="font-weight:600;color:#e9ebf1;margin-bottom:2px">${esc(n.name)}</div>` +
-      (n.summary ? `<div>${esc(n.summary.slice(0, 220))}${n.summary.length > 220 ? "…" : ""}</div>` : ""),
+      (n.summary ? `<div>${esc(clip(n.summary, 220))}</div>` : ""),
     [],
   );
   const linkLabel = useCallback(
@@ -278,7 +279,7 @@ export default function GraphView({
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         ctx.fillStyle = dim ? "#7a8093" : "rgba(233,235,241,0.92)";
-        const name = n.name.length > 32 ? n.name.slice(0, 31) + "…" : n.name;
+        const name = clip(n.name, 32);
         ctx.fillText(name, n.x, n.y + r + 2 / scale);
       }
       ctx.globalAlpha = 1;

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { AlertCircle, FolderUp, Upload as UploadIcon, X } from "lucide-react";
 import { nearestExisting } from "@/lib/docTree";
 import { kbRequest } from "@/lib/kb";
+import { latestRequest } from "@/lib/latestRequest";
 import {
   fromDrop,
   fromInput,
@@ -337,7 +338,9 @@ function ProjectDocuments({ projectId, token, refreshKey }: KnowledgeBaseProps) 
   const [openId, setOpenId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<KbDocument | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [retrying, setRetrying] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState<ReadonlySet<string>>(new Set());
+  const listing = useRef(latestRequest());
+  const asking = useRef(false);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
@@ -352,17 +355,24 @@ function ProjectDocuments({ projectId, token, refreshKey }: KnowledgeBaseProps) 
     folderInput.current?.setAttribute("webkitdirectory", "");
   }, []);
 
+  // The last list asked for is shown: an answer on its way while a document is deleted would
+  // bring it back.
   const fetchDocuments = useCallback(
-    () =>
-      kbRequest<{ documents: KbDocument[] }>(
+    () => {
+      const signal = listing.current.start();
+      asking.current = true;
+      return kbRequest<{ documents: KbDocument[] }>(
         token,
         `?${project}`,
-        {},
+        { signal },
         "Could not load the documents.",
       ).then((res) => {
+        if (signal.aborted) return;
+        asking.current = false;
         setLoadError(res.ok ? null : res.error);
         if (res.ok) setDocuments(res.body.documents);
-      }),
+      });
+    },
     [project, token],
   );
 
@@ -381,7 +391,7 @@ function ProjectDocuments({ projectId, token, refreshKey }: KnowledgeBaseProps) 
     const id = setInterval(() => {
       const busy = upload?.running;
       setPolls((n) => (busy ? 0 : n + 1));
-      void fetchDocuments();
+      if (!asking.current) void fetchDocuments(); // or a slow answer would never be waited for
     }, POLL_MS);
     return () => clearInterval(id);
   }, [checking, fetchDocuments]);
@@ -406,7 +416,7 @@ function ProjectDocuments({ projectId, token, refreshKey }: KnowledgeBaseProps) 
   // From the text the backend keeps, not from the file: whoever sees the failure is usually not
   // the person who has the file.
   const handleRetry = async (doc: KbDocument) => {
-    setRetrying(doc.doc_id);
+    setRetrying((now) => new Set(now).add(doc.doc_id));
     const res = await kbRequest(
       token,
       `/${encodeURIComponent(doc.doc_id)}/reingest?${project}`,
@@ -415,7 +425,7 @@ function ProjectDocuments({ projectId, token, refreshKey }: KnowledgeBaseProps) 
     );
     setError(res.ok ? null : res.error);
     if (res.ok) await checkAgain();
-    setRetrying(null);
+    setRetrying((now) => new Set([...now].filter((id) => id !== doc.doc_id)));
   };
 
   const handleDelete = async () => {

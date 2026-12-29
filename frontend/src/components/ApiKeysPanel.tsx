@@ -8,6 +8,7 @@ interface ApiKeysPanelProps {
   newKeyName: string;
   setNewKeyName: (v: string) => void;
   handleGenerateKey: (e: React.FormEvent) => Promise<void>;
+  creating: boolean;
   apiKeys: ApiKey[];
   handleRevokeKey: (id: string) => Promise<void>;
   /** The list could not be read, so an empty one does not mean that there are no keys. */
@@ -18,6 +19,7 @@ export default function ApiKeysPanel({
   newKeyName,
   setNewKeyName,
   handleGenerateKey,
+  creating,
   apiKeys,
   handleRevokeKey,
   loadFailed = false,
@@ -48,6 +50,7 @@ export default function ApiKeysPanel({
           </label>
           <button
             type="submit"
+            disabled={creating}
             className="btn-accent text-xs px-3.5 py-[7px] cursor-pointer shrink-0"
           >
             Create key

@@ -8,6 +8,7 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
+  const [creating, setCreating] = useState(false);
   const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -28,7 +29,9 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
 
   const handleGenerateKey = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newKeyName.trim() || !token) return;
+    // A second click would make a second key, whose secret nobody ever sees.
+    if (!newKeyName.trim() || !token || creating) return;
+    setCreating(true);
     try {
       const res = await jwtFetch("/api-keys", token, {
         method: "POST",
@@ -46,8 +49,10 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
       }
     } catch {
       showNotice(NO_CONNECTION);
+    } finally {
+      setCreating(false);
     }
-  }, [token, newKeyName, fetchApiKeys, showNotice]);
+  }, [token, newKeyName, creating, fetchApiKeys, showNotice]);
 
   const handleRevokeKey = useCallback(async (id: string) => {
     if (!token) return;
@@ -78,6 +83,7 @@ export function useApiKeys(token: string | null, showNotice: (msg: string) => vo
 
   return {
     apiKeys,
+    creating,
     loadFailed,
     newKeyName,
     setNewKeyName,

@@ -9,15 +9,15 @@ import type { KbDocument } from "./KnowledgeBase";
 interface Reading {
   /** The page still asks for news, so a spinner is true. */
   checking: boolean;
-  /** doc_id being sent to be read once more. */
-  retrying: string | null;
+  /** The doc_ids being sent to be read once more. */
+  retrying: ReadonlySet<string>;
   onRetry: (doc: KbDocument) => void;
 }
 
 /** How far a document has been read, and the way out if a part of it failed. */
 export function ReadingStatus({ doc, checking, retrying, onRetry }: Reading & { doc: KbDocument }) {
   const { failed, left } = readingStatus(doc);
-  const busy = retrying === doc.doc_id;
+  const busy = retrying.has(doc.doc_id);
   if (!failed && !left) return <span className="text-muted">In memory</span>;
   return (
     <div className="space-y-1.5">

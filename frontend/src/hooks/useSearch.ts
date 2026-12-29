@@ -2,6 +2,8 @@
 
 import { useState, useCallback } from "react";
 import { API_BASE, NO_CONNECTION } from "@/lib/api";
+import { latestRequest } from "@/lib/latestRequest";
+import { dayBounds } from "@/lib/formatDate";
 import type { MemoryEntity, MemoryFact } from "@/types";
 
 export interface ContextBudget {
@@ -41,9 +43,19 @@ export function useSearch(
     communities: any[];
   } | null>(null);
 
+  // The answer to a question asked before must not stand under the one in the box.
+  const [latest] = useState(latestRequest);
+  // What was found in one project says nothing about the next.
+  const [openIn, setOpenIn] = useState(projectId);
+  if (openIn !== projectId) {
+    setOpenIn(projectId);
+    setShowSearchResults(false);
+  }
+
   const handleGlobalSearch = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     if (!globalSearchQuery.trim()) return;
+    const signal = latest.start();
 
     setSearching(true);
     setShowSearchResults(true);
@@ -57,6 +69,7 @@ export function useSearch(
       const endpoint = searchType === "context" ? "/memory/context" : "/memory/search";
       const res = await fetch(`${API_BASE}${endpoint}`, {
         method: "POST",
+        signal,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${authToken}`,
@@ -70,13 +83,13 @@ export function useSearch(
           query: globalSearchQuery,
           num_results: 10,
           search_type: searchType,
-          start_date: startDate || null,
-          end_date: endDate || null,
+          ...dayBounds(startDate, endDate),
         }),
       });
 
       if (res.ok) {
         const data = await res.json();
+        if (signal.aborted) return;
         if (searchType === "context") {
           setContextBlock(data.context || "");
           setContextBudget(data.budget || null);
@@ -101,11 +114,11 @@ export function useSearch(
         setSearchError("Could not search the memory of this project. Try again in a moment.");
       }
     } catch {
-      setSearchError(NO_CONNECTION);
+      if (!signal.aborted) setSearchError(NO_CONNECTION);
     } finally {
-      setSearching(false);
+      if (!signal.aborted) setSearching(false);
     }
-  }, [globalSearchQuery, projectId, authToken, searchType, startDate, endDate, entities]);
+  }, [globalSearchQuery, projectId, authToken, searchType, startDate, endDate, entities, latest]);
 
   return {
     globalSearchQuery,

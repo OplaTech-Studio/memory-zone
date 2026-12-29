@@ -17,6 +17,8 @@ interface ProjectsPanelProps {
   showNotice: (msg: string) => void;
   /** The list could not be read, so an empty one does not mean that there are no projects. */
   loadFailed?: boolean;
+  /** Loads everything on screen again. */
+  refresh: () => void;
 }
 
 const inputCls =
@@ -66,6 +68,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
     setConfirm(null);
     if (kind === "clear") {
       props.showNotice(`Memory of "${project.name}" cleared.`);
+      if (project.id === props.projectId) props.refresh(); // what is on screen is gone
       return;
     }
     props.showNotice(`Project "${project.name}" deleted.`);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, useMemo } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { API_BASE, NO_CONNECTION, jwtFetch } from "@/lib/api";
 import {
   describeRebuild,
@@ -10,6 +10,7 @@ import {
   type Rebuild,
   type RebuildJob,
 } from "@/lib/communityRebuild";
+import { latestRequest } from "@/lib/latestRequest";
 import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
 
 const EMPTY_STATS: Stats = {
@@ -60,6 +61,16 @@ export function useDashboardData(
 
   const [ledgerSearch, setLedgerSearch] = useState("");
 
+  // The last one asked for is shown, whichever answers last: after a switch the numbers and facts
+  // of the project before could otherwise stand under the name of the new one.
+  const [load] = useState(latestRequest);
+  const [lineage] = useState(latestRequest);
+  const shown = useRef("");
+  const open = useRef(projectId);
+  useEffect(() => {
+    open.current = projectId;
+  }, [projectId]);
+
   // No "Context saved" figure is computed here any more, and none should be reintroduced.
   // What that card showed was a browser-side model, not a measurement: it assumed a
   // memory-less agent resends its whole episode history every turn, costed with characters/4,
@@ -79,12 +90,13 @@ export function useDashboardData(
     [stats.retrieval_calls, stats.retrieval_tokens_per_call, stats.retrieval_tokens],
   );
 
-  const fetchSagas = useCallback(async () => {
+  const fetchSagas = useCallback(async (signal: AbortSignal) => {
     try {
-      const res = await jwtFetch(`/projects/${projectId}/sagas`, authToken);
-      if (res.ok) setSagasList((await res.json()).sagas || []);
+      const res = await jwtFetch(`/projects/${projectId}/sagas`, authToken, { signal });
+      const list = res.ok ? (await res.json()).sagas || [] : null;
+      if (list && !signal.aborted) setSagasList(list);
     } catch (err) {
-      console.error("Error loading sagas:", err);
+      if (!signal.aborted) console.error("Error loading sagas:", err);
     }
   }, [projectId, authToken]);
 
@@ -102,8 +114,18 @@ export function useDashboardData(
   }, [projectId, authToken]);
 
   const fetchData = useCallback(async () => {
-    if (!authToken || !projectId) return;
+    // Asked for by something that was started before the project was changed, and took a while.
+    if (!authToken || !projectId || open.current !== projectId) return;
 
+    const signal = load.start();
+    if (shown.current !== projectId) {
+      shown.current = projectId;
+      setStats(EMPTY_STATS);
+      setEntities([]);
+      setEdges([]);
+      setEpisodes([]);
+      setSagasList([]);
+    }
     setLoading(true);
     setFailed(false);
     // How a rebuild ended was said about the list that is loaded anew now. One that is still
@@ -111,21 +133,23 @@ export function useDashboardData(
     if (!localStorage.getItem(rebuildKey(projectId))) {
       setRebuilds((all) => ({ ...all, [projectId]: undefined }));
     }
-    const headers = { Authorization: `Bearer ${authToken}` };
+    const init = { headers: { Authorization: `Bearer ${authToken}` }, signal };
 
     try {
-      const statsRes = await fetch(`${API_BASE}/projects/${projectId}/stats`, { headers });
+      const statsRes = await fetch(`${API_BASE}/projects/${projectId}/stats`, init);
       if (statsRes.ok) {
         const data = await statsRes.json();
+        if (signal.aborted) return;
         setStats(data.stats);
       } else {
         setStats(EMPTY_STATS);
         showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
       }
 
-      const memRes = await fetch(`${API_BASE}/projects/${projectId}/memories`, { headers });
+      const memRes = await fetch(`${API_BASE}/projects/${projectId}/memories`, init);
       if (memRes.ok) {
         const data = await memRes.json();
+        if (signal.aborted) return;
         const entitiesList = data.entities || [];
         const entityMap = new Map(entitiesList.map((e: any) => [e.uuid, e.name]));
         const mappedEdges = (data.edges || []).map((edge: any) => ({
@@ -139,24 +163,26 @@ export function useDashboardData(
         setFailed(true);
       }
 
-      const epRes = await fetch(`${API_BASE}/projects/${projectId}/episodes`, { headers });
+      const epRes = await fetch(`${API_BASE}/projects/${projectId}/episodes`, init);
       if (epRes.ok) {
         const data = await epRes.json();
+        if (signal.aborted) return;
         setEpisodes(data.episodes || []);
       } else {
         setFailed(true);
       }
 
-      await fetchSagas();
+      await fetchSagas(signal);
       await fetchCommunities();
     } catch (err) {
+      if (signal.aborted) return;
       setFailed(true);
       console.error("Error loading project data:", err);
       showNotice(NO_CONNECTION);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [projectId, authToken, fetchSagas, fetchCommunities, showNotice]);
+  }, [projectId, authToken, fetchSagas, fetchCommunities, showNotice, load]);
 
   const handleRunSagas = useCallback(async () => {
     setRunningSagas(true);
@@ -244,20 +270,22 @@ export function useDashboardData(
   }, [projectId, authToken]);
 
   const handleFetchLineage = useCallback(async (edgeUuid: string) => {
+    const signal = lineage.start();
     try {
       const res = await fetch(`${API_BASE}/edges/${edgeUuid}/lineage`, {
         headers: { Authorization: `Bearer ${authToken}` },
+        signal,
       });
       if (res.ok) {
         const data = await res.json();
-        setLineageData({ edge: data.edge, episodes: data.episodes });
+        if (!signal.aborted) setLineageData({ edge: data.edge, episodes: data.episodes });
       } else {
         showNotice("Could not load where this comes from. Try again.");
       }
     } catch {
-      showNotice(NO_CONNECTION);
+      if (!signal.aborted) showNotice(NO_CONNECTION);
     }
-  }, [authToken, showNotice]);
+  }, [authToken, showNotice, lineage]);
 
   const handleDeleteEdge = useCallback(async (uuid: string) => {
     try {
