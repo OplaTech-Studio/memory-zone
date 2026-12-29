@@ -18,7 +18,7 @@ interface Reading {
 export function ReadingStatus({ doc, checking, retrying, onRetry }: Reading & { doc: KbDocument }) {
   const { failed, left } = readingStatus(doc);
   const busy = retrying.has(doc.doc_id);
-  if (!failed && !left) return <span className="text-muted">In memory</span>;
+  if (!failed && !left) return <span className="text-muted whitespace-nowrap">In memory</span>;
   return (
     <div className="space-y-1.5">
       {left && (
