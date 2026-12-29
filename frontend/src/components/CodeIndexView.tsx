@@ -437,7 +437,12 @@ export default function CodeIndexView({
       for (const batch of batches) {
         const isLast = batch === batches.at(-1);
         const files = await Promise.all(
-          batch.map(async ({ file, path }) => ({ rel_path: path, content: await file.text() })),
+          batch.map(async ({ file, path }) => {
+            const content = await file.text().catch(() => {
+              throw new Error(`Could not read ${path}. It may have changed since you chose the folder. Choose it again.`);
+            });
+            return { rel_path: path, content };
+          }),
         );
         const { rejected_paths } = await codeRequest<{ rejected_paths: unknown[] }>(
           token,
