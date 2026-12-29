@@ -22,6 +22,10 @@ interface DocumentContent {
   facts: DocumentFact[];
 }
 
+// Texts that were changed and not saved. The Back button and a change of the project take the drawer
+// away without a question, and the text is there again when the document is opened.
+const unsaved = new Map<string, string>();
+
 type Reading = ComponentProps<typeof ReadingStatus>;
 
 export default function DocumentDrawer({
@@ -44,9 +48,10 @@ export default function DocumentDrawer({
 }) {
   const [content, setContent] = useState<DocumentContent | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<"facts" | "text">("facts");
+  const place = `${projectId}/${doc?.doc_id}`;
   /** The text while it is corrected, null otherwise. */
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<string | null>(() => unsaved.get(place) ?? null);
+  const [tab, setTab] = useState<"facts" | "text">(draft === null ? "facts" : "text");
   const [saving, setSaving] = useState(false);
   /** What the person wanted to leave when they were asked about their unsaved text. */
   const [leaving, setLeaving] = useState<"edit" | "drawer" | null>(null);
@@ -73,6 +78,11 @@ export default function DocumentDrawer({
     if (docId) void load();
   }, [docId, load, beingRead]);
 
+  const stopEditing = () => {
+    unsaved.delete(place);
+    setDraft(null);
+  };
+
   /**
    * Save the corrected text and rebuild the facts from it.
    *
@@ -94,7 +104,7 @@ export default function DocumentDrawer({
     if (res.ok) {
       setContent((c) => c && { ...c, document: { text: draft! } });
       setError(null);
-      setDraft(null);
+      stopEditing();
       onSaved();
     } else {
       setError(res.error);
@@ -116,8 +126,10 @@ export default function DocumentDrawer({
   const leave = (what: "edit" | "drawer") => {
     if (saving) return;
     if (changed) setLeaving(what);
-    else if (what === "drawer") onClose();
-    else setDraft(null);
+    else {
+      stopEditing(); // also for text that was typed and taken back
+      if (what === "drawer") onClose();
+    }
   };
 
   const box = useLayer(Boolean(docId), () => leave("drawer"));
@@ -303,7 +315,10 @@ export default function DocumentDrawer({
                   autoFocus
                   aria-label="Text of the document"
                   value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    unsaved.set(place, e.target.value);
+                  }}
                   readOnly={saving}
                   className="w-full min-h-[60vh] text-ink-2 bg-canvas border border-line focus:border-line-strong rounded-lg p-4 resize-y"
                 />
@@ -317,7 +332,7 @@ export default function DocumentDrawer({
         open={leaving !== null}
         onClose={() => setLeaving(null)}
         onConfirm={() => {
-          setDraft(null);
+          stopEditing();
           setLeaving(null);
           if (leaving === "drawer") onClose();
         }}
