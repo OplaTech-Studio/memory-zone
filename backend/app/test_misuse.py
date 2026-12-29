@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import io
 import os
+import re
 import subprocess
 import tempfile
 import unicodedata
@@ -311,6 +312,8 @@ def check_headers_and_footers() -> None:
         section.header.paragraphs[0].text = f"ACME {name}"
         section.footer.paragraphs[0].text = "Internal, page "
         section.footer.paragraphs[0]._p.extend(number(n + 3))
+        pages = section.footer.add_paragraph("Page ")._p  # of which nothing is left to tell
+        pages.extend([*number(n + 3), parse_xml(f'<w:r {w}><w:t xml:space="preserve"> of </w:t></w:r>'), *number(9)])
         section.footer.add_paragraph()._p.append(parse_xml(
             f'<w:fldSimple {w} w:instr=" PAGE "><w:r><w:t>{n + 3}</w:t></w:r></w:fldSimple>'))
     doc.add_section()  # has those of the section before
@@ -322,6 +325,14 @@ def check_headers_and_footers() -> None:
     doc.save(out)
     said = kb.parse_document("a.docx", out.getvalue())
     assert said == "ACME Handbook\n\nInternal, page\n\nDraft\n\nACME Appendix\n\nRotate the key every 90 days.", said
+    # Some programs name a header that is not in the file. The rest is read all the same.
+    lost = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as whole, zipfile.ZipFile(lost, "w") as copy:
+        for item in whole.namelist():
+            data = whole.read(item)
+            copy.writestr(item, re.sub(rb'(<w:headerReference [^>]*r:id=")[^"]*', rb"\1rId99", data)
+                          if item == "word/document.xml" else data)
+    assert kb.parse_document("a.docx", lost.getvalue()) == "Rotate the key every 90 days."
     empty = docx.Document()
     empty.sections[0].header.paragraphs[0].text = "ACME"
     out = io.BytesIO()

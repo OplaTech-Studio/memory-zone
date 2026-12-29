@@ -446,6 +446,17 @@ def check_flush_and_clock():
     postpone(item_id, {**payload, "not_before": utcnow()})
     delete_item(item_id)
     assert next_item(INGEST)[1]["job_id"] == "next", "a message went with a job of before the flush"
+
+    # The same for a job that was there when the process started, which has counted none yet.
+    _fresh()
+    queue._last_id = 0
+    asyncio.run(publish(_job("running")))
+    queue._last_id = 0
+    item_id, _ = next_item(INGEST)
+    _flush()
+    asyncio.run(publish(_job("next")))
+    delete_item(item_id)
+    assert next_item(INGEST)[1]["job_id"] == "next", "a message went with a job of before the start"
     print("ok: a flush drops what was sent before it and nothing after it, also when the clock is set back")
 
 
@@ -513,6 +524,11 @@ def check_queue_of_the_version_before():
     assert copy.execute("SELECT count(*) FROM queue").fetchone() == (2,)
     copy.close()
     db = SessionLocal()
+    assert [r.saga for r in db.query(DBQueueItem).order_by(DBQueueItem.id)] == ["doc__spec", "chat"]
+    # Back to that version, which knows no saga, and then to this one again.
+    db.query(DBQueueItem).update({"saga": None})
+    db.commit()
+    init_db()
     assert [r.saga for r in db.query(DBQueueItem).order_by(DBQueueItem.id)] == ["doc__spec", "chat"]
     db.close()
     ran = []

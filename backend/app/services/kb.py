@@ -425,6 +425,8 @@ def _blocks(parent):
 
 
 _PAGE_FIELD = re.compile(r"\s*(PAGE|NUMPAGES|SECTIONPAGES)\b")
+# What is left of "Page 3 of 12" without the numbers.
+_PAGE_WORDS = {"page", "p", "trang", "seite", "of", "trên", "von"}
 
 
 def _headers_and_footers(document) -> list[str]:
@@ -452,7 +454,8 @@ def _headers_and_footers(document) -> list[str]:
                 ):
                     e.text = ""
             said += _lines(element)
-    return [line for line in dict.fromkeys(said) if any(c.isalnum() for c in line)]
+    return [line for line in dict.fromkeys(said)
+            if not _PAGE_WORDS.issuperset(re.findall(r"[^\W_]+", line.lower()))]
 
 
 def _parse_docx(data: bytes) -> str:
@@ -493,8 +496,13 @@ def _parse_docx(data: bytes) -> str:
                     out.append(" | ".join(cells))
     if not out:
         raise ValueError("This .docx contains no text.")
+    try:
+        around = _headers_and_footers(document)
+    except Exception:  # some programs name a header that they leave out of the file
+        logger.warning("The headers of a .docx cannot be read", exc_info=True)
+        around = []
     # In front, where they are about the document and not about its last heading.
-    return "\n\n".join([*_headers_and_footers(document), *out])
+    return "\n\n".join([*around, *out])
 
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")

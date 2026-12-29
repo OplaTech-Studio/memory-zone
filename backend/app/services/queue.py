@@ -116,6 +116,7 @@ def next_item(
     ``llm=False`` takes only jobs that make no LLM call. ``probe=True`` prefers the job that
     was not tried for the longest time, so that a job the provider refuses for its own sake is
     not the only one ever tried."""
+    global _last_id
     removal = aliased(DBQueueItem)
     removal_first = select(removal.id).where(
         removal.kind == KB_DELETE, removal.saga == DBQueueItem.saga,
@@ -145,6 +146,8 @@ def next_item(
             row = query.order_by(DBQueueItem.id).first()
             if row is None:
                 return None
+            with _ids:  # also a job that waited for this process to start
+                _last_id = max(_last_id, row.id)
             try:
                 return row.id, {**decode(row.payload), "queue_id": row.id}
             except Exception:

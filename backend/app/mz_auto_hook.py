@@ -338,7 +338,8 @@ def _forget_removed_worktrees(
     checkout comes from the name of its worktree, so nothing else would ever touch them again.
 
     Each is written down in the repository when it is synced, so this is about worktrees of this
-    repository on this machine, and never about what another machine has sent."""
+    repository on this machine. Another one with the same path and worktree has the same id: what it
+    has sent goes too, and comes back with its next sync."""
     git_dir = Path(cfg["git_dir"]) if cfg["git_dir"] else None
     if git_dir is None:
         return

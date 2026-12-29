@@ -508,6 +508,11 @@ def _add_job_columns() -> None:
         if col not in {c["name"] for c in insp.get_columns(table)}
     ]
     if not missing:
+        with engine.begin() as conn:  # queued by an older version that ran again in between
+            conn.execute(text(
+                "UPDATE queue SET saga = json_extract(payload, '$.saga') "
+                "WHERE saga IS NULL AND json_valid(payload)"
+            ))
         return
     names = [f"{table}.{col}" for table, col, _ in missing]
     _backup_sqlite(f"adding {names}")
