@@ -586,7 +586,8 @@ def _split_oversized(block: str, max_chars: int) -> list[str]:
     """Hard-split a single paragraph that is bigger than the whole budget, else pass it on.
 
     At the end of a line, or else of a word, in the second half of the budget. In a text without
-    them never inside a letter: an accent of its own, or a joined emoji, stays with its base."""
+    them never inside a letter: an accent of its own, or a joined emoji, stays with its base, and
+    the two halves of a flag stay together."""
     pieces = []
     max_chars = max(max_chars, 2)  # half of it has to be a step
     while len(block) > max_chars:
@@ -596,6 +597,7 @@ def _split_oversized(block: str, max_chars: int) -> list[str]:
             end = max_chars
             while end > half and (
                 unicodedata.combining(block[end]) or block[end] in _JOINS or block[end - 1] == "\u200d"
+                or (block[end] in _FLAGS and block[end - 1] in _FLAGS)
             ):
                 end -= 1
         pieces.append(block[:end])
@@ -603,4 +605,5 @@ def _split_oversized(block: str, max_chars: int) -> list[str]:
     return [*pieces, block]
 
 
-_JOINS = "\u200d\ufe0e\ufe0f" + "".join(map(chr, range(0x1F3FB, 0x1F400)))
+_JOINS = "\u200d\u20e3\ufe0e\ufe0f" + "".join(map(chr, range(0x1F3FB, 0x1F400)))
+_FLAGS = "".join(map(chr, range(0x1F1E6, 0x1F200)))

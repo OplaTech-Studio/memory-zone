@@ -116,6 +116,12 @@ def test_chunking_is_self_contained():
     assert len(big) == 5, len(big)
     assert sum(c.count("x") for c in big) == 5000
 
+    # In a text without spaces no letter is cut in two, nor a flag or the box around a number.
+    for whole in ("\U0001f1fb\U0001f1f3", "1\ufe0f\u20e3", "e\u0301", "\U0001f469\u200d\U0001f4bb"):
+        for before in range(94, 101):
+            parts = chunk("x" * before + whole + "y" * 50, "Doc", max_chars=100)
+            assert sum(whole in part for part in parts) == 1, (whole, before, parts)
+
     assert chunk("", "Doc") == []
     print("ok: chunking carries the heading path and never drops text")
 
