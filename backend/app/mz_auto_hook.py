@@ -18,6 +18,7 @@ Configuration (environment variables override ``~/.config/memory-zone/env``):
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import hashlib
 import json
@@ -69,9 +70,22 @@ SECRET_PATTERNS = (
 
 SETTINGS_SUFFIXES = (
     ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".json", ".tfvars", ".envrc",
+    ".jsonc", ".json5", ".cnf",
 )
 
-_REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+def _hide_basic(match: re.Match[str]) -> str:
+    """A name and its password in Base64 go; "Basic authentication" and "Basic Okta setup" stay."""
+    value = match[2].rstrip("=").replace("-", "+").replace("_", "/")
+    if len(value) % 4 == 1:  # no Base64 has this length
+        value = value[:-1]
+    try:
+        plain = base64.b64decode(value + "=" * (-len(value) % 4)).decode("utf-8")
+    except UnicodeDecodeError:
+        return match[0]
+    return f"{match[1]}[REDACTED_BASIC]" if ":" in plain and len(plain) > 3 and plain.isprintable() else match[0]
+
+
+_REDACT_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
     (  # with the key behind it: code and documentation name the first line alone
         re.compile(
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)+(?:[A-Za-z-]+: [^\n]*\n\s*)*"
@@ -79,30 +93,97 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "[REDACTED_PRIVATE_KEY]",
     ),
+    # The same in Base64, as Kubernetes keeps it: it starts with "-----BEGIN ".
+    (re.compile(r"\bLS0tLS1CRUdJTi[A-Za-z0-9+/]{40,}={0,2}"), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(sk|zp|rk|pk)-[A-Za-z0-9_-]{14,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\b(zp_live|mz_live|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{14,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), "[REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"\b(zp_live|mz_live|gh[opsur]|github_pat|[sr]k_live|[sr]k_test|whsec)_[A-Za-z0-9_]{14,}\b"
+        ),
+        "[REDACTED_TOKEN]",
+    ),
+    (re.compile(r"\b(?:hf|npm)_[A-Za-z0-9]{30,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{14,}|xox[abeprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']*):[^\s/@\"']+@"), r"\1:[REDACTED]@"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED_BEARER]"),
+    # Up to the last "@" of the address, because a password may have one, and so may a user.
+    (re.compile(r"\b([a-z][a-z0-9+.-]{0,20}://[^\s:/\"']*):[^\s/\"']+@"), r"\1:[REDACTED]@"),
+    # Or a "/", but that is no port or "${port}" with a path behind it.
+    (re.compile(r"\b([a-z][a-z0-9+.-]{0,20}://[^\s:/@\"']*):(?!\d{1,5}/|[${<%])[^\s@\"']{1,200}@"), r"\1:[REDACTED]@"),
+    (re.compile(r"\bA[KS]IA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (  # any of the letters of Base64, but no path such as "bearer app/routes/auth"
+        re.compile(
+            r"""((?i:Bearer|\bAuthorization["']?\s*[:=,]\s*["']?(?:Token|Api-?Key))\s+["']?)"""
+            r"(?=[a-z._/-]*[A-Z0-9+=~]|[a-z._-]{16})[A-Za-z0-9._~+/=-]{16,}"
+        ),
+        r"\1[REDACTED_BEARER]",
+    ),
+    (re.compile(r"""(\b(?i:Basic)\s+["']?)([A-Za-z0-9+/_-]+={0,2})"""), _hide_basic),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED_TOKEN]"),
 )
 
-# What stands behind a name such as DB_PASSWORD.
-_SECRET_NAME = r"""(?i)\b([A-Z0-9_]*(?:API_?KEY|ACCESS_KEY|SECRET(?:_KEY(?:_BASE)?)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE)["']?)"""
-_QUOTED = r""""[^"\n]+"|'[^'\n]+'"""
-# In a message all of it goes. In a file with settings it stays on its line, and what is a list, a
-# reference, a switch or a small number stays, so that the file can still be read.
-_IN_MESSAGE = re.compile(_SECRET_NAME + r"(\s*[:=]\s*)(" + _QUOTED + r"|\S+)")
+# What stands behind a name such as DB_PASSWORD, or in the "value" that follows such a "name".
+_NAME = (
+    r"(?:API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|SECRET(?:[_-]?KEY(?:_BASE)?)?"
+    r"|TOKEN|PASSWORD|PASSWD|PASSPHRASE|(?-i:_PASS|_PWD))"
+)
+_PAIR = rf"""name\\*["']?\s*[:=]\s*\\*["']?[\w.-]*{_NAME}\\*["']?\s*,?\s*\\*["']?value\\*["']?"""
+_QUOTED = (
+    r"""\"""[\s\S]+?\"""|\'\'\'[\s\S]+?\'\'\'"""
+    r"""|"(?:[^"\\\n]|\\.)+"|'(?:[^'\\\n]|\\.|'')+'"""
+)
+# In a message all of it goes, also from "**API key:** `abc`".
+_IN_MESSAGE = re.compile(
+    rf"""(?i)\b([A-Z0-9_]*{_NAME.replace("[_-]", "[ _-]")}[\\"'`*_]*|{_PAIR})"""
+    rf"""(\s*[:=]+>?[`*]*\s*)({_QUOTED}|`[^`\n]+`|\S+)"""
+)
+# In a file with settings it stays on its line, and what is a list, a reference, a switch or a
+# small number stays, so that the file can still be read.
+_STAYS = r"""(?!(?:true|false|null|none|~|\d{1,5})[ \t]*(?:[,}\]#\r\n]|$)|\$[A-Za-z_{(])"""
+_ON_ITS_LINE = re.compile(  # up to the end of it: a password may have spaces, commas and brackets
+    rf"""(?im)(^[ \t]*(?:(?:-|export)[ \t]+)*["']?[^\s:=#"'{{\[]*{_NAME}["']?|\b{_PAIR})"""
+    rf"""([ \t]*(?:=|:(?![ \t]*[|>*]))[ \t]*){_STAYS}(?![\[{{"'])"""
+    r"""([^ \t\r\n]+(?:[ \t]+(?!#)[^ \t\r\n]+)*)"""
+)
 _IN_SETTINGS = re.compile(
-    _SECRET_NAME + r"([ \t]*[:=][ \t]*)(?!(?:true|false|null|none|\d{1,5})(?:[\s,}\]]|$))("
-    + _QUOTED + r"""|[^\s"'{}\[\]|>&*$,][^\s,}\]]*)"""
+    rf"""(?i)\b([A-Z0-9_]*{_NAME}(?:\\*["'])?|{_PAIR})([ \t]*[:=]+>?[ \t]*){_STAYS}"""
+    rf"""({_QUOTED}|["'](?![\s,}}\]"']|$)[^\r\n]*|[^\s"'{{}}\[\]|>&*,][^\s,}}\]]*)"""
+)
+# A name whose value may go on below it: after nothing at all, "|", ">", an open quotation or words.
+_OPEN = re.compile(
+    rf"""(?i)([ \t]*(?:-[ \t]+)*)["']?[^\s:=#"'{{\[]*{_NAME}["']?[ \t]*([:=])[ \t]*(?:[&!]\S*[ \t]+)*"""
+    r"""(?:([|>][-+\d]*[ \t]*(?:#.*)?|"(?:[^"\\]|\\.)*\\?|'[^']*)|(?![ \t]*[\[{*"']).*)\r?$"""
+)
+# Below such a name, but no value: another name, a list, a reference or a comment.
+_NO_VALUE = re.compile(
+    r""":(?:(?:"[^"]*"|'[^']*'|[^\s"':][^:]*)[ \t]*:(?:\s|$)|-(?:\s|$)|\*)"""
+    r"""|=[\w.-]+[ \t]*=(?!=*\s*$)|[:=](?:[#\[\]{}]|\$[A-Za-z_{(])"""
 )
 
 
 def _hide(match: re.Match[str]) -> str:
-    quote = match[3][0] if match[3][0] in "\"'" else ""
+    quote = match[3][0] if match[3][0] in "\"'`" else ""
     return f"{match[1]}{match[2]}{quote}[REDACTED]{quote}"
+
+
+def _hide_below(text: str, in_message: bool = False) -> str:
+    """YAML may put a value on the lines below its name, each further in than the name. Every line
+    is hidden by itself, so that the others keep their numbers. In a message only what stands
+    below "|" or ">": there "Token:" can be the start of a paragraph."""
+    lines = text.split("\n")
+    name, sure = None, False
+    for i, line in enumerate(lines):
+        inner = line.lstrip(" \t")
+        if not inner.strip():
+            continue
+        depth = len(line) - len(inner)
+        if name and depth > len(name[1]) and (sure or not _NO_VALUE.match(name[2] + inner)):
+            lines[i] = line[:depth] + "[REDACTED]" + ("\r" if line.endswith("\r") else "")
+            sure = True
+            continue
+        name = _OPEN.match(line)
+        sure = bool(name and name[3])
+        if in_message and not (sure and name[3][0] in "|>"):
+            name = None
+    return "\n".join(lines)
 
 
 # Optional, because Python 3.9 evaluates this line and has no "| None".
@@ -113,7 +194,7 @@ def redact_secrets(text: str) -> str:
     out = text or ""
     for pat, repl in _REDACT_RULES:
         out = pat.sub(repl, out)
-    return _IN_MESSAGE.sub(_hide, out)
+    return _IN_MESSAGE.sub(_hide, _hide_below(out, in_message=True))
 
 
 def redact_file(rel_path: str, text: str) -> str:
@@ -121,7 +202,9 @@ def redact_file(rel_path: str, text: str) -> str:
     no secrets, so what stands behind such a name goes only from files with settings."""
     for pattern, repl in _REDACT_RULES:
         text = pattern.sub(repl, text)
-    return _IN_SETTINGS.sub(_hide, text) if rel_path.lower().endswith(SETTINGS_SUFFIXES) else text
+    if not rel_path.lower().endswith(SETTINGS_SUFFIXES):
+        return text
+    return _IN_SETTINGS.sub(_hide, _ON_ITS_LINE.sub(_hide, _hide_below(text)))
 
 
 def is_secret_or_ignored(rel_path: str) -> bool:
@@ -527,7 +610,8 @@ def _record_commit(
     lines = meta.splitlines()
     author = lines[0].strip() if lines else "developer"
     subject = lines[1].strip() if len(lines) > 1 else ""
-    body = "\n".join(lines[2:]).strip() if len(lines) > 2 else ""
+    # Shortened without its secrets: half of one, such as an address cut before its "@", is not found.
+    body = redact_secrets("\n".join(lines[2:]).strip())[:1200]
 
     # Filter secret paths from --stat summary and redact inline secrets.
     safe_stat_lines = [
@@ -536,7 +620,7 @@ def _record_commit(
     ]
     episode = redact_secrets(
         f"Git commit {head_sha[:12]} on branch {branch} by {author}: {subject}"
-        + (f"\n\n{body[:1200]}" if body else "")
+        + (f"\n\n{body}" if body else "")
         + ("\n\nChanged files:\n" + "\n".join(safe_stat_lines) if safe_stat_lines else "")
     )
 
@@ -585,7 +669,7 @@ def handle_claude_session_start(
         {"Authorization": f"Bearer {cfg['api_key']}"},
         {
             "project_id": cfg["project_id"],
-            "query": query[:500],
+            "query": redact_secrets(query)[:500],  # a prompt may have one, and the embedder reads it
             "max_tokens": 1800,
             "include_code": True,
             "tree_id": cfg["tree_id"],
@@ -661,7 +745,7 @@ def handle_claude_stop(
     if len(summary) < 80:
         return {"status": "skipped", "reason": "too short"}
 
-    cleaned = redact_secrets(summary[:4500])
+    cleaned = redact_secrets(summary)[:4500]
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
     state_dir = cache_dir or (Path.home() / ".cache" / "memory-zone")
     cfg = cfg_loader(cwd, "")
@@ -734,18 +818,18 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
     project = load_config(main_checkout, project_id)["project_id"]
     (common / "mz-project").write_text(project + "\n", encoding="utf-8")
     hooks_dir = (root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")).resolve()
+    # Quoted for the shell: in double quotes it would expand a "$" in the path.
+    self_path = shlex.quote(str((script_path or Path(__file__)).resolve()))
     if ".husky" in hooks_dir.parts or not any(hooks_dir.is_relative_to(d) for d in (root.resolve(), common)):
         raise RuntimeError(
             f"git reads the hooks of this repository from {hooks_dir}, which is shared with others or belongs to "
             f"husky. No hook was installed. This line in your post-commit hook does the same, and only for "
             f"repositories that install-git was run in:\n"
             f'[ ! -f "$(git rev-parse --git-common-dir)/mz-project" ] || '
-            f'python3 "{(script_path or Path(__file__)).resolve()}" git-post-commit --repo-dir "$PWD" --background || true'
+            f'python3 {self_path} git-post-commit --repo-dir "$PWD" --background || true'
         )
 
-    self_path = (script_path or Path(__file__)).resolve()
-    # Quoted for the shell: in double quotes it would expand a "$" in the path.
-    run = f"{shlex.quote(sys.executable or 'python3')} {shlex.quote(str(self_path))}"
+    run = f"{shlex.quote(sys.executable or 'python3')} {self_path}"
     _upsert_hook_file(
         hooks_dir / "post-commit",
         f'{run} git-post-commit --repo-dir "$PWD" --background >/dev/null 2>&1 || true',

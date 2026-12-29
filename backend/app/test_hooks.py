@@ -6,8 +6,10 @@ here. Only what needs Neo4j or a model (/code/*, /memory/context) is answered by
 """
 
 import ast
+import base64
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -115,6 +117,75 @@ def check_route_and_redaction() -> None:
     print("ok: /hooks/mz_auto_hook.py served and client-side secret redaction/filtering holds")
 
 
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+def check_every_shape_of_a_secret() -> None:
+    """The shapes in which a password or a key has got past the rules, and the ordinary text that
+    looks like them."""
+    everywhere = (
+        ("qrstuv", "Authorization: Bearer abcdefghijklmnop/qrstuvwxyz0123456789+ABCDEF=="),
+        ("cdefgh", "Authorization: Bearer ab/cdefghijklmnopqrstuvwxyz0123456789=="),
+        ("qrstuv", "curl -H 'Authorization: Bearer abcdefghijklmnop+qrstuvwxyz0123456789=='"),
+        ("9944b09", "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"),
+        ("dXNlcjpw", "Authorization: Basic " + b64("user:password")), ("Og", "Basic " + b64(":a-token-alone")),
+        ("ss@db", "postgres://app:p@ss@db.internal/shop"), ("ter@db", "postgres://app:hun/ter@db.internal/shop"),
+        ("hunter2", "smtp://me@example.com:hunter2@smtp.example.com"),
+        ("eyJzd", "sid=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop"),
+        ("LS0tLS1C", "tls: " + b64("-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEpAIBAAKCAQEA" * 4)),
+    )
+    for secret, text in everywhere:
+        for clean in (hook.redact_secrets(text), hook.redact_file("notes.md", text), hook.redact_file("a.yaml", text)):
+            assert secret not in clean and "[REDACTED" in clean, clean
+
+    for secret, text in (
+        ("hunter2", "database:\n  password: |\n    hunter2\n  user: bob\n"), ("s3cret", "token: >-\n  s3cret\n"),
+        ("hunter2", "password:\n    hunter2\n"), ("hunter2", "- **Password:** hunter2"), ("hunter2", "**API key**: `hunter2`"),
+        ("hunter2", "`DB_PASSWORD` = `hunter2`"), ("hunter2", 'password := "hunter2"'), ("hunter2", "'password' => 'hunter2'"),
+        ("hunter2", 'curl -d "{\\"password\\":\\"hunter2\\"}"'), ("tail", '"password": "with\\"tail"'),
+        ("hunter2", "X-API-Key: hunter2"), ("hunter2", "DB_PASS=hunter2"), ("hunter2", "- name: DB_PASSWORD\n  value: hunter2"),
+    ):
+        assert secret not in hook.redact_secrets(text), hook.redact_secrets(text)
+
+    for name, secret, text in (
+        ("a.yaml", "hunter2", "database:\n  password:\n    hunter2\n  user: bob\n"),
+        ("a.yaml", "hunter2", "- password: |2-  # why\n\n    hunter2\n\n    hunter2\n  user: bob\n"),
+        ("a.yaml", "hunter2", "database:\r\n  password: |\r\n    hunter2\r\n  user: bob\r\n"),
+        ("a.yaml", "tail", 'password: "over\n  tail"\nuser: bob\n'), ("a.yaml", "tail", "password: over\n  tail\nuser: bob\n"),
+        ("a.yaml", "tail", "password: with spaces, commas} and a tail\nuser: bob\n"), ("a.yaml", "tail", "password: 'it''s tail'\nuser: bob\n"),
+        ("a.yaml", "hunter2", "password: &pw\n  hunter2\nuser: bob\n"), ("a.yaml", "hunter2", "password: !!str hunter2\nuser: bob\n"),
+        ("a.yaml", "tail", "env:\n  - name: DB_PASSWORD\n    value: with,tail\n  - name: user\n    value: bob\n"),
+        ("a.yaml", "tail", "env:\n  - DB_PASSWORD=with,tail\n  - USER=bob\n"), ("a.yaml", "hunter2", "api-key: hunter2\nuser: bob\n"),
+        ("a.yaml", "tail", "example.com/token: with a tail\nuser: bob\n"), ("a.ini", "hunter2", "password =\n    *hunter2\nuser = bob\n"),
+        ("a.json", "tail", '{"password": "with\\"tail", "user": "bob"}'), ("a.json", "hunter2", '{"name": "DB_PASSWORD", "value": "hunter2", "user": "bob"}'),
+        ("a.toml", "hunter2", 'password = """\nhunter2\n"""\nuser = "bob"\n'), ("a.ini", "hunter2", "password =\n    hunter2\nuser = bob\n"),
+        ("a.properties", "hunter2", "db.password=*|hunter2\ndb.user=bob\n"),
+    ):
+        clean = hook.redact_file(name, text)
+        assert secret not in clean and "bob" in clean, clean
+    block = "a: 1\npassword: |\n  one\n  two\nb: 2\n"
+    assert hook.redact_file("a.yaml", block).split("\n")[4] == "b: 2", "the lines below have other numbers now"
+
+    for text in (
+        "The bearer authentication/authorization of the API", "bearer app/services/code_index", "Basic authentication", "Basic Okta setup",
+        "basic implementation of the parser", "http://localhost:4873/@types/node", "http://localhost:${port}/@vite/client", "git@github.com:org/repo.git",
+    ):
+        assert hook.redact_secrets(text) == hook.redact_file("a.yaml", text) == text, hook.redact_secrets(text)
+    for name, text in (
+        ("a.yaml", "secret:\n  name: app\npassword:\n  type: string\ntoken:\n  - a\n"), ("a.yaml", "password:\nuser: bob\n"),
+        ("a.yaml", "env:\n- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db\n"), ("a.yaml", "token: {{ .Values.token }}\npassword:\n  ${PW}\n"),
+        ("a.yaml", "password: true # by default\ntoken: *shared\n"), ("a.ini", "password =\n  user = bob\n"),
+        ("a.json", '{\n "password": "",\n "secret": {\n  "min": 8\n },\n "token": [\n  "a"\n ]\n}\n'),
+    ):
+        assert hook.redact_file(name, text) == text, hook.redact_file(name, text)
+    began = time.monotonic()
+    for text in ("a-" * 200_000, "a://b:c" * 50_000, "password: a" + " " * 20_000 + "b", "password: " + "!" * 50_000 + '"', "  password:\n" * 20_000):
+        hook.redact_secrets(text), hook.redact_file("a.yaml", text)
+    assert time.monotonic() - began < 20, "a commit would wait for a long line"
+    print("ok: a secret goes in every shape it was seen in, and ordinary text stays")
+
+
 def check_runs_on_old_python() -> None:
     """The script is used with the Python 3.9 of macOS, which evaluates everything but annotations
     and has no "| None"."""
@@ -129,6 +200,32 @@ def check_runs_on_old_python() -> None:
                 f"line {node.lineno} does not run on Python 3.9"
             )
     print("ok: nothing in the script needs a newer Python")
+
+
+def check_nothing_is_cut_before_it_is_redacted() -> None:
+    """A text is shortened after its secrets are gone: a password cut before its "@" is no address
+    any more. What a person has typed goes without secrets too."""
+    address = "postgres://app:hunter2@db.internal:5432/shop"
+    sent: list[dict] = []
+
+    def server(_method: str, _url: str, _headers: dict, payload: dict | None, _timeout: float):
+        sent.append(payload)
+        return 200, {}
+
+    repo = Path(tempfile.mkdtemp())
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    cfg = {"url": BASE, "api_key": "k", "project_id": "p", "root": str(repo), "git_dir": str(repo / ".git"), "tree_id": "a" * 32}
+    said = ("progress notes. " * 300)[:4478] + address + " and more"
+    hook.handle_claude_stop(json.dumps({"cwd": str(repo), "last_assistant_message": said}), lambda *_: cfg, server, cache_dir=repo / "cache")
+    body = ("notes " * 400)[:1178] + address + "\n\nand more"
+    subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", "commit", "-q", "--allow-empty", "-m", "db", "-m", body],
+                   cwd=repo, check=True)
+    hook.record_git_commit_episode(cfg, server)
+    hook.handle_claude_session_start(json.dumps({"cwd": str(repo), "prompt": f"why does {address} not answer"}), lambda *_: cfg, server)
+    assert len(sent) == 3 and "why does" in sent[2]["query"], sent
+    assert "hunter2" not in json.dumps(sent), sent
+    assert len(sent[0]["message"]) <= 4500, len(sent[0]["message"])
+    print("ok: a summary, a commit and a prompt lose their secrets before they are shortened")
 
 
 def check_git_hooks_and_incremental_sync() -> None:
@@ -362,9 +459,12 @@ def check_linked_worktree_and_missed_commits() -> None:
         # A folder of hooks that other repositories share is left alone.
         shared = home / "hooks"
         shared.mkdir()
+        odd = home / "mz$(touch PWNED)" / "it's.py"
+        odd.parent.mkdir()
+        shutil.copy(hook.__file__, odd)
         subprocess.run(["git", "config", "core.hooksPath", str(shared)], cwd=main_dir, env=env, check=True)
         try:
-            hook.install_git_hooks(main_dir)
+            hook.install_git_hooks(main_dir, script_path=odd)
             raise AssertionError("installed for every repository on the machine")
         except RuntimeError as e:
             assert str(shared) in str(e) and not list(shared.iterdir()), e
@@ -382,6 +482,7 @@ def check_linked_worktree_and_missed_commits() -> None:
         assert not sent, sent
         git("commit", "-q", "--allow-empty", "-m", "by the line", cwd=main_dir)
         assert [p for p, _ in commits()] == ["shop-project"], commits()
+        assert not (main_dir / "PWNED").exists(), "the shell ran what the path of the script says"
 
         # Without a name of its own the repository is called like the main checkout.
         named = home / "plain"
@@ -522,7 +623,9 @@ def check_each_repository_keeps_its_project() -> None:
 def main() -> None:
     setup_app()
     check_route_and_redaction()
+    check_every_shape_of_a_secret()
     check_runs_on_old_python()
+    check_nothing_is_cut_before_it_is_redacted()
     check_git_hooks_and_incremental_sync()
     check_what_the_server_refuses_and_what_git_removed()
     check_linked_worktree_and_missed_commits()
