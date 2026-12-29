@@ -61,3 +61,13 @@ upload errors above stay verbatim.
 A route that answers with a `job_id` has only queued the work. The page follows the job itself, as
 `useDashboardData.ts` does for the rebuild of the communities: it stops when the job is over, the
 project is left or too much time has passed, and `lib/communityRebuild.ts` has the words for each case.
+
+# Rules the page relies on
+
+- Every request but the sign-in goes through `jwtFetch` (`lib/api.ts`), or a session that is over
+  shows as "Try again" for ever. `lib/hooks.check.ts` clicks through the hooks to see that.
+- What lies over the page (a dialog, a drawer, a menu) calls `useLayer`: Escape closes only the topmost
+  one, and the focus goes in, stays and comes back. Mark the control that gets it with `data-focus`.
+- "Not known yet" is null, never 0 or an empty list. The page says "No sagas yet" and "0, counted" only
+  when the server has said so.
+- Text sizes are in rem, so that the size set in the browser counts.
