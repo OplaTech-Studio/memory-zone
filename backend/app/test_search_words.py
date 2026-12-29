@@ -60,6 +60,12 @@ def main() -> None:
     assert "toàn" in words("toàn bộ") and "tòan" not in words("toàn bộ")
     apart = unicodedata.normalize("NFD", "hàng đợi")
     assert asked(apart) == asked("hàng đợi")
+    # Only Latin letters have tone marks. Lucene does not take が for か either.
+    for other in ("がっこう", "데이터", "йод"):
+        assert not search_words.has_tone_marks(search_words._words(other)), other
+    assert not search_words.is_sure("かっこう", [("がっこう", None)])
+    assert not search_words.has_tone_marks(["hang", "doi"]) and search_words.has_tone_marks(["đoi"])
+    assert search_words._fold("Ở Đường ƯỚC") == "o duong uoc"
     print("5 OK  both ways to set a tone mark, and both ways to store it, are the same")
 
     # What Lucene would take for an instruction: operators, a field, a range, a regular expression.

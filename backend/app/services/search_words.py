@@ -72,10 +72,14 @@ _WORD = re.compile(r"\w+(?:\.\w+)*")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
+_TONE_MARKS = re.compile("(?<=[\\x00-\u024f])[\u0300-\u036f]+")
+
+
 def _fold(text: str) -> str:
-    """Lower case without tone marks, as the analyzer of the folded indexes makes it."""
+    """Lower case without tone marks, as the analyzer of the folded indexes makes it. Only Latin
+    letters lose theirs: が is another letter than か, and й than и."""
     split = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
-    return "".join(c for c in split if not unicodedata.combining(c))
+    return unicodedata.normalize("NFC", _TONE_MARKS.sub("", split))
 
 
 _filler = [tuple(p.split()) for p in _FILLER.replace("\n", "").split("|")]
@@ -90,7 +94,7 @@ def _words(text: str) -> list[str]:
     return [w for w in found if w.strip("_.") and len(w) <= 100]
 
 
-def _marked(words: list[str]) -> bool:
+def has_tone_marks(words: list[str]) -> bool:
     """Whether someone types tone marks, who then types all of them: a "bao" is no "bảo"."""
     return any(_fold(w) != w.lower() for w in words)
 
@@ -111,7 +115,7 @@ def _other_spelling(word: str) -> str:
 
 def _without_filler(words: list[str]) -> list[list[str]]:
     """The words of a question that say what it is about, in the runs in which they stood."""
-    marked = _marked(words)
+    marked = has_tone_marks(words)
     known = _FILLER_MARKED if marked else _FILLER_FOLDED
     forms = [w.lower() if marked else _fold(w) for w in words]
     runs: list[list[str]] = [[]]
@@ -233,7 +237,7 @@ async def _find(
         """
     # A question without tone marks can only be compared without them. One that has them is not
     # to find "bao" for "bảo".
-    index = kind.index if _marked(words) else f"{kind.index}_folded"
+    index = kind.index if has_tone_marks(words) else f"{kind.index}_folded"
     records, _, _ = await driver.execute_query(
         cypher, index=index, query=asked, pool=POOL * limit, limit=3 * limit,
         group_ids=group_ids, routing_="r", **params,
@@ -268,7 +272,7 @@ async def _communities(driver, query, group_ids=None, limit=10):
 
 def _share(words: list[str], text: str) -> float:
     """How much of what the question asks for ``text`` has, from 0 to 1."""
-    form = str.lower if _marked(words) else _fold
+    form = str.lower if has_tone_marks(words) else _fold
     has = {form(p) for w in _words(text) for p in (w, *_parts(w))}
     asked = {w for run in _without_filler(words) for w in run}
     found = sum(

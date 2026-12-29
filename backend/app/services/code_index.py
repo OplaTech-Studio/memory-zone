@@ -39,7 +39,7 @@ from app.models.database import (
     DBCodeFile, DBCodeTree, DBProject, DBSchemaMark, SessionLocal, utcnow,
 )
 from app.services import code_ast, reranker
-from app.services.kb import without_accents
+from app.services.search_words import has_tone_marks
 
 logger = logging.getLogger(__name__)
 
@@ -1063,7 +1063,7 @@ async def search_code(
         # Who types without tone marks means either; who types them does not mean "bao" for "bảo".
         # The other index stands in while Neo4j still fills the folded one, and knows the English
         # words that this one leaves out ("if", "for").
-        marked = without_accents(lucene_q) != lucene_q
+        marked = has_tone_marks(lucene_q.split())
         folded = not marked and await _can_ask_folded(driver)
         found = None
         for index in (FOLDED_INDEX, FULLTEXT_INDEX) if folded else (FULLTEXT_INDEX,):
