@@ -572,6 +572,31 @@ def check_chunk_size() -> None:
     print("OK  no chunk is larger than what /code/sync takes")
 
 
+def check_refused_file_stays() -> None:
+    """``replace_all`` drops the files that were not sent, and not one that was sent and refused."""
+    _reset(model="")
+    driver = FakeNeo4j()
+    g = SimpleNamespace(driver=driver, embedder=None)
+
+    def index(files: dict[str, str]) -> tuple[dict, set[str]]:
+        res = asyncio.run(code_index.index_raw_files(
+            g, REPO, T1, [{"rel_path": p, "content": c} for p, c in files.items()], replace_all=True))
+        return res, {n["rel_path"] for n in driver.chunks()}
+
+    index({"a.go": "package a", "big.go": "package a", "old.go": "package a"})
+    # One that was taken before its name counted as a secret.
+    code_index.is_secret_path, saved = lambda _: False, code_index.is_secret_path
+    try:
+        asyncio.run(code_index.index_raw_files(g, REPO, T1, [{"rel_path": ".env", "content": "KEY=1"}]))
+    finally:
+        code_index.is_secret_path = saved
+    res, there = index({"a.go": "package b", "big.go": "x" * (code_index.MAX_RAW_FILE_BYTES + 1), ".env": "KEY=1"})
+    assert there == {"a.go", "big.go"}, there
+    assert res["in_sync"] and res["indexed_files"] == 2, res
+    assert [r["rel_path"] for r in res["rejected_paths"]] == ["big.go", ".env"], res
+    print("OK  a file whose new content is refused keeps what is known of it")
+
+
 def check_two_at_once() -> None:
     """Another sync, or a delete, while the first one waits for the embedder."""
     from app.models.database import DBProject
@@ -991,6 +1016,7 @@ def main() -> None:
     check_vector_size_after_a_restart()
     check_search_without_tone_marks()
     check_chunk_size()
+    check_refused_file_stays()
     check_two_at_once()
     check_no_embedder_and_self_heal()
     check_search_failures_and_lucene()

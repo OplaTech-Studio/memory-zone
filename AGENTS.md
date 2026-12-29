@@ -124,7 +124,7 @@ frontend/src/
 | `GET /code/repos` | Synced repositories and checkout manifests (optional `?repo_key=`) |
 | `GET /code/{repo_key}/{tree_id}/files` | Indexed files of a checkout (`?q=&limit=&offset=`) |
 | `GET /code/{repo_key}/{tree_id}/graph` | File-import (`:IMPORTS_FILE`) or symbol (`:CALLS`, `:IMPLEMENTS`) subgraph of a checkout (`?mode=files\|symbols&path_prefix=`) |
-| `POST /code/index-files` | Server-side Tree-sitter AST chunking and code-graph indexing of raw source files (no `kode` CLI required) |
+| `POST /code/index-files` | Server-side Tree-sitter AST chunking and code-graph indexing of raw source files (no `kode` CLI required). With `replace_all`, what was not sent is deleted; a file that was sent and refused keeps what is known of it |
 | `POST /code/inspect` | Symbol or file definitions, 1-hop callers/callees/implements/imports, and query-time cross-linked memory facts |
 | `POST /code/diff` | Compare a `(rel_path, sha256)` manifest; returns `missing_or_changed`, `extra_on_server`, `rejected_paths` |
 | `POST /code/sync` | Upsert chunks and delete removed paths. Limits: 200 files per call, 2,000 chunks per file, 64 KiB per chunk, 8 MiB per body. |

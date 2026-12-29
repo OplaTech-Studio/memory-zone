@@ -1615,18 +1615,14 @@ async def index_raw_files(
     async with _pair_lock(repo_key, tree_id):
         upserts, batch_shas, pre_rejected = await asyncio.to_thread(_prepare_raw_files, files)
         existing = await asyncio.to_thread(_load_manifest, repo_key, tree_id)
-        existing_shas = {rel: row[0] for rel, row in existing.items()}
-
         explicit_deletes = list(deleted_paths or [])
         if replace_all:
-            for rel in existing_shas:
-                if rel not in batch_shas:
-                    explicit_deletes.append(rel)
-            merged_shas = dict(batch_shas)
-        else:
-            merged_shas = {**existing_shas, **batch_shas}
-            for p in explicit_deletes:
-                merged_shas.pop(p, None)
+            # A file that was sent and refused, as it is too large now, is still there: what is known
+            # of it stays. One whose name may not be indexed any more goes.
+            sent = {f.get("rel_path") for f in files}
+            explicit_deletes += [rel for rel in existing if rel not in sent or upload_problem(rel)]
+        gone = set(explicit_deletes)
+        merged_shas = {**{rel: row[0] for rel, row in existing.items() if rel not in gone}, **batch_shas}
 
         result = await sync_files(
             graphiti=graphiti,
