@@ -25,8 +25,8 @@ export function useAuth() {
         const data = await res.json();
         setToken(data.access_token);
         setUsername(data.username);
-        localStorage.setItem("token", data.access_token);
         localStorage.setItem("username", data.username);
+        localStorage.setItem("token", data.access_token); // last: the other tabs read both now
         setLoginPassword("");
       } else {
         const errData = await res.json().catch(() => ({}));
@@ -49,11 +49,20 @@ export function useAuth() {
     forgetSession();
   }, [forgetSession, token]);
 
-  // Restore an existing session only — every visitor must sign in explicitly.
+  // Restore an existing session only — every visitor must sign in explicitly. All tabs share it: a
+  // sign-out in one must not leave the memory on screen in the others.
   useEffect(() => {
-    setToken(localStorage.getItem("token"));
-    setUsername(localStorage.getItem("username"));
-    setReady(true);
+    const read = () => {
+      setToken(localStorage.getItem("token"));
+      setUsername(localStorage.getItem("username"));
+      setReady(true);
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "token" || e.key === null) read(); // null: everything was cleared
+    };
+    read();
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
   // The server rejected our JWT: back to the login screen rather than a dashboard that
