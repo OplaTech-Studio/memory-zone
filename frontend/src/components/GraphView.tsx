@@ -133,6 +133,21 @@ function buildGraph(entities: MemoryEntity[], edges: (MemoryFact & FactEnd)[]) {
   return { data: { nodes, links }, neighbors, usable };
 }
 
+/** A browser may be unable to draw in 3D: no graphics card, or one that is switched off. Without this
+ *  that error takes the whole dashboard along, and the graph is the first page anybody opens. */
+class Without3D extends React.Component<{ onFail: () => void; children: React.ReactNode }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {
+    this.props.onFail();
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
 /** Report an element's size; the renderers need explicit pixel dimensions. A callback ref,
  *  because the element mounts later than this hook (after the empty state gives way). */
 function useSize() {
@@ -170,6 +185,7 @@ export default function GraphView({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [no3D, setNo3D] = useState(false);
 
   const { data, neighbors, usable } = useMemo(() => buildGraph(entities, edges), [entities, edges]);
   const nodeById = useMemo(() => new Map(data.nodes.map((n) => [n.id, n])), [data]);
@@ -365,16 +381,23 @@ export default function GraphView({
                 d3VelocityDecay={0.3}
               />
             ) : (
-              <ForceGraph3D
-                {...common}
-                backgroundColor="rgba(0,0,0,0)"
-                showNavInfo={false}
-                controlType="orbit"
-                nodeColor={((n: GNode) => (lit && !lit.has(n.id) ? "rgba(90,96,115,0.25)" : n.color)) as never}
-                nodeOpacity={0.95}
-                nodeResolution={big ? 6 : 14}
-                linkOpacity={0.5}
-              />
+              <Without3D
+                onFail={() => {
+                  setNo3D(true);
+                  setGraphMode("2d");
+                }}
+              >
+                <ForceGraph3D
+                  {...common}
+                  backgroundColor="rgba(0,0,0,0)"
+                  showNavInfo={false}
+                  controlType="orbit"
+                  nodeColor={((n: GNode) => (lit && !lit.has(n.id) ? "rgba(90,96,115,0.25)" : n.color)) as never}
+                  nodeOpacity={0.95}
+                  nodeResolution={big ? 6 : 14}
+                  linkOpacity={0.5}
+                />
+              </Without3D>
             )}
           </Suspense>
         )}
@@ -430,8 +453,9 @@ export default function GraphView({
               key={m}
               type="button"
               onClick={() => setGraphMode(m)}
+              disabled={m === "3d" && no3D}
               aria-pressed={graphMode === m}
-              className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default ${
                 graphMode === m ? "bg-ink text-canvas" : "text-muted hover:text-ink"
               }`}
             >
@@ -467,6 +491,7 @@ export default function GraphView({
         <p className="text-[11px] text-muted">
           {data.nodes.length.toLocaleString("en")} entities and {data.links.length.toLocaleString("en")} facts are drawn.
           Click an entity to read its facts, scroll to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
+          {no3D && " This browser cannot draw in 3D."}
           {notLoaded > 0 && (
             <span className="text-amber-400">
               {" "}
