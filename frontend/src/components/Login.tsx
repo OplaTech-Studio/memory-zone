@@ -35,6 +35,7 @@ export default function Login({
 
   return (
     <main className="min-h-screen flex items-center justify-center p-6 bg-canvas text-ink font-sans">
+      <title>Sign in · Memory Zone</title>
       <div className="w-full max-w-[360px] space-y-6">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2.5 mb-4">

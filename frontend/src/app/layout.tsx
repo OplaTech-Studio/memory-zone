@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Memory Zone",
+  // No title: the page writes its own, and the one that comes later would win.
   description: "Personal long-term memory for AI agents, across projects.",
 };
 

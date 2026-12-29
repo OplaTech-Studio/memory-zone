@@ -163,13 +163,6 @@ export default function Dashboard() {
     setRefreshes((n) => n + 1);
   };
 
-  // What a browser tab, a bookmark and the history of the Back button are called.
-  const view = NAV_ITEMS.find((i) => i.tab === activeTab)!;
-  const projectName = proj.projects.find((p) => p.id === projectId)?.name;
-  useEffect(() => {
-    document.title = auth.token ? [view.label, projectName, "Memory Zone"].filter(Boolean).join(" · ") : "Memory Zone";
-  }, [auth.token, view.label, projectName]);
-
   // Cmd/Ctrl+K focuses global memory search from anywhere.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -182,7 +175,7 @@ export default function Dashboard() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  if (!auth.ready) return null;
+  if (!auth.ready) return <title>Memory Zone</title>;
   if (!auth.token) {
     return (
       <Login
@@ -196,6 +189,8 @@ export default function Dashboard() {
     );
   }
 
+  const view = NAV_ITEMS.find((i) => i.tab === activeTab)!;
+  const projectName = proj.projects.find((p) => p.id === projectId)?.name;
   const isGraph = activeTab === "graph";
   const loading = data.loading || proj.listState === "loading";
   const failed = data.failed || proj.listState === "failed";
@@ -204,6 +199,8 @@ export default function Dashboard() {
 
   return (
     <div className="h-screen bg-canvas text-ink font-sans overflow-hidden">
+      {/* What a browser tab, a bookmark and the history of the Back button are called. */}
+      <title>{[view.label, projectName, "Memory Zone"].filter(Boolean).join(" · ")}</title>
       <ToastNotification message={notification} raised={isGraph} />
 
       {apiKeys.oneTimeSecret && (
