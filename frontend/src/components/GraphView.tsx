@@ -232,7 +232,7 @@ export default function GraphView({
     const t = setTimeout(() => {
       const c = fgRef.current?.controls?.();
       if (c) {
-        c.autoRotate = !selected;
+        c.autoRotate = !selected && !matchMedia("(prefers-reduced-motion: reduce)").matches;
         c.autoRotateSpeed = 0.4;
       }
     }, 300);
