@@ -32,20 +32,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_BATCH_FILES = 80
-MAX_BATCH_BYTES = 3_500_000
+MAX_BATCH_BYTES = 3_500_000  # the server takes 8 MiB, and one request may have two such parts
 HOOK_MARKER_BEGIN = "# --- BEGIN memory-zone auto-hook ---"
 HOOK_MARKER_END = "# --- END memory-zone auto-hook ---"
 
 # The server parses a whole batch before it answers. The git hooks run in the background,
 # so nobody waits, and a first upload of a large repository must not stop half way.
 INDEX_TIMEOUT = 120.0
-
-MAX_MISSED_COMMITS = 50
 
 SKIP_DIRS = frozenset({
     ".git", "node_modules", ".next", "dist", "build", "out", "target", "vendor",
@@ -249,7 +248,8 @@ def _git_output(cwd: Path, *args: str, timeout: float = 5.0) -> str | None:
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",  # one old name or message in Latin-1 stopped every sync after it
             timeout=timeout,
             check=False,
             env=env,
@@ -300,10 +300,14 @@ def derive_default_project_id(root: Path, git_dir: Path | None) -> str:
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", root.name).strip("-") or "repo"
     slug = re.sub(r"_{2,}", "_", slug)  # the server keeps "__" for its own ids
     suffix = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
-    return f"{slug}-{suffix}"[:64]
+    return f"{slug[:51]}-{suffix}"  # 64 in all, and never without what tells two folders apart
 
 
-def load_config(repo_dir: Path, explicit_project: str = "") -> dict[str, str]:
+def load_config(
+    repo_dir: Path, explicit_project: str = "", named_after: Path | None = None
+) -> dict[str, str]:
+    """``named_after``: the folder that a repository without a project of its own is called after,
+    when that is not the checkout."""
     home = Path.home()
     file_env = {
         **_parse_env_file(home / ".kode" / ".env"),
@@ -328,7 +332,7 @@ def load_config(repo_dir: Path, explicit_project: str = "") -> dict[str, str]:
         or pick(*project_keys, sources=(os.environ,))
         or saved_project_id(git_dir)
         or pick(*project_keys, sources=(file_env,))
-        or derive_default_project_id(root, git_dir)
+        or derive_default_project_id(named_after or root, git_dir)
     )
     return {
         "url": url,
@@ -447,6 +451,21 @@ def _forget_removed_worktrees(
         pass  # the next sync tries again
 
 
+def _in_parts(items: list[Any], most: int = 0) -> list[list[Any]]:
+    """The items in lists that each fit into one request, or one empty list. Measured as they are
+    sent: in JSON an emoji of 4 bytes takes 12 and a line break takes 2."""
+    parts: list[list[Any]] = [[]]
+    size = 0
+    for item in items:
+        length = len(json.dumps(item)) + 2
+        if parts[-1] and (len(parts[-1]) == most or size + length > MAX_BATCH_BYTES):
+            parts.append([])
+            size = 0
+        parts[-1].append(item)
+        size += length
+    return parts
+
+
 def sync_code_worktree(
     cfg: dict[str, str],
     transport: TransportFn = default_transport,
@@ -472,21 +491,28 @@ def sync_code_worktree(
     )
 
     manifest = [{"rel_path": rel, "sha256": sha} for rel, (sha, _) in files.items()]
-    status, diff_body = transport(
-        "POST",
-        f"{cfg['url']}/code/diff",
-        headers,
-        {"repo_key": repo_key, "tree_id": tree_id, "files": manifest},
-        timeout,
-    )
-    if status != 200 or not isinstance(diff_body, dict):
-        return {"status": "error", "code": status, "detail": diff_body}
+    to_upload: list[str] = []
+    # The server names what it does not take, by its path here and by its content below.
+    rejected: list[Any] = []
+    extra: set[str] | None = None
+    for part in _in_parts(manifest):
+        status, diff_body = transport(
+            "POST",
+            f"{cfg['url']}/code/diff",
+            headers,
+            {"repo_key": repo_key, "tree_id": tree_id, "files": part},
+            timeout,
+        )
+        if status != 200 or not isinstance(diff_body, dict):
+            return {"status": "error", "code": status, "detail": diff_body}
+        to_upload += [rel for rel in (diff_body.get("missing_or_changed") or []) if rel in files]
+        rejected += diff_body.get("rejected_paths") or []
+        # To the server the files of the other parts are extra: gone is only what no part has.
+        not_here = set(diff_body.get("extra_on_server") or [])
+        extra = not_here if extra is None else extra & not_here
+    to_delete = sorted(extra or ())
     _forget_removed_worktrees(cfg, headers, transport, timeout)
 
-    # The server names what it does not take, by its path here and by its content below.
-    rejected = list(diff_body.get("rejected_paths") or [])
-    to_upload = [rel for rel in (diff_body.get("missing_or_changed") or []) if rel in files]
-    to_delete = list(diff_body.get("extra_on_server") or [])
     if not to_upload and not to_delete:
         return {
             "status": "partial" if rejected else "unchanged",
@@ -498,25 +524,10 @@ def sync_code_worktree(
             "rejected_paths": rejected,
         }
 
-    batches: list[list[dict[str, str]]] = []
-    cur_batch: list[dict[str, str]] = []
-    cur_bytes = 0
-    for rel in to_upload:
-        _, text = files[rel]
-        size = len(text.encode("utf-8"))
-        if cur_batch and (len(cur_batch) >= MAX_BATCH_FILES or cur_bytes + size > MAX_BATCH_BYTES):
-            batches.append(cur_batch)
-            cur_batch = []
-            cur_bytes = 0
-        cur_batch.append({"rel_path": rel, "content": text})
-        cur_bytes += size
-    if cur_batch or to_delete:
-        batches.append(cur_batch)
-
+    uploads = [{"rel_path": rel, "content": files[rel][1]} for rel in to_upload]
     uploaded = 0
     last_res: dict[str, Any] = {}
-    for idx, batch in enumerate(batches):
-        dels = to_delete if idx == 0 else []
+    for batch, dels in zip_longest(_in_parts(uploads, MAX_BATCH_FILES), _in_parts(to_delete), fillvalue=[]):
         st_code, res = transport(
             "POST",
             f"{cfg['url']}/code/index-files",
@@ -583,11 +594,13 @@ def record_git_commit_episode(
     # last one is no ancestor, and only the newest is told.
     missed: list[str] = []
     email = _git_output(root, "log", "-1", "--pretty=format:%ce")  # whoever has just committed
-    if last and email and _git_output(root, "merge-base", "--is-ancestor", last, head_sha) is not None:
-        # Not those of others, which a pull has brought.
+    if last and email and _git_output(
+        root, "merge-base", "--is-ancestor", last, head_sha, timeout=60.0
+    ) is not None:
+        # Not those of others, which a pull has brought. All of them: the marker moves past each.
         missed = (_git_output(
             root, "rev-list", "--reverse", "--first-parent", "--fixed-strings", f"--committer=<{email}>",
-            f"-{MAX_MISSED_COMMITS}", f"{last}..{head_sha}",
+            f"{last}..{head_sha}", timeout=60.0,
         ) or "").split()
     res: dict[str, Any] = {}
     for sha in [*(s for s in missed if s != head_sha), head_sha]:
@@ -813,9 +826,15 @@ def install_git_hooks(repo_dir: Path, project_id: str = "", script_path: Path | 
     # core.hooksPath. A hook runs in the checkout of the commit, which is $PWD.
     common = common_git_dir(git_dir).resolve()
     # Written down also when it was not given: a linked worktree would get a project of its own,
-    # or give its name to all.
-    main_checkout = common.parent if common.name == ".git" else root
-    project = load_config(main_checkout, project_id)["project_id"]
+    # or give its name to all. Git knows where the checkout of a submodule is; a bare repository
+    # has none and gives its own name.
+    if git_dir.resolve() == common:
+        main_checkout = root
+    elif common.name == ".git":
+        main_checkout = common.parent
+    else:
+        main_checkout = Path(_git_output(common, "rev-parse", "--show-toplevel") or common)
+    project = load_config(root, project_id, main_checkout)["project_id"]
     (common / "mz-project").write_text(project + "\n", encoding="utf-8")
     hooks_dir = (root / (_git_output(root, "rev-parse", "--git-path", "hooks") or git_dir / "hooks")).resolve()
     # Quoted for the shell: in double quotes it would expand a "$" in the path.
@@ -893,9 +912,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "sync-code":
-            cfg = load_config(Path(args.repo_dir), args.project_id)
-            print(json.dumps(sync_code_worktree(cfg), indent=2))
-            return 0
+            res = sync_code_worktree(load_config(Path(args.repo_dir), args.project_id))
+            print(json.dumps(res, indent=2))
+            return 1 if res["status"] == "error" else 0
 
         if args.cmd == "git-post-commit":
             if args.background:

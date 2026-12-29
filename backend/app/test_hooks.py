@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -228,6 +229,129 @@ def check_nothing_is_cut_before_it_is_redacted() -> None:
     print("ok: a summary, a commit and a prompt lose their secrets before they are shortened")
 
 
+def check_large_checkouts_get_through() -> None:
+    """No request is larger than the server takes, measured as it is sent, and a list of files that
+    goes in parts deletes only what no part has."""
+    repo = Path(tempfile.mkdtemp())
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    cfg = {"url": BASE, "api_key": "k", "project_id": "p", "root": str(repo), "git_dir": str(repo / ".git"), "tree_id": "a" * 32}
+    limit = {"bytes": 8 * 1024 * 1024}
+    there: dict[str, str] = {}
+    diffs = []
+
+    def server(_method: str, url: str, _headers: dict, payload: dict | None, _timeout: float):
+        if len(json.dumps(payload)) > limit["bytes"]:
+            return 413, {"detail": "body over the limit"}
+        if url.endswith("/code/diff"):
+            mine = {f["rel_path"]: f["sha256"] for f in payload["files"]}
+            diffs.append(len(mine))
+            return 200, {"missing_or_changed": [p for p, sha in mine.items() if there.get(p) != sha],
+                         "extra_on_server": [p for p in there if p not in mine], "rejected_paths": []}
+        if url.endswith("/code/index-files"):
+            there.update({f["rel_path"]: hook.hashlib.sha256(f["content"].encode()).hexdigest() for f in payload["files"]})
+            for gone in payload["deleted_paths"]:
+                del there[gone]
+        return 200, {}
+
+    for n in range(7):
+        (repo / f"{n}.txt").write_text("\U0001f600" * (499_000 // 4), encoding="utf-8")
+    res = hook.sync_code_worktree(cfg, server)
+    assert (res["status"], res["uploaded_files"], len(there)) == ("synced", 7, 7), res
+
+    before, hook.MAX_BATCH_BYTES = hook.MAX_BATCH_BYTES, 2000
+    limit["bytes"] = 2 * 2000 + 200
+    try:
+        for n in range(7):
+            (repo / f"{n}.txt").unlink()
+        for n in range(60):
+            (repo / f"{'file' * 20}-{n}.go").write_text(f"package a{n}\n", encoding="utf-8")
+        diffs.clear()
+        res = hook.sync_code_worktree(cfg, server)
+        assert len(diffs) > 1 and (res["status"], res["uploaded_files"], res["deleted_files"]) == ("synced", 60, 7), (diffs, res)
+        assert sorted(there) == sorted(p.name for p in repo.glob("*.go")), there
+        assert hook.sync_code_worktree(cfg, server)["status"] == "unchanged"
+        for file in repo.glob("*.go"):
+            file.unlink()
+        assert hook.sync_code_worktree(cfg, server)["deleted_files"] == 60 and not there, there
+    finally:
+        hook.MAX_BATCH_BYTES = before
+    print("ok: a large checkout goes in requests that the server takes")
+
+
+def check_every_missed_commit_is_told() -> None:
+    repo = Path(tempfile.mkdtemp()) / "away"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    cfg = {"url": BASE, "api_key": "test-key", "project_id": "away", "root": str(repo), "git_dir": str(repo / ".git"), "tree_id": "a" * 32}
+
+    def commit(text: str) -> None:
+        subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", "commit", "-q", "--allow-empty", "-m", text], cwd=repo, check=True)
+
+    commit("first")
+    assert hook.record_git_commit_episode(cfg, app_transport)["status"] == "queued"
+    for n in range(60):
+        commit(f"away {n}")
+    assert hook.record_git_commit_episode(cfg, app_transport)["status"] == "queued"
+    told = [job["message"].splitlines()[0].rsplit(": ", 1)[1] for job in queued("away")]
+    assert sorted(told) == sorted(["first", *(f"away {n}" for n in range(60))]), told
+
+    # Neither a message nor a name that is not UTF-8 stops what comes after it.
+    subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", "commit", "-q", "--allow-empty", "-F", "-"],
+                   cwd=repo, input="caf\xe9".encode("latin-1"), check=True, capture_output=True)
+    commit("after it")
+    assert hook.record_git_commit_episode(cfg, app_transport)["status"] == "queued"
+    assert "after it" in " ".join(job["message"] for job in queued("away"))
+    (repo / "a.go").write_text("package a\n", encoding="utf-8")
+    try:
+        (repo / os.fsdecode(b"caf\xe9.go")).write_text("package b\n", encoding="utf-8")
+    except OSError:
+        pass  # macOS has no such names
+    assert list(hook.collect_worktree_files(repo)) == ["a.go"]
+    print("ok: however long the server was away, every commit is told")
+
+
+def check_names_of_projects() -> None:
+    """Two folders never share a derived id, the server takes it, and a worktree of a submodule or
+    of a bare repository does not give its name to the others."""
+    home = Path(tempfile.mkdtemp()).resolve()
+    before = {k: os.environ.pop(k, None) for k in ("HOME", "MZ_PROJECT_ID", "MEMORY_ZONE_PROJECT_ID")}
+    os.environ["HOME"] = str(home)
+
+    def git(*args: str, cwd: Path) -> None:
+        subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", "-c", "protocol.file.allow=always", *args],
+                       cwd=cwd, check=True, capture_output=True)
+
+    try:
+        ids = [hook.derive_default_project_id(home / name, None) for name in ("a" * 64 + "1", "a" * 64 + "2", "b" * 63 + "_")]
+        assert len(set(ids)) == 3 and all(len(i) <= 64 for i in ids), ids
+        for project_id in ids:
+            made = client.post("/projects", headers={"Authorization": "Bearer test-key"}, json={"id": project_id})
+            assert made.status_code in (200, 201), made.text
+        short = hook.derive_default_project_id(home / "shop_", None)
+        assert short == f"shop_-{hook.hashlib.sha256(str(home / 'shop_').encode()).hexdigest()[:12]}", "a project in use has another id now"
+
+        library, app = home / "library", home / "app"
+        for repo in (library, app):
+            repo.mkdir()
+            git("init", "-q", cwd=repo)
+            git("commit", "-q", "--allow-empty", "-m", "one", cwd=repo)
+        git("submodule", "-q", "add", str(library), "sm", cwd=app)
+        git("worktree", "add", "-q", "-b", "fix", str(home / "sm-fix"), cwd=app / "sm")
+        own = hook.load_config(app / "sm")["project_id"]
+        assert own.startswith("sm-"), own
+        assert hook.install_git_hooks(home / "sm-fix")["project_id"] == own == hook.load_config(app / "sm")["project_id"]
+
+        git("clone", "-q", "--bare", str(library), str(home / "shared.git"), cwd=home)
+        git("worktree", "add", "-q", "-b", "fix", str(home / "bare-fix"), cwd=home / "shared.git")
+        called = hook.install_git_hooks(home / "bare-fix")["project_id"]
+        assert called.startswith("shared-git-"), called
+        hook.install_git_hooks(home / "bare-fix", project_id="given")
+        assert hook.install_git_hooks(home / "bare-fix")["project_id"] == "given"
+    finally:
+        os.environ.update({k: v for k, v in before.items() if v is not None})
+    print("ok: every repository has an id of its own, and its worktrees have the same")
+
+
 def check_git_hooks_and_incremental_sync() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "sample-repo"
@@ -432,6 +556,9 @@ def check_linked_worktree_and_missed_commits() -> None:
         assert code["repo_key"] == "shop-project" and "linked" in code["files"][0]["content"], code
 
         up["yes"] = False
+        # Not a hook but a command: whoever runs it learns that it did not work.
+        ran = subprocess.run([sys.executable, hook.__file__, "sync-code", "--repo-dir", str(linked)], env=env, capture_output=True, text=True)
+        assert ran.returncode == 1 and json.loads(ran.stdout)["code"] == 503, ran
         for n in range(2):
             (linked / "a.go").write_text(f"package main // away {n}\n", encoding="utf-8")
             git("commit", "-qam", f"away {n}", cwd=linked)
@@ -626,6 +753,9 @@ def main() -> None:
     check_every_shape_of_a_secret()
     check_runs_on_old_python()
     check_nothing_is_cut_before_it_is_redacted()
+    check_large_checkouts_get_through()
+    check_every_missed_commit_is_told()
+    check_names_of_projects()
     check_git_hooks_and_incremental_sync()
     check_what_the_server_refuses_and_what_git_removed()
     check_linked_worktree_and_missed_commits()
