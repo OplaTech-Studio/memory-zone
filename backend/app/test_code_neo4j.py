@@ -15,6 +15,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import unicodedata
 import uuid
 
 URI = os.environ.get("MZ_NEO4J_TEST_URI", "")
@@ -139,6 +140,9 @@ async def main() -> None:
         await driver.execute_query("CALL db.awaitIndexes(120)")
         assert await by_words("hang doi") == await by_words("hàng đợi") == ["queue.go"]
         assert (await code_index.search_code(g, REPO, t_vi, "hãng"))["hits"] == []
+        apart = _file("mac.go", unicodedata.normalize("NFD", "// đã sửa lỗi"), "Fix")
+        await code_index.sync_files(g, REPO, t_vi, "", [apart], [])
+        assert await by_words("sửa lỗi") == await by_words("sua loi") == ["mac.go"], "marks apart from their letters"
         emb.down = False
         await code_index.delete_tree(driver, REPO, t_vi)
         print("OK  search: a comment is found without its tone marks")

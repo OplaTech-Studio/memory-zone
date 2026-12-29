@@ -534,6 +534,9 @@ def check_search_without_tone_marks() -> None:
     assert found("hang doi") == found("hàng đợi") == ["queue.go"]
     assert found(unicodedata.normalize("NFD", "hàng đợi")) == ["queue.go"], "typed on a Mac"
     assert found("bao mat") == ["bao.go"] and found("báo") == [], "who types the marks means them"
+    assert found("hang doi データベース") == ["queue.go"], "a letter of another script is no tone mark"
+    _sync(g, [_file("mac.go", unicodedata.normalize("NFD", "// đã sửa lỗi"))])
+    assert found("sửa lỗi") == found("sua loi") == ["mac.go"], "written with the marks apart"
     driver.fail = {code_index.FOLDED_INDEX}
     assert found("queue") == ["queue.go"] and found("hang doi") == []
     driver.fail = {"fulltext"}

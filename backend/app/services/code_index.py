@@ -870,6 +870,8 @@ async def sync_files(
                 "chunks": enriched_chunks,
             }
             for c in f_enriched["chunks"]:
+                # As questions are asked: an accent apart from its letter is never found.
+                c["content"] = unicodedata.normalize("NFC", c["content"])
                 c["content_sha256"] = _sha256(c["content"])  # never trust the client's hash
                 texts.setdefault(c["content_sha256"], c["content"][:MAX_EMBED_INPUT_CHARS])
             enriched_todo.append(f_enriched)
