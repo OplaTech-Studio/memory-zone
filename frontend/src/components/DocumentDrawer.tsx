@@ -105,6 +105,14 @@ export default function DocumentDrawer({
   const text = content?.document.text ?? "";
   const changed = draft !== null && draft.trim() !== text.trim();
 
+  // A reload or a closed tab would throw the text away without a word.
+  useEffect(() => {
+    if (!changed) return;
+    const askFirst = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", askFirst);
+    return () => window.removeEventListener("beforeunload", askFirst);
+  }, [changed]);
+
   const leave = (what: "edit" | "drawer") => {
     if (saving) return;
     if (changed) setLeaving(what);
