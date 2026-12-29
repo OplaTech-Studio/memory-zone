@@ -304,47 +304,59 @@ export function useDashboardData(
     }
   }, [authToken, showNotice, lineage]);
 
-  const handleDeleteEdge = useCallback(async (uuid: string) => {
-    try {
-      const res = await jwtFetch(`/edges/${uuid}`, authToken, { method: "DELETE" });
-      if (res.ok) {
-        showNotice("Fact deleted.");
-        fetchData();
-      } else {
-        showNotice("Could not delete this fact. Try again.");
+  /** Sends one change, says how it went, and returns whether it was done. */
+  const change = useCallback(
+    async (path: string, method: "DELETE" | "POST", done: string, failed: string): Promise<boolean> => {
+      try {
+        const res = await jwtFetch(path, authToken, { method });
+        // Gone already, in another tab or by an agent: that is what was wanted.
+        const ok = res.ok || (method === "DELETE" && res.status === 404);
+        showNotice(ok ? done : failed);
+        return ok;
+      } catch {
+        showNotice(NO_CONNECTION);
+        return false;
       }
-    } catch {
-      showNotice(NO_CONNECTION);
+    },
+    [authToken, showNotice],
+  );
+
+  // What was deleted leaves the list at once. To load everything anew may take a while.
+  const handleDeleteEdge = useCallback(async (uuid: string) => {
+    const done = await change(`/edges/${uuid}`, "DELETE", "Fact deleted.", "Could not delete this fact. Try again.");
+    if (done) {
+      setEdges((all) => all.filter((e) => e.uuid !== uuid));
+      setStats((s) => s && { ...s, relationship_count: s.relationship_count - 1 });
+      void fetchData();
     }
-  }, [authToken, fetchData, showNotice]);
+    return done;
+  }, [change, fetchData]);
 
   const handleInvalidateEdge = useCallback(async (uuid: string) => {
-    try {
-      const res = await jwtFetch(`/edges/${uuid}/invalidate`, authToken, { method: "POST" });
-      if (res.ok) {
-        showNotice("Fact marked as no longer true.");
-        fetchData();
-      } else {
-        showNotice("Could not mark this fact as no longer true. Try again.");
-      }
-    } catch {
-      showNotice(NO_CONNECTION);
-    }
-  }, [authToken, fetchData, showNotice]);
+    const done = await change(
+      `/edges/${uuid}/invalidate`,
+      "POST",
+      "Fact marked as no longer true.",
+      "Could not mark this fact as no longer true. Try again.",
+    );
+    if (done) void fetchData();
+    return done;
+  }, [change, fetchData]);
 
   const handleDeleteEpisode = useCallback(async (uuid: string) => {
-    try {
-      const res = await jwtFetch(`/episodes/${uuid}`, authToken, { method: "DELETE" });
-      if (res.ok) {
-        showNotice("Episode deleted, with the facts first learned from it.");
-        fetchData();
-      } else {
-        showNotice("Could not delete this episode. Try again.");
-      }
-    } catch {
-      showNotice(NO_CONNECTION);
+    const done = await change(
+      `/episodes/${uuid}`,
+      "DELETE",
+      "Episode deleted, with the facts first learned from it.",
+      "Could not delete this episode. Try again.",
+    );
+    if (done) {
+      setEpisodes((all) => all.filter((e) => e.uuid !== uuid));
+      setStats((s) => s && { ...s, episode_count: s.episode_count - 1 });
+      void fetchData();
     }
-  }, [authToken, fetchData, showNotice]);
+    return done;
+  }, [change, fetchData]);
 
   const filteredEdges = useMemo(() => {
     if (!ledgerSearch.trim()) return edges;

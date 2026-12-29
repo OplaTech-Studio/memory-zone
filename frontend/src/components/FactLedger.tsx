@@ -13,8 +13,9 @@ interface FactLedgerProps {
   setLedgerSearch: (v: string) => void;
   filteredEdges: (MemoryFact & FactEnd)[];
   handleFetchLineage: (edgeUuid: string) => Promise<void>;
-  handleDeleteEdge: (edgeUuid: string) => Promise<void>;
-  handleInvalidateEdge: (edgeUuid: string) => Promise<void>;
+  /** Both return whether it was done. */
+  handleDeleteEdge: (edgeUuid: string) => Promise<boolean>;
+  handleInvalidateEdge: (edgeUuid: string) => Promise<boolean>;
   /** Facts the project has beyond the ones that were loaded. */
   notListed?: number;
   loading?: boolean;
@@ -71,6 +72,7 @@ export default function FactLedger({
   failed,
 }: FactLedgerProps) {
   const [asking, setAsking] = useState<{ what: "end" | "delete"; fact: MemoryFact } | null>(null);
+  const [busy, setBusy] = useState(false);
   const ending = asking?.what === "end";
   const count = filteredEdges.length;
   // A row is a dozen elements: thousands at once would make every key typed into the filter wait.
@@ -215,10 +217,14 @@ export default function FactLedger({
       <ConfirmDialog
         open={asking !== null}
         onClose={() => setAsking(null)}
-        onConfirm={() => {
-          if (asking) (ending ? handleInvalidateEdge : handleDeleteEdge)(asking.fact.uuid);
-          setAsking(null);
+        onConfirm={async () => {
+          if (!asking) return;
+          setBusy(true);
+          const done = await (ending ? handleInvalidateEdge : handleDeleteEdge)(asking.fact.uuid);
+          setBusy(false);
+          if (done) setAsking(null); // or the notice says why, and the question stays for another try
         }}
+        loading={busy}
         title={ending ? "Mark this fact as no longer true?" : "Delete this fact for good?"}
         message={
           ending

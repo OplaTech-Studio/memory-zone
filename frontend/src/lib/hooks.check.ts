@@ -158,6 +158,12 @@ const release = async (work: Promise<void>) => {
   await release(work);
   assert.equal(page.now.lineageData, null, "the origin of a fact opens over another project");
 
+  assert.equal(await page.now.handleDeleteEdge("e"), true);
+  assert.deepEqual(notices.splice(0), ["Fact deleted."]);
+  status = 500;
+  assert.equal(await page.now.handleDeleteEdge("e"), false, "the question about a fact closes though nothing was deleted");
+  status = 200;
+  assert.deepEqual(notices.splice(0), ["Could not delete this fact. Try again."]);
   open("two");
   await page.now.fetchData();
   assert.deepEqual(

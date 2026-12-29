@@ -10,7 +10,8 @@ import type { Episode } from "@/types";
 
 interface RawEpisodesProps {
   episodes: Episode[];
-  handleDeleteEpisode: (uuid: string) => Promise<void>;
+  /** Returns whether it was done. */
+  handleDeleteEpisode: (uuid: string) => Promise<boolean>;
   /** Older episodes the project has beyond the ones that were loaded for this list. */
   notListed?: number;
   loading?: boolean;
@@ -56,6 +57,7 @@ export default function RawEpisodes({
   failed,
 }: RawEpisodesProps) {
   const [deleting, setDeleting] = useState<Episode | null>(null);
+  const [busy, setBusy] = useState(false);
 
   return (
     <div className="bg-panel border border-line rounded-xl overflow-hidden">
@@ -94,10 +96,14 @@ export default function RawEpisodes({
       <ConfirmDialog
         open={deleting !== null}
         onClose={() => setDeleting(null)}
-        onConfirm={() => {
-          if (deleting) handleDeleteEpisode(deleting.uuid);
-          setDeleting(null);
+        onConfirm={async () => {
+          if (!deleting) return;
+          setBusy(true);
+          const done = await handleDeleteEpisode(deleting.uuid);
+          setBusy(false);
+          if (done) setDeleting(null); // or the notice says why, and the question stays for another try
         }}
+        loading={busy}
         title="Delete this episode for good?"
         message={`The facts that come only from “${deleting?.name}” of ${formatDate(deleting?.created_at)} are deleted with it. Facts that another episode says too are kept. You cannot take this back.`}
         confirmLabel="Delete episode and its facts"
