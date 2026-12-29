@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from graphiti_core import Graphiti
+from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.utils.text_utils import MAX_SUMMARY_CHARS
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,9 @@ async def remove_episode(graphiti: Graphiti, episode_uuid: str, candidates: Iter
     before = await _facts(graphiti, candidates)
     await graphiti.driver.execute_query(_KEEP_SHARED, uuid=episode_uuid)
     await graphiti.driver.execute_query(_FORGET_THREAD, uuid=episode_uuid)
-    await graphiti.remove_episode(episode_uuid)
+    try:
+        await graphiti.remove_episode(episode_uuid)
+    except NodeNotFoundError:
+        return  # somebody else removes it at the same time, and does the rest
     left = await _facts(graphiti, before)
     await _forget(graphiti, (f for u, f in before.items() if u not in left), deleted=True)

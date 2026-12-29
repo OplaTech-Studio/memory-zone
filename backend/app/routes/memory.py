@@ -61,7 +61,7 @@ from app.services.kb import (
     sweep_saga,
     without_accents,
 )
-from app.services.queue import INGEST, KB_DELETE, is_queued, publish
+from app.services.queue import INGEST, KB_DELETE, is_queued, publish, publish_once
 from app.services.search_words import is_sure
 
 logger = logging.getLogger(__name__)
@@ -489,22 +489,6 @@ def _check_scope(project_id: str, agent_id: str | None) -> None:
             raise HTTPException(status_code=400, detail=problem)
 
 
-def _job_state(job_id: str) -> str | None:
-    """``running``/``done``/``failed`` from the ledger, ``pending`` if only queued, else None.
-
-    The ledger wins over the queue: a job that waits for another attempt has both, and its
-    ledger row says what it is waiting for.
-    """
-    db = SessionLocal()
-    try:
-        row = db.query(DBIngestionJob.status).filter(DBIngestionJob.id == job_id).first()
-    finally:
-        db.close()
-    if row is not None:
-        return row[0]
-    return "pending" if is_queued(job_id) else None
-
-
 @router.post("/memory/add")
 async def add_memory(
     req: AddMessageRequest,
@@ -515,6 +499,10 @@ async def add_memory(
     Writes only the queue row; the worker writes the job's ledger row when it starts, so
     ``GET /memory/jobs/{id}`` reads "queued, but no row" as "not started yet". 404 for a
     project that does not exist: the worker would drop the job, and nobody would hear of it.
+
+    A ``job_id`` that the project has used already is the same message sent again: nothing is
+    queued, and ``state`` says how it is. The ``job_id`` to poll is the one in the answer, which
+    is another one when some other project has used that of the request.
     """
     _check_scope(req.project_id, req.agent_id)
     if (req.session_id or req.saga or "").startswith((DOC_SAGA_PREFIX, SWEEP_PREFIX)):
@@ -535,21 +523,9 @@ async def add_memory(
         except ValueError:
             logger.warning("Ignoring invalid timestamp: %s", req.timestamp)
 
-    if req.job_id is not None:
-        job_id = str(req.job_id)
-        state = await anyio.to_thread.run_sync(_job_state, job_id)
-        if state is not None:
-            # Not queued again, whatever the state: a failed job already used its attempts,
-            # and a caller that wants it re-run sends a new id.
-            return {
-                "status": "success", "message": "Job already exists",
-                "job_id": job_id, "state": state,
-            }
-    else:
-        job_id = str(uuid4())
-    await publish(
+    job_id, state = await publish_once(
         {
-            "job_id": job_id,
+            "job_id": str(req.job_id or uuid4()),
             "kind": INGEST,
             "project_id": req.project_id,
             "agent_id": req.agent_id,
@@ -560,6 +536,13 @@ async def add_memory(
             "username": api_user.username,
         }
     )
+    if state is not None:
+        # Not queued again, whatever the state: a failed job already used its attempts,
+        # and a caller that wants it re-run sends a new id.
+        return {
+            "status": "success", "message": "Job already exists",
+            "job_id": job_id, "state": state,
+        }
     return {
         "status": "success",
         "message": "Queued for ingestion",
@@ -919,6 +902,7 @@ async def get_context(
 # ── Knowledge base: documents the team uploads so memory knows the project ────────────
 
 async def _kb_publish(
+    db: Session,
     project_id: str,
     saga: str,
     username: str,
@@ -930,6 +914,7 @@ async def _kb_publish(
 ) -> str:
     """Queue one knowledge-base job. Returns the job id. ``version`` is that of the document it
     belongs to (``_new_version``): a chunk of one that was replaced meanwhile is dropped.
+    The caller commits it with the rows of the document, so that a crash does not part them.
 
     The queue is consumed in order, and a document's removal that is tried again does not let
     the chunks replacing it pass (``queue.next_item``), so it only removes the previous version.
@@ -956,7 +941,7 @@ async def _kb_publish(
         payload["produced_at"] = version.replace(tzinfo=timezone.utc).isoformat()
     if keep_hashes:
         payload["keep_hashes"] = keep_hashes
-    await publish(payload)
+    await publish(payload, db)
     return job_id
 
 
@@ -1126,6 +1111,7 @@ def _chunk_or_refuse(text: str, title: str) -> list[str]:
 
 
 async def _republish(
+    db: Session,
     project_id: str,
     saga: str,
     username: str,
@@ -1135,11 +1121,11 @@ async def _republish(
 ):
     """Remove a document's obsolete episodes, then queue the new chunks. Returns the job ids."""
     await _kb_publish(
-        project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes,
+        db, project_id, saga, username, kind=KB_DELETE, cutoff=cutoff, keep_hashes=keep_hashes,
         version=cutoff,
     )
     return [
-        await _kb_publish(project_id, saga, username, kind=INGEST, message=body, version=cutoff)
+        await _kb_publish(db, project_id, saga, username, kind=INGEST, message=body, version=cutoff)
         for body in chunks
     ]
 
@@ -1377,6 +1363,7 @@ async def _take_in(
     db.commit()
     if existing or leftover:
         job_ids = await _republish(
+            db,
             project_id,
             saga,
             username,
@@ -1388,7 +1375,7 @@ async def _take_in(
         # Nothing to remove on a first upload, so no cutoff and no sweep.
         job_ids = [
             await _kb_publish(
-                project_id, saga, username, kind=INGEST, message=body, version=base
+                db, project_id, saga, username, kind=INGEST, message=body, version=base
             )
             for body in chunks_to_queue
         ]
@@ -1747,6 +1734,7 @@ async def _edit(doc_id: str, req: KbEditRequest, api_user: DBUser, db: Session) 
 
     chunks_to_queue = [body for _, body, _, rjid in plan if rjid is None]
     job_ids = await _republish(
+        db,
         req.project_id,
         saga_for(doc_id),
         api_user.username,
@@ -1821,7 +1809,7 @@ async def reingest_document(
     row.updated_at = base
     db.commit()
 
-    job_ids = await _republish(project_id, saga_for(doc_id), api_user.username, chunks, base)
+    job_ids = await _republish(db, project_id, saga_for(doc_id), api_user.username, chunks, base)
     _save_kb_chunk_manifest(
         db,
         project_id,
@@ -1859,9 +1847,8 @@ async def delete_document(
     )
     if doc is None:
         raise HTTPException(status_code=404, detail=f"No document '{doc_id}' in this project")
-    db.commit()  # gives the connection back while the job is queued
     job_id = await _kb_publish(
-        project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,
+        db, project_id, saga_for(doc_id), api_user.username, kind=KB_DELETE,
         cutoff=datetime.now(timezone.utc),
     )
     # The parts that still wait go too. The worker would only drop them, and until it gets there,

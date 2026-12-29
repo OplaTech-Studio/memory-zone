@@ -7,6 +7,8 @@ flush, or for a document replaced since, is dropped. A provider that answers "qu
 costs a job no attempt: it waits with growing pauses for up to 14 days, and the worker sends one
 probe instead of one request per waiting job. So does one that is away. A long message that runs
 out of time goes on with its next part, and a database that refuses once does not end the worker.
+A server that is killed at any moment neither loses a message nor stores it twice, and a job id
+belongs to the project that sent it: one that another project has used hides no message.
 What came first is told by the rows and never by the clock, which can be set back; only jobs that an
 older version has queued go by their times. The workers share one time to stop in.
 No Neo4j, no LLM; graphiti's add_episode is faked, the ingestion around it is real.
@@ -20,6 +22,9 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
@@ -29,16 +34,21 @@ os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tempfile.mkdtemp(), 'queu
 
 import httpx  # noqa: E402
 import openai  # noqa: E402
+from graphiti_core.errors import NodeNotFoundError  # noqa: E402
 from graphiti_core.llm_client.errors import RateLimitError  # noqa: E402
+
+from sqlalchemy import event  # noqa: E402
 
 from app import worker  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.models.database import (  # noqa: E402
-    Base, DBIngestionJob, DBKbDocument, DBProject, DBQueueItem, DBUser, SessionLocal, engine,
-    init_db, utcnow,
+    Base, DBIngestionJob, DBKbDocument, DBKbDocumentChunk, DBProject, DBQueueItem, DBUser,
+    SessionLocal, engine, init_db, utcnow,
 )
+from app.models.schemas import AddMessageRequest  # noqa: E402
+from app.routes import memory as memory_routes  # noqa: E402
 from app.routes.projects import flush_project_memory  # noqa: E402
-from app.services import queue  # noqa: E402
+from app.services import communities, fact_log, memory_service, queue  # noqa: E402
 from app.services.queue import (  # noqa: E402
     COMMUNITIES, INGEST, KB_DELETE, delete_item, next_item, postpone, publish,
 )
@@ -120,8 +130,14 @@ class _ProviderRefusal(Exception):
         self.status_code = status_code
 
 
+async def _no_records(*_, **__):
+    return SimpleNamespace(records=[])
+
+
 class _Graphiti:
     """add_episode that raises the errors it is given, one per call, and then works."""
+
+    driver = SimpleNamespace(execute_query=_no_records)
 
     def __init__(self, *errors):
         self.errors = list(errors)
@@ -265,6 +281,23 @@ def check_away():
     assert _drain(INGEST, _Graphiti()) == ["needs"] and _status("needs")[0] == "done"
     print("ok: messages without facts do not tell that the embedder is back")
 
+    # A rebuild asks the model for each community, and nobody when it finds none.
+    built = [0, 2]
+
+    async def rebuild(*_):
+        return built.pop(0)
+
+    real, communities.rebuild_communities = communities.rebuild_communities, rebuild
+    try:
+        for n, counts in enumerate((False, True)):
+            _fresh()
+            asyncio.run(publish(_job(f"c{n}", COMMUNITIES)))
+            _drain(COMMUNITIES)
+            assert _status(f"c{n}")[0] == "done" and bool(worker._worked_at) is counts, n
+    finally:
+        communities.rebuild_communities = real
+    print("ok: a rebuild that found communities tells that the model is back")
+
 
 def check_deadline():
     """A long message goes on with the part that ran out of time, one that gets nowhere fails."""
@@ -404,14 +437,11 @@ def check_replaced_document():
 
 def _flush():
     """DELETE /projects/p/memory, with a graph that has nothing in it."""
-    async def execute_query(*_, **__):
-        return SimpleNamespace(records=[])
-
     db = SessionLocal()
     try:
         asyncio.run(flush_project_memory(
             "p", confirm="p", caller=DBUser(username="admin"), db=db,
-            graphiti=SimpleNamespace(driver=SimpleNamespace(execute_query=execute_query)),
+            graphiti=_Graphiti(),
         ))
     finally:
         db.close()
@@ -460,6 +490,192 @@ def check_flush_and_clock():
     print("ok: a flush drops what was sent before it and nothing after it, also when the clock is set back")
 
 
+def _send(message, job_id, project="p"):
+    """POST /memory/add"""
+    return asyncio.run(memory_routes.add_memory(
+        AddMessageRequest(project_id=project, message=message, job_id=job_id), DBUser(username="admin"),
+    ))
+
+
+def check_job_ids():
+    """A client chooses the id, and sends it again when it hears no answer."""
+    worker._run_job = REAL_RUN_JOB
+    _fresh()
+    _set_clock()
+    db = SessionLocal()
+    db.add(DBProject(id="q", name="Q"))
+    db.commit()
+    db.close()
+    g, chosen = _Graphiti(), str(uuid.uuid4())
+
+    assert _send("of p", chosen)["job_id"] == chosen
+    other = _send("of q", chosen, "q")
+    assert "state" not in other and other["job_id"] != chosen, "the id of another project hid a message"
+    again = _send("of q", chosen, "q")
+    assert (again["job_id"], again["state"]) == (other["job_id"], "pending"), again
+    _drain(INGEST, g)
+    assert g.bodies == ["of p", "of q"], g.bodies
+    assert (_edges(chosen), _edges(other["job_id"])) == (["edge-1"], ["edge-2"])
+    assert _send("of p", chosen)["state"] == "done"
+    _flush()  # p forgets its job, and the id is free again
+    again = _send("of q", chosen, "q")
+    assert (again["job_id"], again["state"]) == (other["job_id"], "done"), "q sent one message and has two"
+    _send("of p", chosen)
+    _drain(INGEST, g)
+    assert g.bodies == ["of p", "of q", "of p"], g.bodies
+    print("ok: a job id belongs to the project that sent it")
+
+    chosen = str(uuid.uuid4())
+    with ThreadPoolExecutor(16) as many:
+        answers = list(many.map(lambda n: _send(f"call {n}", chosen), range(16)))
+    db = SessionLocal()
+    assert db.query(DBQueueItem).count() == 1, "calls at the same time queued a message more than once"
+    db.close()
+    assert sum("state" not in a for a in answers) == 1 and {a["job_id"] for a in answers} == {chosen}
+    print("ok: one message for one id, however many calls bring it at once")
+
+    typed = unicodedata.normalize("NFD", "phiên-1")
+    asked = AddMessageRequest(project_id="p", message="m", session_id=typed, saga=typed)
+    assert asked.session_id == asked.saga == unicodedata.normalize("NFC", typed), (
+        "a session is another one for facts than for messages")
+
+
+def check_flush_forgets_the_job():
+    """Sent again after a flush, a message is a new one, also when the worker had its job already."""
+    worker._run_job = REAL_RUN_JOB
+    _fresh()
+    _set_clock()
+    chosen = str(uuid.uuid4())
+    _send("before", chosen)
+    item_id, taken = next_item(INGEST)
+    _flush()
+    assert asyncio.run(worker.handle_message(_Graphiti(), taken)) == "stale"
+    delete_item(item_id)
+    assert _status(chosen) is None, "a cleared job is back"
+    assert "state" not in _send("again", chosen), "a cleared job refuses the message"
+
+    class Flushed(_Graphiti):
+        async def add_episode(self, **kw):
+            await asyncio.to_thread(_flush)
+            await asyncio.to_thread(_send, "after", chosen)
+            return await super().add_episode(**kw)
+
+    item_id, taken = next_item(INGEST)
+    assert asyncio.run(worker.handle_message(Flushed(), taken)) == "ok"
+    delete_item(item_id)
+    g = _Graphiti()
+    assert _drain(INGEST, g) == [chosen] and g.bodies == ["after"], "a message sent after the flush was dropped"
+    print("ok: a flush forgets a job, also one that is running")
+
+
+class _Killed(BaseException):
+    """kill -9: nothing catches it, and nothing after it runs."""
+
+
+class _Graph(_Graphiti):
+    """Keeps what add_episode stored, and may end the process right after it."""
+
+    def __init__(self, killed_at=()):
+        super().__init__()
+        self.killed_at, self.stored, self.threads = set(killed_at), [], []
+        self.driver = SimpleNamespace(execute_query=self.execute_query)
+        self.edges = SimpleNamespace(entity=SimpleNamespace(get_by_uuids=self.get_edges))
+
+    async def add_episode(self, **kw):
+        result = await super().add_episode(**kw)
+        self.stored.append({
+            "uuid": f"ep-{len(self.bodies)}", "edges": [e.uuid for e in result.edges],
+            "key": (kw["group_id"], kw["name"], kw["episode_body"], kw["reference_time"]),
+        })
+        if len(self.bodies) in self.killed_at:
+            raise _Killed
+        return result
+
+    async def get_edges(self, uuids):
+        return [SimpleNamespace(uuid=u) for u in uuids]
+
+    async def execute_query(self, query, **kw):
+        rows = []
+        if query == memory_service._LEFT_BEHIND:
+            key = (kw["group_id"], kw["name"], kw["content"], kw["valid_at"])
+            rows = [e for e in self.stored if e["key"] == key]
+        elif query == memory_service._LINK_SESSIONS:
+            self.threads += [(r["episode"], r["session"]) for r in kw["rows"]]
+        return SimpleNamespace(records=rows)
+
+
+def check_killed_after_storing():
+    """The graph has the episode, and nothing else knows of it."""
+    worker._run_job = REAL_RUN_JOB
+    body = "\n\n".join(f"Paragraph {i}. " + "x" * 3500 for i in range(4))
+    for message, killed_at, episodes in (("one fact", 1, 1), (body, 3, 4)):
+        _fresh()
+        _set_clock()
+        asyncio.run(publish(_job("k", message=message, saga="chat")))
+        g = _Graph({killed_at})
+        try:
+            _drain(INGEST, g)
+            raise AssertionError("it was not killed")
+        except _Killed:
+            pass
+        assert _status("k") == ("running", 1) and len(g.stored) == killed_at
+        assert _drain(INGEST, g) == ["k"] and _status("k") == ("done", 2)
+        assert len(g.bodies) == len(set(g.bodies)) == episodes, "a message is in the graph twice"
+        edges = [f"edge-{n}" for n in range(1, episodes + 1)]
+        assert _edges("k") == edges, _edges("k")
+        assert sorted(u for _, u in fact_log.read_changes("p", 0, 100)) == edges, "a mirror misses a fact"
+        assert g.threads == [(f"ep-{killed_at}", "chat")], g.threads
+    print("ok: a server that is killed stores no part of a message twice")
+
+
+def check_document_and_its_jobs():
+    """What the queue says of a document and what the document says of itself are true together."""
+    _fresh()
+    _set_clock()
+    user, seen = DBUser(username="admin"), []
+
+    def look(_session=None):
+        """What a server that is killed now finds at its next start."""
+        db = SessionLocal()
+        try:
+            doc = db.query(DBKbDocument).first()
+            seen.append((
+                [k for (k,) in db.query(DBQueueItem.kind).order_by(DBQueueItem.id)],
+                doc and bool(doc.source_sha256), db.query(DBKbDocumentChunk).count(),
+            ))
+        finally:
+            db.close()
+
+    db = SessionLocal()
+    event.listen(SessionLocal, "after_commit", look)
+    body = b"# One\n\nfirst\n\n# Two\n\nsecond"
+
+    async def take_in(data):
+        return await memory_routes._take_in(db, "p", "spec", False, "spec.md", data, "", False, "u")
+
+    async def change(what):
+        seen.clear()
+        await what
+        return [s for s in seen if s[0]]
+
+    try:
+        assert asyncio.run(change(take_in(body))) == [([INGEST] * 2, True, 2)], (
+            "chunks are queued that the document does not know")
+        db.query(DBQueueItem).delete()
+        db.commit()
+        changed = asyncio.run(change(take_in(body + b" and more")))
+        assert changed == [([KB_DELETE, INGEST, INGEST], True, 2)], changed
+        db.query(DBQueueItem).delete()
+        db.commit()
+        gone = asyncio.run(change(memory_routes.delete_document("spec", "p", None, user, db)))
+        assert gone == [([KB_DELETE], None, 0)], (
+            "the memory of a document is removed that is still listed", gone)
+    finally:
+        event.remove(SessionLocal, "after_commit", look)
+        db.close()
+    print("ok: a document and its jobs are written together")
+
+
 def check_removal_comes_first():
     """The chunks of a new version wait for a removal that has to be tried again, or it would take
     them too. Other jobs of the project do not."""
@@ -502,6 +718,30 @@ def check_removal_comes_first():
         asked.clear()
         asyncio.run(worker._delete_doc(graph, {**sweep, "by_row": by_row}))
         assert ("created_at" in asked[0][0]) is bounded, asked[0]
+
+    # Three parts. Somebody else removes the first meanwhile, and the server is killed at the last.
+    async def three(query, **params):
+        if "(e:Episodic) RETURN e.uuid" in query:
+            return SimpleNamespace(records=[{"uuid": u} for u in ("a", "b", "c")])
+        if "AS touching" in query:
+            return SimpleNamespace(records=[{"mentioned": [f"edge-{params['u']}"], "touching": []}])
+        return SimpleNamespace(records=[])
+
+    async def remove_episode(episode):
+        if episode == "a":
+            raise NodeNotFoundError(episode)
+        if episode == "c":
+            # What the process does not get to when it is killed.
+            told.extend(u for _, u in fact_log.read_changes("p", 0, 100))
+            raise _Killed
+
+    told = []
+    graph = SimpleNamespace(driver=SimpleNamespace(execute_query=three), remove_episode=remove_episode)
+    try:
+        asyncio.run(worker._delete_doc(graph, {**sweep, "by_row": True}))
+        raise AssertionError("it was not killed")
+    except _Killed:
+        assert sorted(told) == ["edge-a", "edge-b", "edge-c"], f"mirrors keep what is gone: {told}"
     _set_clock()
     print("ok: the chunks of a new version wait for the removal of the one before")
 
@@ -685,6 +925,10 @@ def main():
     check_split_message_resumes()
     check_replaced_document()
     check_flush_and_clock()
+    check_job_ids()
+    check_flush_forgets_the_job()
+    check_killed_after_storing()
+    check_document_and_its_jobs()
     check_removal_comes_first()
     check_queue_of_the_version_before()
     check_stopping()

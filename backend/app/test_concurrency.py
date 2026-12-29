@@ -177,7 +177,7 @@ def check_job_id_idempotency() -> None:
     assert second["state"] == "pending", second
     db = SessionLocal()
     assert db.query(DBQueueItem).count() == 1
-    db.add(DBIngestionJob(id=str(req.job_id), status="done", attempts=1))
+    db.add(DBIngestionJob(id=str(req.job_id), status="done", attempts=1, group_id="p1"))
     db.commit()
     db.close()
     third = asyncio.run(memory_routes.add_memory(req, user))

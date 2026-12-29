@@ -18,11 +18,13 @@ import datetime
 import json
 import logging
 import threading
+from uuid import UUID, uuid5
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Session, aliased
 
-from app.models.database import DBQueueItem, SessionLocal, utcnow
+from app.groups import project_of
+from app.models.database import DBIngestionJob, DBQueueItem, SessionLocal, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -63,40 +65,103 @@ _last_id = 0
 _ids = threading.Lock()
 
 
+def _add(db: Session, payload: dict) -> None:
+    global _last_id
+    with _ids:
+        _last_id = max(_last_id, db.query(func.max(DBQueueItem.id)).scalar() or 0) + 1
+        item_id = _last_id
+    db.add(
+        DBQueueItem(
+            id=item_id,
+            topic=topic_for(payload["kind"]),
+            payload=encode(payload),
+            project_id=payload.get("project_id"),
+            job_id=payload.get("job_id"),
+            kind=payload["kind"],
+            saga=payload.get("saga"),
+        )
+    )
+
+
 def enqueue(payload: dict) -> None:
     """Append one job. Sync — callers on an event loop go through ``publish``."""
-    global _last_id
-    topic = topic_for(payload["kind"])
     db = SessionLocal()
     try:
-        with _ids:
-            _last_id = max(_last_id, db.query(func.max(DBQueueItem.id)).scalar() or 0) + 1
-            item_id = _last_id
-        db.add(
-            DBQueueItem(
-                id=item_id,
-                topic=topic,
-                payload=encode(payload),
-                project_id=payload.get("project_id"),
-                job_id=payload.get("job_id"),
-                kind=payload["kind"],
-                saga=payload.get("saga"),
-            )
-        )
+        _add(db, payload)
         db.commit()
     finally:
         db.close()
-    wake[topic].set()
+    wake[topic_for(payload["kind"])].set()
 
 
-async def publish(payload: dict) -> None:
-    """Queue one job. Returns once the row is committed, so a 200 means the job is durable."""
-    payload = dict(payload)
-    payload.setdefault("attempts", 0)
-    payload.setdefault("produced_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
-    # The jobs of older versions have it not, and only their times tell what came after them.
-    payload.setdefault("by_row", True)
-    await asyncio.to_thread(enqueue, payload)
+# Held from the question whether an id is free until its row is there: a client that tries again
+# does not wait for the answer to its first call.
+_choosing = threading.Lock()
+
+
+def _states(job_id: str) -> dict[str, str]:
+    """The projects that have a job of this id, and its state in each."""
+    db = SessionLocal()
+    try:
+        # The queue first: a job that ends between the two questions is then still found. The
+        # ledger wins, as it says what a job that is in both is waiting for.
+        states = {
+            project: "pending"
+            for (project,) in db.query(DBQueueItem.project_id).filter(DBQueueItem.job_id == job_id)
+        }
+        job = db.get(DBIngestionJob, job_id)
+        if job is not None:
+            states[project_of(job.group_id or "")] = job.status
+        return states
+    finally:
+        db.close()
+
+
+def enqueue_once(payload: dict) -> tuple[str, str | None]:
+    """Append a job under the id that a client chose for it, unless its project has it already.
+    Returns the id of the job, and its state if it was there.
+
+    Another project may have chosen the same id for another message. This one then gets an id made
+    of both, which is the same each time it is sent.
+    """
+    asked, project = payload["job_id"], payload["project_id"]
+    own = str(uuid5(UUID(asked), project))
+    with _choosing:
+        taken = _states(asked)
+        for job_id, states in ((asked, taken), (own, _states(own))):
+            if project in states:
+                return job_id, states[project]
+        job_id = own if taken else asked
+        enqueue({**payload, "job_id": job_id})
+    return job_id, None
+
+
+def _complete(payload: dict) -> dict:
+    return {
+        "attempts": 0,
+        "produced_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        # The jobs of older versions have it not, and only their times tell what came after them.
+        "by_row": True,
+        **payload,
+    }
+
+
+async def publish(payload: dict, db: Session | None = None) -> None:
+    """Queue one job. Returns once the row is committed, so a 200 means the job is durable.
+
+    With ``db`` it is the caller who commits, together with the rows that the job belongs to: after
+    a crash both are there or neither. The worker finds it when it looks next, within two seconds.
+    """
+    if db is not None:
+        _add(db, _complete(payload))
+        await asyncio.sleep(0)  # a document has up to 2,000 parts, and others wait for an answer
+    else:
+        await asyncio.to_thread(enqueue, _complete(payload))
+
+
+async def publish_once(payload: dict) -> tuple[str, str | None]:
+    """``publish`` for a job whose id a client chose, see ``enqueue_once``."""
+    return await asyncio.to_thread(enqueue_once, _complete(payload))
 
 
 def next_item(

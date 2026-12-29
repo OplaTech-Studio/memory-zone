@@ -83,11 +83,15 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
     ``should_run`` is False when the ledger already holds a terminal row — the job finished but
     the process died before its queue row was deleted. Running it again would duplicate the
     episode and its LLM bill. It is None when the ledger could not be written.
+
+    ``payload["started_before"]`` says whether an earlier attempt may have left something in the
+    graph. The number of attempts does not: one that waited for the provider is not counted.
     """
     queued = payload.get("produced_at")  # in UTC
     db = SessionLocal()
     try:
         job = db.query(DBIngestionJob).filter(DBIngestionJob.id == payload["job_id"]).first()
+        payload["started_before"] = job is not None
         if job is None:
             db.add(
                 DBIngestionJob(
@@ -126,14 +130,24 @@ def _claim(payload: dict) -> tuple[bool | None, int]:
         db.close()
 
 
-def _finish(job_id: str, status: str, error: str | None = None) -> None:
+def _finish(
+    job_id: str, status: str, error: str | None = None, *, never_ran_in: str | None = None
+) -> None:
     """Write the terminal state. Never overwrites a row that is already terminal, so a handler
-    that recorded something more specific (e.g. "no communities found") keeps it."""
+    that recorded something more specific (e.g. "no communities found") keeps it.
+
+    A job that has no row was cleared with its project while it ran, and stays forgotten: a row
+    written now would refuse the message when it is sent again. ``never_ran_in`` is the project of
+    a job that ends before it was started, which has no row for that reason."""
     db = SessionLocal()
     try:
         job = db.query(DBIngestionJob).filter(DBIngestionJob.id == job_id).first()
         if job is None:
-            db.add(DBIngestionJob(id=job_id, status=status, error=error, attempts=1))
+            if never_ran_in is None:
+                return
+            db.add(DBIngestionJob(
+                id=job_id, status=status, error=error, attempts=1, group_id=never_ran_in,
+            ))
         elif job.status in TERMINAL:
             return
         else:
@@ -163,6 +177,9 @@ def _keep_open(job_id: str, status: str, error: str, *, count_attempt: bool = Tr
         db.close()
 
 
+CLEARED = "the memory of the project was cleared after this was queued"
+
+
 def _is_stale(payload: dict) -> str | None:
     """Why this job must not be applied, or None to go ahead.
 
@@ -178,11 +195,11 @@ def _is_stale(payload: dict) -> str | None:
     produced_at, by_row = payload.get("produced_at"), payload.get("by_row")
     db = SessionLocal()
     try:
+        if "queue_id" in payload and not has_row(payload["queue_id"]):
+            return CLEARED
         project = db.query(DBProject).filter(DBProject.id == payload["project_id"]).first()
         if project is None:
             return "project no longer exists"
-        if "queue_id" in payload and not has_row(payload["queue_id"]):
-            return "the memory of the project was cleared after this was queued"
         if produced_at is None:
             return None
         # Naive UTC on the column, aware on the payload. Compare in one frame.
@@ -229,6 +246,7 @@ async def _report_while_working(job_id: str, job: asyncio.Task) -> None:
 
 async def _build_communities(graphiti, payload: dict) -> None:
     """Rebuild a project's communities. The existing ones stay until the new ones are there."""
+    global _worked_at
     from app.groups import resolve_group_ids
     from app.services.communities import rebuild_communities
 
@@ -236,6 +254,7 @@ async def _build_communities(graphiti, payload: dict) -> None:
     gids = await resolve_group_ids(payload["project_id"], payload["agent_id"])
     count = await rebuild_communities(graphiti, gids)
     if count:
+        _worked_at = utcnow()  # each of them asked the model and the embedder
         await asyncio.to_thread(_finish, job_id, "done")
         logger.info("Built %d communities", count, extra={"job_id": job_id})
     else:
@@ -304,6 +323,9 @@ async def _delete_doc(graphiti, payload: dict) -> None:
         for uuid in uuids:
             candidates = await episode_edge_candidates(graphiti, uuid)
             touched.extend(candidates)
+            # Before it as well: the next attempt after a crash does not find what has gone, and
+            # a mirror would keep it.
+            await alog_edges(payload["project_id"], candidates)
             await remove_episode(graphiti, uuid, candidates)
     finally:
         await alog_edges(payload["project_id"], touched)
@@ -342,6 +364,7 @@ async def _run_job(graphiti, payload: dict) -> None:
         # When it was sent, not when it is ingested: a job can wait for days.
         payload.get("reference_time") or payload.get("produced_at"),
         payload["job_id"],
+        started_before=payload.get("started_before", False),
     )
 
 
@@ -451,13 +474,17 @@ async def handle_message(graphiti, payload: dict) -> str:
 
     if reason := await asyncio.to_thread(_is_stale, payload):
         logger.warning("Dropping stale job: %s", reason, extra={"job_id": job_id})
-        await asyncio.to_thread(_finish, job_id, "failed", f"dropped: {reason}")
+        if reason != CLEARED:
+            await asyncio.to_thread(
+                _finish, job_id, "failed", f"dropped: {reason}", never_ran_in=payload["project_id"]
+            )
         return "stale"
 
     if kind == COMMUNITIES and not settings.communities_enabled:
         await asyncio.to_thread(
             _finish, job_id, "failed",
             "community rebuilds are disabled (COMMUNITIES_ENABLED=false)",
+            never_ran_in=payload["project_id"],
         )
         return "failed"
 
@@ -501,8 +528,7 @@ async def handle_message(graphiti, payload: dict) -> str:
         # Written here, not left to the handler: idempotency rests on the row being terminal.
         await asyncio.to_thread(_finish, job_id, "done")
         outcome = "ok"
-        # A message without a fact in it never asked the embedder, and a rebuild that found no
-        # communities asked nobody.
+        # A message without a fact in it never asked the embedder. A rebuild says it itself.
         if (await asyncio.to_thread(load_progress, job_id))[1]:
             _worked_at = utcnow()
     except asyncio.TimeoutError:

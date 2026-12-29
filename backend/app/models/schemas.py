@@ -21,13 +21,14 @@ class AddMessageRequest(BaseModel):
     # a value, and an invented one that differs from the reader's returns nothing silently.
     agent_id: str | None = None
     message: Annotated[str, AfterValidator(_composed)]
-    saga: str | None = None
-    session_id: str | None = None  # conversation thread; maps onto a saga
+    saga: Annotated[str, AfterValidator(_composed)] | None = None
+    # conversation thread; maps onto a saga
+    session_id: Annotated[str, AfterValidator(_composed)] | None = None
     role: str | None = None  # "user" | "assistant" | "system"
     timestamp: str | None = None  # ISO 8601; defaults to now if omitted
     # Optional caller-chosen job id (a UUID). Sending the same id again — a client retrying
     # after a timeout, or replaying its outbox — returns the existing job instead of queueing
-    # the message a second time and paying for its extraction twice.
+    # the message a second time and paying for its extraction twice. The answer names the job.
     job_id: UUID | None = None
 
 

@@ -69,7 +69,7 @@ from app.services.kb import chunk, parse_document, saga_for, slugify  # noqa: E4
 published: list[dict] = []
 
 
-async def _fake_publish(payload):
+async def _fake_publish(payload, _db=None):
     published.append(dict(payload))
 
 
@@ -333,7 +333,7 @@ def test_a_failed_publish_leaves_a_recoverable_document():
     original = memory_routes.publish
     calls = {"n": 0}
 
-    async def fail_on_second(payload):
+    async def fail_on_second(payload, _db=None):
         calls["n"] += 1
         if calls["n"] == 2:
             raise RuntimeError("broker went away mid-upload")

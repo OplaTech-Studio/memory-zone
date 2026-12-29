@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from graphiti_core import Graphiti
 from graphiti_core.nodes import EpisodeType
@@ -11,6 +12,7 @@ from graphiti_core.nodes import EpisodeType
 from app.config import settings
 from app.groups import project_of, register_group
 from app.services.fact_log import alog_edges
+from app.services.facts import _LINK_SESSIONS
 from app.services.forgetting import forget_ended
 from app.services.graphiti_service import job_token_usage
 from app.services.kb import chunk, doc_id_of, is_doc_saga
@@ -86,6 +88,33 @@ def _set_job_status(job_id: str | None, status: str, error: str | None = None) -
         db.close()
 
 
+_LEFT_BEHIND = """
+MATCH (ep:Episodic {group_id: $group_id, name: $name, content: $content}) WHERE ep.valid_at = $valid_at
+RETURN ep.uuid AS uuid, ep.entity_edges AS edges LIMIT 1
+"""
+
+
+async def _left_behind(
+    graphiti: Graphiti, saga: str, group_id: str, name: str, content: str, valid_at: datetime
+) -> SimpleNamespace | None:
+    """What ``add_episode`` returned to an attempt that ended before it could write that down: the
+    episode is in the graph, and once more would double its facts and what the model costs."""
+    found = await graphiti.driver.execute_query(
+        _LEFT_BEHIND, group_id=group_id, name=name, content=content, valid_at=valid_at,
+    )
+    if not found.records:
+        return None
+    uuid, edges = found.records[0]["uuid"], found.records[0]["edges"] or []
+    # graphiti does that last, and the removal of a document finds its parts by it.
+    await graphiti.driver.execute_query(
+        _LINK_SESSIONS, rows=[{"episode": uuid, "session": saga}], now=datetime.now(timezone.utc),
+    )
+    return SimpleNamespace(
+        episode=SimpleNamespace(uuid=uuid),
+        edges=await graphiti.edges.entity.get_by_uuids(edges) if edges else [],
+    )
+
+
 async def ingest_and_auto_process(
     graphiti: Graphiti,
     group_id: str,
@@ -96,6 +125,7 @@ async def ingest_and_auto_process(
     role: str | None = None,
     reference_time: datetime | None = None,
     job_id: str | None = None,
+    started_before: bool = False,
 ) -> None:
     """Ingest a conversation message, extracting entities/edges into the graph.
 
@@ -168,13 +198,19 @@ async def ingest_and_auto_process(
             for index, part in enumerate(parts, start=1):
                 if index <= already_done:
                     continue
-                result = await graphiti.add_episode(
-                    # agent_id is optional; without one the episode is simply attributed to the
-                    # user, rather than reading "Message from None".
-                    name=(
-                        episode_name if len(parts) == 1
-                        else f"{episode_name} (part {index}/{len(parts)})"
-                    ),
+                # agent_id is optional; without one the episode is simply attributed to the
+                # user, rather than reading "Message from None".
+                name = (
+                    episode_name if len(parts) == 1
+                    else f"{episode_name} (part {index}/{len(parts)})"
+                )
+                result = None
+                if started_before and index == already_done + 1:
+                    result = await _left_behind(
+                        graphiti, selected_saga, group_id, name, part, episode_time
+                    )
+                result = result or await graphiti.add_episode(
+                    name=name,
                     episode_body=part,
                     source=EpisodeType.text if doc else EpisodeType.message,
                     source_description=source_description,
