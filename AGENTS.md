@@ -90,6 +90,7 @@ frontend/src/
 - Keep every MCP tool `async def` over `httpx.AsyncClient`. Synchronous tools calling the API over loopback exhaust anyio's thread pool once several agents call at once, and calls start timing out.
 - The MCP layer has no privileges of its own. `mcp_app.py` validates the Bearer key and forwards the caller's `Authorization` header unchanged to the REST API, so a tool can never do more than the caller's key allows. Key lookups are cached for `MCP_KEY_CACHE_SECONDS` (default 60), so a revoked key keeps working for up to that long.
 - `POST /auth/logout` ends the session whose token it is sent with, and no other. The row that says so is in `schema_marks`, next to those of revoked default keys.
+- Failed sign-ins are limited per address and name, and over all addresses together, as a client behind a gateway may write its own address. Over the second limit an address that somebody has signed in from before is not slowed down, and all others together may try once in three seconds. Never refuse it outright: anybody could lock the only account then.
 - Every router that takes a body has `route_class=BodyLimitRoute`: a body is read before the key is checked, so it needs a limit. The class also replaces half characters (lone surrogates) in the JSON, which no route can store. A path of the code index keeps them, to be named in `rejected_paths`.
 - A stop has about 20 seconds: `GRACEFUL_SHUTDOWN_SECONDS` for open connections and once more for all workers together. Kubernetes kills after 30, so nothing that waits may be added per worker.
 

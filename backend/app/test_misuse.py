@@ -18,6 +18,7 @@ import tempfile
 import unicodedata
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,7 +76,8 @@ def start() -> None:
 
 
 def login(password: str) -> int:
-    return client.post("/auth/login", json={"username": "admin", "password": password}).status_code
+    body = json.dumps({"username": "admin", "password": password})  # which can say half a character
+    return client.post("/auth/login", content=body, headers={"Content-Type": "application/json"}).status_code
 
 
 def check_sign_in() -> str:
@@ -85,13 +87,68 @@ def check_sign_in() -> str:
     assert login(whole) == 200
     with ThreadPoolExecutor(20) as many:
         codes = list(many.map(lambda _: login("wrong"), range(20)))
-    assert codes.count(401) == 5, f"guesses sent at once got round the limit: {codes}"
-    with SessionLocal() as db:
-        from app.models.database import DBLoginAttempt
-        db.query(DBLoginAttempt).delete()
-        db.commit()
+        assert codes.count(401) == 5, f"guesses sent at once got round the limit: {codes}"
+        set_attempts([])
+        codes = list(many.map(lambda _: login(whole), range(12)))
+        assert codes == [200] * 12, f"right passwords sent at once were refused: {codes}"
+    for odd in ("a\0b", "\ud800", ""):
+        assert login(odd) == 401, repr(odd)
+    set_attempts([])
     r = client.post("/auth/login", json={"username": "admin", "password": whole})
     return r.json()["access_token"]
+
+
+def set_attempts(ages: list[float]) -> None:
+    """One failed sign-in as admin for each age in seconds, each from an address of its own."""
+    from app.models.database import DBLoginAttempt, utcnow
+    with SessionLocal() as db:
+        db.query(DBLoginAttempt).delete()
+        db.add_all(DBLoginAttempt(ip=f"198.51.100.{n}", username="admin",
+                                  created_at=utcnow() - timedelta(seconds=age)) for n, age in enumerate(ages))
+        db.commit()
+
+
+def check_guesses_from_everywhere() -> None:
+    """Whoever makes up an address for each guess is slowed down, and locks nobody out."""
+    def from_new_address(n: int, password: str) -> int:
+        new = TestClient(api, client=(f"203.0.113.{n}", 1), raise_server_exceptions=False)
+        r = new.post("/auth/login", json={"username": "admin", "password": password})
+        assert r.status_code != 429 or int(r.headers["Retry-After"]) <= 7, r.headers
+        return r.status_code
+
+    whole = os.environ["ADMIN_PASSWORD"]
+    set_attempts([1] * 50)
+    assert login(whole) == 200, "an address that has signed in before was locked out"
+    assert from_new_address(1, whole) == 429, "guesses from ever new addresses are not slowed down"
+    set_attempts([10] * 50)  # as after the wait it was told
+    assert from_new_address(1, whole) == 200, "a new address was locked out with the right password"
+    assert [from_new_address(n, "guess") for n in (2, 3, 4)] == [401, 429, 429]
+    set_attempts([-3600] * 50)
+    assert from_new_address(5, whole) == 200, "failures from before the clock was set back count for an hour"
+
+    # Without the limit nothing is counted, or the table would grow with every guess for ever.
+    from app.models.database import DBLoginAttempt
+    set_attempts([])
+    most, settings.login_max_attempts = settings.login_max_attempts, 0
+    assert login("wrong") == 401
+    settings.login_max_attempts = most
+    with SessionLocal() as db:
+        assert db.query(DBLoginAttempt).count() == 0
+
+
+def check_empty_password() -> None:
+    kept = settings.admin_password
+    try:
+        settings.admin_password = ""
+        with SessionLocal() as db:
+            seed_defaults(db)
+        assert login("") == 401, "a password that was not filled in let everybody in"
+        assert client.get("/projects", headers=KEY).status_code == 200, "the agents go on"
+    finally:
+        settings.admin_password = kept
+        with SessionLocal() as db:
+            seed_defaults(db)
+    set_attempts([])
 
 
 def check_half_characters(session: dict) -> None:
@@ -621,7 +678,8 @@ def main() -> None:
     check_revoked_key_stays_revoked(token)
     check_neighbours()
     check_half_characters({"Authorization": f"Bearer {token}"})
-    for check in (check_every_body_has_a_limit, check_upload_without_room, check_ids_with_a_path, check_messages, check_documents,
+    for check in (check_guesses_from_everywhere, check_empty_password, check_every_body_has_a_limit,
+                  check_upload_without_room, check_ids_with_a_path, check_messages, check_documents,
                   check_two_uploads_at_once, check_text_in_boxes, check_headers_and_footers, check_large_upload,
                   check_community_forgets, check_other_machines, check_models, check_numbers, check_code,
                   check_facts, check_hook, check_stop):

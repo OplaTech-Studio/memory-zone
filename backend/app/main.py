@@ -53,6 +53,8 @@ def seed_defaults(db) -> None:
     """Make the admin row match the env, and create the demo project and counters if absent."""
     if settings.admin_password in ("change-me", "your-strong-password"):
         logger.error("ADMIN_PASSWORD is the one of the example, which everybody can read. Change it.")
+    if not settings.admin_password.strip():
+        logger.error("ADMIN_PASSWORD is empty: nobody can sign in until it is set. API keys go on working.")
     admin = db.query(DBUser).filter(DBUser.username == settings.admin_username).first()
     if admin is None:
         admin = DBUser(username=settings.admin_username, role="admin",

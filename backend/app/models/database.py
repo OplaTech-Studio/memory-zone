@@ -338,7 +338,8 @@ class DBWorkItem(Base):
 
 class DBSchemaMark(Base):
     """What has happened once and for all: maintenance steps that already ran (for example the
-    project_groups backfill), a default key that was revoked, a session that was signed out."""
+    project_groups backfill), a default key that was revoked, a session that was signed out, an
+    address that somebody has signed in from."""
 
     __tablename__ = "schema_marks"
 

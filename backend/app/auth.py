@@ -27,9 +27,10 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 1 day
 # ── Password Hashing ──────────────────────────────────────────────────
 
 def _whole(password: str) -> str:
-    """bcrypt reads 72 bytes and no more: of a longer password all of it has to count."""
+    """bcrypt reads 72 bytes and no more, and refuses a zero byte: of such a password all of it
+    has to count."""
     raw = password.encode()
-    return password if len(raw) <= 72 else hashlib.sha256(raw).hexdigest()
+    return password if len(raw) <= 72 and b"\0" not in raw else hashlib.sha256(raw).hexdigest()
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
