@@ -172,7 +172,11 @@ def _parse(filename: str, data: bytes) -> str:
         except ValueError:
             raise
         except Exception as e:  # each library has many of its own for a broken file, also halfway through
-            raise ValueError(f"This {ext} file could not be read: {type(e).__name__}") from e
+            logger.warning("A %s file could not be parsed: %s", ext, type(e).__name__)
+            raise ValueError(
+                f"This {ext} file could not be read, because it is damaged or incomplete. Open it in the "
+                "program it was made with, save it anew, then upload that."
+            ) from e
     if ext in _LEGACY_OFFICE:
         raise ValueError(
             f"{ext} is the pre-2007 binary Office format, which this service cannot read. "

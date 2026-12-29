@@ -157,6 +157,13 @@ def test_parse_rejects_what_it_cannot_read():
         except ValueError as e:
             assert "OCR" in str(e), e
         print("ok: a PDF with no text layer is refused by name, not ingested as emptiness")
+
+        # The dashboard shows this text as it is, so it is no place for the name of an exception.
+        try:
+            parse_document("cut-off.pdf", b"%PDF-1.7 nothing more")
+            raise AssertionError("a PDF that is cut off must not parse")
+        except ValueError as e:
+            assert "damaged or incomplete" in str(e) and "Error" not in str(e), e
     print("ok: unparseable uploads are refused with a reason")
 
 
