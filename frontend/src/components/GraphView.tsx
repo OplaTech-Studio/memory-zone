@@ -496,7 +496,7 @@ export default function GraphView({
         {children}
         <p className="text-[11px] text-muted">
           {data.nodes.length.toLocaleString("en")} entities and {data.links.length.toLocaleString("en")} facts are drawn.
-          Click an entity to read its facts, scroll to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
+          Choose an entity to read its facts, scroll or pinch to zoom, drag to {graphMode === "3d" ? "turn" : "move"}.
           {no3D && " This browser cannot draw in 3D."}
           {notLoaded > 0 && (
             <span className="text-amber-400">
