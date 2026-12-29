@@ -295,11 +295,12 @@ export default function GraphView({
     const q = query.trim().toLowerCase();
     if (!q) return [];
     const fits = finds(q);
-    // Enter opens the first one: the name as typed, then names that begin with it.
+    // Enter opens the first one: the name as typed, then names that begin with it. Of two with the
+    // same name, as an agent and a person may each have made one, that with more to tell.
     const rank = (name: string) => (name === q ? 0 : name.startsWith(q) ? 1 : 2);
     return data.nodes
       .filter((n) => fits(n.name))
-      .sort((a, b) => rank(a.name.toLowerCase()) - rank(b.name.toLowerCase()))
+      .sort((a, b) => rank(a.name.toLowerCase()) - rank(b.name.toLowerCase()) || b.degree - a.degree)
       .slice(0, 8);
   }, [query, data]);
 
