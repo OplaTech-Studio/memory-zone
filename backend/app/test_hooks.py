@@ -5,6 +5,7 @@ Projects and messages go to the real app in process, so an address that does not
 here. Only what needs Neo4j or a model (/code/*, /memory/context) is answered by the test.
 """
 
+import ast
 import json
 import os
 import subprocess
@@ -112,6 +113,22 @@ def check_route_and_redaction() -> None:
     assert hook.is_secret_or_ignored("node_modules/pkg/index.js") is True
     assert hook.is_secret_or_ignored("internal/config/onboard.go") is False
     print("ok: /hooks/mz_auto_hook.py served and client-side secret redaction/filtering holds")
+
+
+def check_runs_on_old_python() -> None:
+    """The script is used with the Python 3.9 of macOS, which evaluates everything but annotations
+    and has no "| None"."""
+    tree = ast.parse(Path(hook.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        for field in ("annotation", "returns"):
+            if getattr(node, field, None) is not None:
+                setattr(node, field, None)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            assert not any(isinstance(n, ast.Constant) and n.value is None for n in (node.left, node.right)), (
+                f"line {node.lineno} does not run on Python 3.9"
+            )
+    print("ok: nothing in the script needs a newer Python")
 
 
 def check_git_hooks_and_incremental_sync() -> None:
@@ -505,6 +522,7 @@ def check_each_repository_keeps_its_project() -> None:
 def main() -> None:
     setup_app()
     check_route_and_redaction()
+    check_runs_on_old_python()
     check_git_hooks_and_incremental_sync()
     check_what_the_server_refuses_and_what_git_removed()
     check_linked_worktree_and_missed_commits()

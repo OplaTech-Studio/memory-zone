@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_BATCH_FILES = 80
@@ -105,7 +105,8 @@ def _hide(match: re.Match[str]) -> str:
     return f"{match[1]}{match[2]}{quote}[REDACTED]{quote}"
 
 
-TransportFn = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, Any]]
+# Optional, because Python 3.9 evaluates this line and has no "| None".
+TransportFn = Callable[[str, str, dict[str, str], Optional[dict[str, Any]], float], tuple[int, Any]]
 
 
 def redact_secrets(text: str) -> str:
