@@ -4,6 +4,7 @@ import { useState } from "react";
 import { CalendarX, FileText, Search, Trash2 } from "lucide-react";
 
 import ConfirmDialog from "@/components/ConfirmDialog";
+import { clip } from "@/lib/clip";
 import { endedAt, type FactEnd } from "@/lib/factDates";
 import { formatDate } from "@/lib/formatDate";
 import type { MemoryFact } from "@/types";
@@ -74,6 +75,7 @@ export default function FactLedger({
   const [asking, setAsking] = useState<{ what: "end" | "delete"; fact: MemoryFact } | null>(null);
   const [busy, setBusy] = useState(false);
   const ending = asking?.what === "end";
+  const asked = clip(asking?.fact.fact ?? "", 300); // what happens to it stands after it
   const count = filteredEdges.length;
   // A row is a dozen elements: thousands at once would make every key typed into the filter wait.
   const [shown, setShown] = useState(ROWS);
@@ -228,8 +230,8 @@ export default function FactLedger({
         title={ending ? "Mark this fact as no longer true?" : "Delete this fact for good?"}
         message={
           ending
-            ? `“${asking?.fact.fact}” It stays in the history with today as its end, and agents that find it are told so. You cannot take this back.`
-            : `“${asking?.fact.fact}” It is gone from the history too, so delete only what was never true. For what was true once, choose “Mark as no longer true”. You cannot take this back.`
+            ? `“${asked}” It stays in the history with today as its end, and agents that find it are told so. You cannot take this back.`
+            : `“${asked}” It is gone from the history too, so delete only what was never true. For what was true once, choose “Mark as no longer true”. You cannot take this back.`
         }
         confirmLabel={ending ? "Mark as no longer true" : "Delete fact"}
         variant={ending ? "warning" : "danger"}
