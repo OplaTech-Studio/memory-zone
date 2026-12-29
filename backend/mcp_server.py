@@ -1,7 +1,8 @@
 """MCP Server for Zep Context Lake — uses centralised app.config for settings."""
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.skills.provider import SkillsDirectoryProvider
 
 from app.config import settings
+from app.services.kb import _split_oversized
 
 # Read all config from centralised settings
 ZEP_API_URL = settings.zep_api_url or f"http://127.0.0.1:{settings.port}"
@@ -106,6 +108,24 @@ def get_headers() -> dict:
         "Authorization": f"Bearer {ZEP_API_KEY}",
         "Content-Type": "application/json",
     }
+
+
+def _time_of(answer: httpx.Response) -> datetime:
+    """When the server gave this answer, by its own clock. Over stdio this runs on the machine of
+    the agent, whose clock may be wrong, and what is true "now" is up to the server."""
+    try:
+        return parsedate_to_datetime(answer.headers["date"]).astimezone(timezone.utc)
+    except (KeyError, ValueError):
+        return datetime.now(timezone.utc)
+
+
+async def _server_now(client: httpx.AsyncClient) -> datetime:
+    if not _in_http_context():
+        try:
+            return _time_of(await client.get(f"{ZEP_API_URL}/healthz"))
+        except Exception:
+            pass  # the call this is for says what is wrong
+    return datetime.now(timezone.utc)
 
 
 def _resolve_project_id() -> str:
@@ -251,7 +271,7 @@ async def remember_fact(
     """
     _reject_project_id(project_id)
     fact_id = str(uuid4())
-    payload = {
+    payload: dict = {
         "project_id": _resolve_project_id(),
         "facts": [{
             "id": fact_id,
@@ -259,7 +279,6 @@ async def remember_fact(
             "relation": relation,
             "object": object,
             "fact": (fact or "").strip() or f"{subject} {relation.replace('_', ' ')} {object}",
-            "valid_at": datetime.now(timezone.utc).isoformat(),
             "supersedes": replaces or [],
             "source": "mcp",
         }],
@@ -267,6 +286,8 @@ async def remember_fact(
     headers = get_headers()
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            # A time to come would leave the facts it replaces true until then.
+            payload["facts"][0]["valid_at"] = (await _server_now(client)).isoformat()
             r = await client.post(f"{ZEP_API_URL}/facts", json=payload, headers=headers)
         if r.status_code == 200:
             return f"Stored as [{fact_id}]. It can be found now."
@@ -277,10 +298,9 @@ async def remember_fact(
         return f"Not stored: {e}"
 
 
-def _dated(edge: dict) -> str:
+def _dated(edge: dict, now: datetime) -> str:
     """The sentence of a fact, with its dates when it is no longer true."""
     fact = edge.get("fact") or ""
-    now = datetime.now(timezone.utc)
     ends = [
         d for d in (edge.get("invalid_at"), edge.get("expired_at"))
         if d and datetime.fromisoformat(d) <= now
@@ -333,6 +353,7 @@ async def search_memory(
             r = await client.post(f"{ZEP_API_URL}/memory/search", json=payload, headers=headers)
         if r.status_code == 200:
             data = r.json()
+            now = _time_of(r) + timedelta(seconds=2)  # the header is made once a second
             words_only = WORDS_ONLY if data.get("words_only") else ""
             if search_type == "hybrid":
                 nodes = data.get("nodes", [])
@@ -346,15 +367,21 @@ async def search_memory(
                 if edges:
                     result.append("\nEdges (Relationships):")
                     for e in edges:
-                        result.append(f"  - [{e.get('uuid')}] {e.get('name')}: {_dated(e)}")
-                if not nodes and not edges:
+                        result.append(f"  - [{e.get('uuid')}] {e.get('name')}: {_dated(e, now)}")
+                # Without a uuid: none of the tools takes that of a community.
+                communities = data.get("communities", [])
+                if communities:
+                    result.append("\nCommunities:")
+                    for c in communities:
+                        result.append(f"  - {c.get('name')}: {c.get('summary')}")
+                if not nodes and not edges and not communities:
                     result.append("  No relevant entities or relationships found.")
                 return "\n".join(result)
             else:
                 edges = data.get("raw_edges", [])
                 if not edges:
                     return f"No relevant facts found for '{query}'.{words_only}"
-                return f"Retrieved facts:{words_only}\n" + "\n".join(f"- {_dated(e)}" for e in edges)
+                return f"Retrieved facts:{words_only}\n" + "\n".join(f"- {_dated(e, now)}" for e in edges)
         return f"Error [{r.status_code}]: {r.text}"
     except Exception as e:
         return f"Failed to query Zep API server: {e}"
@@ -545,6 +572,13 @@ async def build_communities() -> str:
 MAX_CODE_HIT_CHARS = 6000
 
 
+def _shortened(code: str) -> str:
+    """The start of a long piece of code, up to the end of a line, or at least of a letter."""
+    if len(code) <= MAX_CODE_HIT_CHARS:
+        return code
+    return _split_oversized(code, MAX_CODE_HIT_CHARS)[0].rstrip("\n") + "\n... [truncated]"
+
+
 @mcp.tool(annotations=READS)
 async def list_code_repos(repo_key: str | None = None) -> str:
     """
@@ -684,9 +718,7 @@ async def search_code(
             symbol_label = " ".join(p for p in (sym_kind, sym_name) if p)
             channels = "+".join(hit.get("channels") or []) or "unknown"
             score = float(hit.get("score") or 0.0)
-            content = hit.get("content") or ""
-            if len(content) > MAX_CODE_HIT_CHARS:
-                content = content[:MAX_CODE_HIT_CHARS] + "\n... [truncated]"
+            content = _shortened(hit.get("content") or "")
 
             loc = f"{rel_path}:{start_line}-{end_line}"
             if symbol_label:
@@ -777,9 +809,7 @@ async def inspect_code_symbol(
                 loc = f"{d.get('rel_path')}:{d.get('start_line')}-{d.get('end_line')}"
                 sig = d.get("signature") or d.get("symbol_name") or ""
                 header = f"[{idx}] {loc}" + (f" — {sig}" if sig else "")
-                snippet = d.get("content") or ""
-                if len(snippet) > MAX_CODE_HIT_CHARS:
-                    snippet = snippet[:MAX_CODE_HIT_CHARS] + "\n... [truncated]"
+                snippet = _shortened(d.get("content") or "")
                 out.append(f"{header}\n{snippet}")
 
         if implements:

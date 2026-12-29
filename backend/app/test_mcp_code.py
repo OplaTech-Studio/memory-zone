@@ -1,12 +1,13 @@
 """Self-check for the MCP code-index tools. Run with: python -m app.test_mcp_code
 
 Verifies list_code_repos and search_code forward the caller's key, resolve the newest tree_id
-when omitted, format hits cleanly, and handle missing repos / 503 errors without a live server.
+when omitted, format hits cleanly, shorten a long one between lines, and handle missing repos / 503 errors without a live server.
 """
 
 import asyncio
 import json
 import os
+import unicodedata
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
 os.environ.setdefault("ADMIN_PASSWORD", "x")
@@ -197,6 +198,14 @@ def demo() -> None:
         assert "-> internal/agent/loop.go:60" in res_insp, res_insp
         assert "Imports files: internal/config/loader.go" in res_insp, res_insp
         assert "[active] RunLoop preserves original tool_call_id order" in res_insp, res_insp
+
+        # A long piece ends with a whole line, or at least with a whole letter.
+        most = mcp_server.MAX_CODE_HIT_CHARS
+        assert mcp_server._shortened("x" * most) == "x" * most
+        said = mcp_server._shortened("let total = 1\n" * most)
+        assert set(said.splitlines()) == {"let total = 1", "... [truncated]"} and len(said) < most + 20, said[-60:]
+        said = mcp_server._shortened("x" * (most - 1) + unicodedata.normalize("NFD", "ế") + "x" * 9)
+        assert said == "x" * (most - 1) + "\n... [truncated]", said[-30:]
 
         # Empty query raises ToolError.
         try:
