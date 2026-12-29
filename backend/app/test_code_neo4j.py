@@ -228,6 +228,10 @@ async def main() -> None:
                     g, REPO, t, [{"rel_path": r, "content": c} for r, c in some.items()], less)
             fresh, here = await edges_of(t_new), await edges_of(t_many)
             assert fresh == here != one, f"left behind: {here - fresh}, missing: {fresh - here}"
+            seen = await code_graph.inspect_symbol(g, REPO, t_many, "Open", "internal/store", False)
+            assert seen["imported_by"] == ["cmd/app/main.go", "internal/mem/mem.go"], seen["imported_by"]
+            seen = await code_graph.inspect_symbol(g, REPO, t_many, "MemStore", "", False)
+            assert seen["imports"] == [f"internal/store/{'a' if write else 'cache'}.go"], seen["imports"]
             await code_index.delete_tree(driver, REPO, t_new)
         await code_index.delete_tree(driver, REPO, t_many)
         print("OK  edges between unchanged files follow a method, a first file and a deletion on Neo4j")

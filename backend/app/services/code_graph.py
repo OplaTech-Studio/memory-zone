@@ -125,12 +125,24 @@ ORDER BY c.rel_path ASC, c.start_line ASC
 LIMIT $limit
 """
 
-_FILE_IMPORTS_CYPHER = """
+# $paths are the files of the definitions and, for Go, the rest of their packages. The two directions
+# are asked apart, and what $defs import themselves comes first: in a large package the imports of
+# its other files filled the answer, and it said that nothing imports the package.
+_IMPORTS_CYPHER = """
 MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})-[:IMPORTS_FILE]->(dst:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
 WHERE src.is_file_anchor = true AND dst.is_file_anchor = true
-  AND (src.rel_path IN $paths OR dst.rel_path IN $paths)
-RETURN DISTINCT src.rel_path AS src_path, dst.rel_path AS dst_path
-ORDER BY src_path ASC, dst_path ASC
+  AND src.rel_path IN $paths AND NOT dst.rel_path IN $paths
+RETURN dst.rel_path AS rel_path, min(CASE WHEN src.rel_path IN $defs THEN 0 ELSE 1 END) AS away
+ORDER BY away ASC, rel_path ASC
+LIMIT $limit
+"""
+
+_IMPORTED_BY_CYPHER = """
+MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})-[:IMPORTS_FILE]->(dst:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})
+WHERE src.is_file_anchor = true AND dst.is_file_anchor = true
+  AND dst.rel_path IN $paths AND NOT src.rel_path IN $paths
+RETURN DISTINCT src.rel_path AS rel_path
+ORDER BY rel_path ASC
 LIMIT $limit
 """
 
@@ -431,22 +443,14 @@ async def inspect_symbol(
         chunk_ids=chunk_ids,
         limit=MAX_NEIGHBOR_LIMIT,
     )
-    imp_res = await driver.execute_query(
-        _FILE_IMPORTS_CYPHER,
-        repo_key=repo_key,
-        tree_id=tree_id,
-        paths=sorted(lookup_paths),
-        limit=MAX_NEIGHBOR_LIMIT * 2,
-    )
-
-    imports = sorted({
-        r["dst_path"] for r in imp_res.records
-        if r["src_path"] in lookup_paths and r["dst_path"] not in lookup_paths
-    })
-    imported_by = sorted({
-        r["src_path"] for r in imp_res.records
-        if r["dst_path"] in lookup_paths and r["src_path"] not in lookup_paths
-    })
+    files = {
+        "repo_key": repo_key, "tree_id": tree_id, "paths": sorted(lookup_paths),
+        "limit": MAX_NEIGHBOR_LIMIT * 2,
+    }
+    imports_res = await driver.execute_query(_IMPORTS_CYPHER, defs=def_paths, **files)
+    imported_by_res = await driver.execute_query(_IMPORTED_BY_CYPHER, **files)
+    imports = sorted(r["rel_path"] for r in imports_res.records)
+    imported_by = sorted(r["rel_path"] for r in imported_by_res.records)
 
     related_facts: list[dict[str, Any]] = []
     if include_memory:

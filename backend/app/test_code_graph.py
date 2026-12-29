@@ -226,18 +226,22 @@ class GraphAwareFakeNeo4j:
             rows.sort(key=lambda r: (r["rel_path"], r["start_line"]))
             return _R(rows[: p["limit"]])
 
-        if "AND (src.rel_path IN $paths OR dst.rel_path IN $paths)" in q:
+        outgoing = "AND src.rel_path IN $paths AND NOT dst.rel_path IN $paths" in q
+        if outgoing or "AND dst.rel_path IN $paths AND NOT src.rel_path IN $paths" in q:
             rk, tid, paths = p["repo_key"], p["tree_id"], set(p["paths"])
             by_id = self._by_id()
-            pairs = set()
+            found: dict[str, int] = {}
             for src_id, kind, dst_id, _ in self.edges:
                 if kind != "IMPORTS_FILE":
                     continue
                 s, d = by_id.get(src_id), by_id.get(dst_id)
                 if s and d and s["repo_key"] == rk and s["tree_id"] == tid:
-                    if s["rel_path"] in paths or d["rel_path"] in paths:
-                        pairs.add((s["rel_path"], d["rel_path"]))
-            return _R([{"src_path": a, "dst_path": b} for a, b in sorted(pairs)[: p["limit"]]])
+                    here, there = (s["rel_path"], d["rel_path"]) if outgoing else (d["rel_path"], s["rel_path"])
+                    if here in paths and there not in paths:
+                        away = int(outgoing and here not in p["defs"])
+                        found[there] = min(away, found.get(there, 1))
+            ranked = sorted(found, key=lambda path: (found[path], path))
+            return _R([{"rel_path": path} for path in ranked[: p["limit"]]])
 
         if "MATCH (src:Entity)-[e:RELATES_TO]->(dst:Entity)" in q:
             gids = set(p["group_ids"])
@@ -795,6 +799,27 @@ def check_unchanged_files_follow() -> None:
     print("OK  a method, a first file or a module that comes or goes moves the edges of unchanged files")
 
 
+def check_large_package() -> None:
+    """The imports of the 60 other files of a Go package do not hide what the file of the definition
+    imports, nor who imports the package."""
+    driver, tree = GraphAwareFakeNeo4j(), "8" * 32
+    g = SimpleNamespace(driver=driver, embedder=None)
+    source = lambda pkg, imports, body: "\n\n".join([  # noqa: E731
+        f"package {pkg}", *(f'import "example.com/m/{i}"' for i in imports), body + "\n"])
+    files = {"pkg/zz.go": source("pkg", ["internal/target"], "func Target() string { return target.Name }"),
+             "internal/target/target.go": source("target", [], 'const Name = "t"'),
+             "zcaller/caller.go": source("zcaller", ["pkg"], "func Call() string { return pkg.Target() }")}
+    for n in range(60):
+        files[f"pkg/f{n:02}.go"] = source("pkg", [f"internal/d{n:02}"], f"func F{n:02}() int {{ return d{n:02}.V }}")
+        files[f"internal/d{n:02}/d.go"] = source(f"d{n:02}", [], "const V = 1")
+    asyncio.run(code_index.index_raw_files(
+        g, REPO, tree, [{"rel_path": p, "content": c} for p, c in files.items()]))
+    seen = asyncio.run(code_graph.inspect_symbol(g, REPO, tree, "Target", include_memory=False))
+    assert seen["imported_by"] == ["zcaller/caller.go"], seen["imported_by"]
+    assert "internal/target/target.go" in seen["imports"] and len(seen["imports"]) == 50, seen["imports"]
+    print("OK  a large package hides neither its importers nor what the definition imports")
+
+
 class _SlowCountingDriver:
     """Answers every graph query with no rows after a delay, counting the queries it ran."""
 
@@ -863,6 +888,7 @@ def main() -> None:
     check_links_and_siblings()
     check_multi_batch_edges_match_single_batch()
     check_unchanged_files_follow()
+    check_large_package()
     check_concurrent_graph_requests_share_one_run()
     print("test_code_graph: OK")
 
