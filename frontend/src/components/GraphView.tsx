@@ -418,7 +418,7 @@ export default function GraphView({
       </div>
 
       {/* Find an entity */}
-      <div className="absolute top-4 left-4 w-72 max-w-[calc(100%-13rem)] z-10">
+      <div className="absolute top-4 left-4 w-72 max-w-[calc(100%-13rem)] [@media(pointer:coarse)]:max-w-[calc(100%-15rem)] z-10">
         <div className="relative glass rounded-lg">
           <Search aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted pointer-events-none" />
           <input
@@ -548,7 +548,7 @@ export default function GraphView({
               <button
                 type="button"
                 onClick={() => setSelectedId(null)}
-                className="p-1 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer"
+                className="p-1 [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:-mr-3 rounded-md text-muted hover:text-ink hover:bg-panel-3 transition-colors cursor-pointer flex items-center justify-center"
                 aria-label="Close"
               >
                 <X className="w-4 h-4" />
@@ -584,7 +584,7 @@ export default function GraphView({
                     <button
                       type="button"
                       onClick={() => focusNode(otherId)}
-                      className="text-ink-2 hover:text-ink truncate hover:underline underline-offset-2 cursor-pointer"
+                      className="[@media(pointer:coarse)]:py-4 text-ink-2 hover:text-ink truncate hover:underline underline-offset-2 cursor-pointer"
                     >
                       {nodeById.get(otherId)!.name}
                     </button>
