@@ -20,7 +20,7 @@ export function ReadingStatus({ doc, checking, retrying, onRetry }: Reading & { 
   const busy = retrying.has(doc.doc_id);
   if (!failed && !left) return <span className="text-muted whitespace-nowrap">In memory</span>;
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1.5 max-w-72">
       {left && (
         <p className="flex items-start gap-1.5 text-amber-400">
           {checking && (
