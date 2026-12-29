@@ -676,6 +676,23 @@ def check_document_and_its_jobs():
     print("ok: a document and its jobs are written together")
 
 
+def check_jobs_of_an_upload_hold_no_connection():
+    """Large documents are queued side by side on the event loop. A connection for each until its
+    commit would use up the pool, and then the whole service waits."""
+    _fresh()
+    held = engine.pool.checkedout()
+    db = SessionLocal()
+    try:
+        for n in range(3):
+            asyncio.run(publish(_job(f"part{n}", saga="doc__spec"), db))
+        assert engine.pool.checkedout() == held, "a job that waits for its commit holds a connection"
+        db.commit()
+    finally:
+        db.close()
+    assert next_item(INGEST)[1]["job_id"] == "part0"
+    print("ok: the jobs of an upload hold no connection until they are committed")
+
+
 def check_removal_comes_first():
     """The chunks of a new version wait for a removal that has to be tried again, or it would take
     them too. Other jobs of the project do not."""
@@ -929,6 +946,7 @@ def main():
     check_flush_forgets_the_job()
     check_killed_after_storing()
     check_document_and_its_jobs()
+    check_jobs_of_an_upload_hold_no_connection()
     check_removal_comes_first()
     check_queue_of_the_version_before()
     check_stopping()

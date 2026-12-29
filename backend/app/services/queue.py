@@ -67,8 +67,10 @@ _ids = threading.Lock()
 
 def _add(db: Session, payload: dict) -> None:
     global _last_id
-    with _ids:
-        _last_id = max(_last_id, db.query(func.max(DBQueueItem.id)).scalar() or 0) + 1
+    # Asked in a session of its own: ``db`` would keep its connection until the caller commits, and
+    # a few large documents at once would hold all of them while others run on the event loop.
+    with SessionLocal() as own, _ids:
+        _last_id = max(_last_id, own.query(func.max(DBQueueItem.id)).scalar() or 0) + 1
         item_id = _last_id
     db.add(
         DBQueueItem(

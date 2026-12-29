@@ -124,7 +124,8 @@ _NAME = (
     r"(?:API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|SECRET(?:[_-]?KEY(?:_BASE)?)?"
     r"|TOKEN|PASSWORD|PASSWD|PASSPHRASE|(?-i:_PASS|_PWD))"
 )
-_PAIR = rf"""name\\*["']?\s*[:=]\s*\\*["']?[\w.-]*{_NAME}\\*["']?\s*,?\s*\\*["']?value\\*["']?"""
+# A limited number of blanks: without a limit the time grows with the square of them.
+_PAIR = rf"""name\\*["']?\s{{0,200}}[:=]\s{{0,200}}\\*["']?[\w.-]*{_NAME}\\*["']?\s{{0,200}},?\s{{0,200}}\\*["']?value\\*["']?"""
 _QUOTED = (
     r"""\"""[\s\S]+?\"""|\'\'\'[\s\S]+?\'\'\'"""
     r"""|"(?:[^"\\\n]|\\.)+"|'(?:[^'\\\n]|\\.|'')+'"""
@@ -160,7 +161,8 @@ _NO_VALUE = re.compile(
 
 def _hide(match: re.Match[str]) -> str:
     quote = match[3][0] if match[3][0] in "\"'`" else ""
-    return f"{match[1]}{match[2]}{quote}[REDACTED]{quote}"
+    lines = "\n" * match[3].count("\n")  # so that what stands below keeps its number
+    return f"{match[1]}{match[2]}{quote}[REDACTED]{lines}{quote}"
 
 
 def _hide_below(text: str, in_message: bool = False) -> str:

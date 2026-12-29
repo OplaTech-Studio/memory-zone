@@ -167,6 +167,7 @@ def check_every_shape_of_a_secret() -> None:
         assert secret not in clean and "bob" in clean, clean
     block = "a: 1\npassword: |\n  one\n  two\nb: 2\n"
     assert hook.redact_file("a.yaml", block).split("\n")[4] == "b: 2", "the lines below have other numbers now"
+    assert hook.redact_file("a.toml", 'password = """\none\ntwo\n"""\nb = 2\n').split("\n")[4] == "b = 2", "and here"
 
     for text in (
         "The bearer authentication/authorization of the API", "bearer app/services/code_index", "Basic authentication", "Basic Okta setup",
@@ -181,7 +182,8 @@ def check_every_shape_of_a_secret() -> None:
     ):
         assert hook.redact_file(name, text) == text, hook.redact_file(name, text)
     began = time.monotonic()
-    for text in ("a-" * 200_000, "a://b:c" * 50_000, "password: a" + " " * 20_000 + "b", "password: " + "!" * 50_000 + '"', "  password:\n" * 20_000):
+    for text in ("a-" * 200_000, "a://b:c" * 50_000, "password: a" + " " * 20_000 + "b", "password: " + "!" * 50_000 + '"', "  password:\n" * 20_000,
+                 "name: X_TOKEN" + " " * 200_000 + "x", "name: X_TOKEN" + "\n" * 200_000 + "x"):
         hook.redact_secrets(text), hook.redact_file("a.yaml", text)
     assert time.monotonic() - began < 20, "a commit would wait for a long line"
     print("ok: a secret goes in every shape it was seen in, and ordinary text stays")
