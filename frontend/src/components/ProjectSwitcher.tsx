@@ -26,6 +26,7 @@ export default function ProjectSwitcher({
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [newName, setNewName] = useState("");
+  const [creating, setCreating] = useState(false);
 
   const current = projects.find((p) => p.id === projectId);
   const fits = finds(filter);
@@ -44,8 +45,10 @@ export default function ProjectSwitcher({
 
   const submitNew = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newId || taken) return;
+    if (!newId || taken || creating) return;
+    setCreating(true);
     const created = await onCreateProject(newId, newName.trim());
+    setCreating(false);
     if (created) {
       setProjectId(created.id);
       close();
@@ -146,7 +149,7 @@ export default function ProjectSwitcher({
                 />
                 <button
                   type="submit"
-                  disabled={!newId || !!taken}
+                  disabled={!newId || !!taken || creating}
                   className="btn-accent px-3 py-1.5 text-xs cursor-pointer disabled:opacity-40"
                 >
                   Create

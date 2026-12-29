@@ -44,8 +44,10 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!derivedId || taken) return;
+    if (!derivedId || taken || busy) return;
+    setBusy(true);
     const created = await props.createProject(derivedId, newName.trim());
+    setBusy(false);
     if (created) {
       props.showNotice(`Project "${created.name}" created and opened.`);
       props.setProjectId(created.id);
@@ -56,8 +58,11 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
   };
 
   const handleRename = async () => {
-    if (!editing || !editing.name.trim()) return;
-    if (await props.renameProject(editing.id, editing.name.trim())) setEditing(null);
+    if (!editing || !editing.name.trim() || busy) return;
+    setBusy(true);
+    const done = await props.renameProject(editing.id, editing.name.trim());
+    setBusy(false);
+    if (done) setEditing(null);
   };
 
   const handleConfirm = async () => {
@@ -124,7 +129,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
           <div className="pt-[20.5px]">
             <button
               type="submit"
-              disabled={!!taken}
+              disabled={!!taken || busy}
               className="btn-accent px-3.5 py-[7px] text-xs cursor-pointer disabled:opacity-40"
             >
               Create project
@@ -164,10 +169,10 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
                         <button
                           type="button"
                           onClick={handleRename}
-                          disabled={!editing.name.trim()}
+                          disabled={!editing.name.trim() || busy}
                           className={`${rowActionCls} disabled:opacity-40`}
                         >
-                          Save
+                          {busy ? "Saving…" : "Save"}
                         </button>
                         <button type="button" onClick={() => setEditing(null)} className={rowActionCls}>
                           Cancel
