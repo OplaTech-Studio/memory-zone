@@ -9,8 +9,9 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
   const [projects, setProjects] = useState<Project[]>([]);
   const [listState, setListState] = useState<"loading" | "ready" | "failed">("loading");
 
-  const fetchProjects = useCallback(async (): Promise<Project[]> => {
-    if (!token) return [];
+  /** Loads the list and returns it, or null when it could not be loaded. */
+  const fetchProjects = useCallback(async (): Promise<Project[] | null> => {
+    if (!token) return null;
     try {
       const res = await jwtFetch("/projects", token);
       if (res.ok) {
@@ -23,7 +24,7 @@ export function useProjects(token: string | null, showNotice: (msg: string) => v
       console.error("Error loading projects:", err);
     }
     setListState("failed");
-    return [];
+    return null;
   }, [token]);
 
   /** Runs one request; on success re-fetches and returns the body, on failure shows why. */

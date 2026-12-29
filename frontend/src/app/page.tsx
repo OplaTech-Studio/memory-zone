@@ -130,9 +130,14 @@ export default function Dashboard() {
   // Loads the projects, and opens the one of the address, the one that was open last, or the first.
   const loadProjects = async () => {
     const projects = await proj.fetchProjects();
+    if (!projects) return;
     const preferred = readUrlProject() ?? localStorage.getItem("selected_project_id") ?? "";
-    const valid = projects.some((p) => p.id === preferred) ? preferred : (projects[0]?.id ?? "");
-    if (valid !== projectId && projects.length > 0) setProjectId(valid);
+    const valid = projects.find((p) => p.id === preferred) ?? projects[0];
+    if (preferred && valid?.id !== preferred) {
+      const gone = proj.projects.find((p) => p.id === preferred)?.name ?? preferred;
+      showNotice(`The project “${gone}” is not there any more.${valid ? ` This is “${valid.name}”.` : ""}`);
+    }
+    if ((valid?.id ?? "") !== projectId) setProjectId(valid?.id ?? "");
   };
 
   useEffect(() => {
