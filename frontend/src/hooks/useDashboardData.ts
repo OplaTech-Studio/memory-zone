@@ -13,20 +13,6 @@ import {
 import { latestRequest } from "@/lib/latestRequest";
 import type { Community, MemoryEntity, MemoryFact, Episode, Stats, RetrievalCostMetrics } from "@/types";
 
-const EMPTY_STATS: Stats = {
-  entity_count: 0,
-  relationship_count: 0,
-  episode_count: 0,
-  total_tokens_used: 0,
-  input_tokens: 0,
-  output_tokens: 0,
-  retrieval_calls: 0,
-  retrieval_tokens: 0,
-  // null, not 0: "never read" and "reads cost nothing" are different claims, and the card
-  // renders "—" for the first rather than a figure nobody measured.
-  retrieval_tokens_per_call: null,
-};
-
 /** A look at the rebuild that takes longer than this counts as unanswered. */
 const LOOK_TIMEOUT_MS = 20_000;
 
@@ -41,12 +27,13 @@ export function useDashboardData(
   const [entities, setEntities] = useState<MemoryEntity[]>([]);
   const [edges, setEdges] = useState<MemoryFact[]>([]);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
-  const [stats, setStats] = useState<Stats>(EMPTY_STATS);
+  /** null while they are not known, which is not the same as 0. The same for the sagas. */
+  const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(false);
   /** The facts or the episodes could not be loaded, which is not the same as having none. */
   const [failed, setFailed] = useState(false);
 
-  const [sagasList, setSagasList] = useState<any[]>([]);
+  const [sagasList, setSagasList] = useState<any[] | null>(null);
   const [runningSagas, setRunningSagas] = useState(false);
   // By project, so an answer that arrives after a switch lands where it belongs. A list that
   // could not be loaded is null, which is not "none".
@@ -79,11 +66,11 @@ export function useDashboardData(
   const [openIn, setOpenIn] = useState(projectId);
   if (openIn !== projectId) {
     setOpenIn(projectId);
-    setStats(EMPTY_STATS);
+    setStats(null);
     setEntities([]);
     setEdges([]);
     setEpisodes([]);
-    setSagasList([]);
+    setSagasList(null);
     setLineageData(null);
     setFailed(false);
     setLoading(projectId !== ""); // the page asks for it right after this
@@ -101,11 +88,11 @@ export function useDashboardData(
   // read, and how large those reads actually are.
   const retrievalCost: RetrievalCostMetrics = useMemo(
     () => ({
-      calls: stats.retrieval_calls ?? 0,
-      perCall: stats.retrieval_tokens_per_call ?? null,
-      total: stats.retrieval_tokens ?? 0,
+      calls: stats?.retrieval_calls ?? 0,
+      perCall: stats?.retrieval_tokens_per_call ?? null,
+      total: stats?.retrieval_tokens ?? 0,
     }),
-    [stats.retrieval_calls, stats.retrieval_tokens_per_call, stats.retrieval_tokens],
+    [stats],
   );
 
   const fetchSagas = useCallback(async (signal: AbortSignal) => {
@@ -151,7 +138,7 @@ export function useDashboardData(
         if (signal.aborted) return;
         setStats(data.stats);
       } else {
-        setStats(EMPTY_STATS);
+        setStats(null);
         showNotice("Could not load the numbers of this project. Click Refresh at the top to try again.");
       }
 
@@ -352,7 +339,7 @@ export function useDashboardData(
     stats,
     loading,
     failed,
-    sagasList,
+    sagasList: projectId ? sagasList : [],
     communitiesList: projectId ? (communities[projectId] ?? null) : [],
     rebuild: rebuilds[projectId],
     runningSagas,

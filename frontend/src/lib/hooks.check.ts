@@ -132,9 +132,10 @@ const release = async (work: Promise<void>) => {
   };
   const onScreen = () => {
     const d = page.now;
-    return [d.entities, d.edges, d.episodes, d.sagasList].map((list) => list.length).concat(d.stats.entity_count);
+    return [d.entities, d.edges, d.episodes, d.sagasList].map((list) => list?.length ?? 0).concat(d.stats?.entity_count ?? 0);
   };
 
+  assert.deepEqual([page.now.stats, page.now.sagasList], [null, null], "what is not loaded yet counts as nothing there");
   await page.now.fetchData();
   assert.deepEqual(onScreen(), [1, 1, 1, 1, 1]);
   assert.equal(page.now.loading, false);

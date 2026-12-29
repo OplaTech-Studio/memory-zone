@@ -323,7 +323,7 @@ export default function Dashboard() {
                   handleFetchLineage={data.handleFetchLineage}
                   handleDeleteEdge={data.handleDeleteEdge}
                   handleInvalidateEdge={data.handleInvalidateEdge}
-                  notListed={data.stats.relationship_count - data.edges.length}
+                  notListed={(data.stats?.relationship_count ?? 0) - data.edges.length}
                   loading={loading}
                   failed={failed}
                 />
@@ -333,7 +333,7 @@ export default function Dashboard() {
                 <RawEpisodes
                   episodes={data.episodes}
                   handleDeleteEpisode={data.handleDeleteEpisode}
-                  notListed={data.stats.episode_count - data.episodes.length}
+                  notListed={(data.stats?.episode_count ?? 0) - data.episodes.length}
                   loading={loading}
                   failed={failed}
                 />
@@ -372,7 +372,7 @@ export default function Dashboard() {
                   handleRunSagas={data.handleRunSagas}
                   runningSagas={data.runningSagas}
                   sagasList={data.sagasList}
-                  failed={failed}
+                  loading={loading}
                 />
               )}
 

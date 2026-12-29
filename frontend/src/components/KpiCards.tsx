@@ -3,7 +3,8 @@
 import type { Stats, RetrievalCostMetrics } from "@/types";
 
 interface KpiCardsProps {
-  stats: Stats;
+  /** null while they are not known. */
+  stats: Stats | null;
   retrievalCost: RetrievalCostMetrics;
   /** Floating over the graph canvas: compact translucent strip instead of full-width bar. */
   overlay?: boolean;
@@ -13,25 +14,27 @@ export default function KpiCards({ stats, retrievalCost, overlay }: KpiCardsProp
   const { calls, perCall } = retrievalCost;
   // Every figure says how it was obtained (see AGENTS.md), once for all that were obtained the
   // same way. Do not add a savings figure here.
+  const count = (key: "entity_count" | "relationship_count" | "episode_count" | "total_tokens_used") =>
+    stats ? stats[key].toLocaleString("en") : "—"; // "0, counted" would be said of a memory that is full
   const groups: { source: string; how: string; note?: string; items: [string, string][] }[] = [
     {
       source: "counted",
       how: "Exact number of entries in the database",
       items: [
-        ["Entities", stats.entity_count.toLocaleString("en")],
-        ["Facts", stats.relationship_count.toLocaleString("en")],
-        ["Episodes", stats.episode_count.toLocaleString("en")],
+        ["Entities", count("entity_count")],
+        ["Facts", count("relationship_count")],
+        ["Episodes", count("episode_count")],
       ],
     },
     {
       source: "measured",
       how: "Reported by the language model that turns episodes into facts",
-      items: [["Tokens to build memory", stats.total_tokens_used.toLocaleString("en")]],
+      items: [["Tokens to build memory", count("total_tokens_used")]],
     },
     {
       source: "estimated",
       how: "Worked out from the length of the text an agent was given",
-      note: calls > 0 ? `over ${calls.toLocaleString("en")} read${calls === 1 ? "" : "s"}` : "not read yet",
+      note: !stats ? undefined : calls > 0 ? `over ${calls.toLocaleString("en")} read${calls === 1 ? "" : "s"}` : "not read yet",
       items: [["Tokens per read", perCall !== null ? perCall.toLocaleString("en") : "—"]],
     },
   ];
