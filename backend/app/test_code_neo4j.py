@@ -197,20 +197,40 @@ async def main() -> None:
         print("OK  scoped vector cosine + :IMPLEMENTS verified on Neo4j 5.26")
 
         # Multi-batch sync must materialise the same edges as one batch on real Neo4j too.
-        from app.test_code_graph import graph_edges, sync_multi_batch
-        t_one, t_many = uuid.uuid4().hex, uuid.uuid4().hex
-        await sync_multi_batch(g, REPO, t_one, t_many)
-        found = {}
-        for t in (t_one, t_many):
+        from app.test_code_graph import MULTI_BATCH, graph_edges, sync_multi_batch
+
+        async def edges_of(t: str) -> set:
             res = await driver.execute_query(
                 "MATCH (a:CodeChunk {repo_key: $r, tree_id: $t})-[e]->(b:CodeChunk) "
                 "RETURN a.chunk_id AS a, type(e) AS k, coalesce(e.symbol, e.interface, '') AS s, "
                 "b.chunk_id AS b", r=REPO, t=t)
-            found[t] = graph_edges((r["a"], r["k"], r["b"], r["s"]) for r in res.records)
-        assert found[t_one] == found[t_many] and found[t_one], found
-        for t in (t_one, t_many):
-            await code_index.delete_tree(driver, REPO, t)
-        print(f"OK  multi-batch sync: same {len(found[t_one])} edges as one batch on Neo4j")
+            return graph_edges((r["a"], r["k"], r["b"], r["s"]) for r in res.records)
+
+        t_one, t_many = uuid.uuid4().hex, uuid.uuid4().hex
+        await sync_multi_batch(g, REPO, t_one, t_many)
+        one = await edges_of(t_one)
+        assert one and one == await edges_of(t_many), one ^ await edges_of(t_many)
+        await code_index.delete_tree(driver, REPO, t_one)
+        print(f"OK  multi-batch sync: same {len(one)} edges as one batch on Neo4j")
+
+        # So must a type that loses a method in another file, and an import whose package has another
+        # first file, once more after a sync that only deletes.
+        files = {rel: src for batch in MULTI_BATCH for rel, src in batch}
+        for write, gone in (
+            ({"internal/sqlite/store_load.go": "package sqlite\n\nfunc Helper(k string) error { return nil }\n",
+              "internal/store/a.go": "package store\n\nconst A = 1\n"}, []),
+            ({}, ["internal/store/a.go"]),
+        ):
+            files = {rel: src for rel, src in {**files, **write}.items() if rel not in gone}
+            t_new = uuid.uuid4().hex
+            for t, some, less in ((t_many, write, gone), (t_new, files, [])):
+                await code_index.index_raw_files(
+                    g, REPO, t, [{"rel_path": r, "content": c} for r, c in some.items()], less)
+            fresh, here = await edges_of(t_new), await edges_of(t_many)
+            assert fresh == here != one, f"left behind: {here - fresh}, missing: {fresh - here}"
+            await code_index.delete_tree(driver, REPO, t_new)
+        await code_index.delete_tree(driver, REPO, t_many)
+        print("OK  edges between unchanged files follow a method, a first file and a deletion on Neo4j")
 
         ops = await _explain(driver, code_index._DELETE_TREE_CYPHER, repo_key=REPO, tree_id=T1, batch=1)
         print("    delete-tree plan:", sorted(ops))
@@ -225,7 +245,8 @@ async def main() -> None:
 
         # Per-row relink lookups must seek: an index scan there runs once per row over every
         # repository's chunks.
-        for name in ("_RELINK_CALLS_CYPHER", "_DROP_CALLS_CYPHER",
+        for name in ("_RELINK_CALLS_CYPHER", "_DROP_CALLS_CYPHER", "_DROP_IMPLEMENTS_CYPHER",
+                     "_DROP_IMPORTS_CYPHER",
                      "_RELINK_EXPLICIT_IMPLEMENTS_CYPHER", "_RELINK_GO_IMPLEMENTS_CYPHER",
                      "_RELINK_IMPORTS_CYPHER", "_STORED_CHUNKS_CYPHER", "_SET_GRAPH_FIELDS_CYPHER"):
             ops = await _explain(driver, getattr(code_index, name), repo_key=REPO, tree_id=T1,
@@ -233,7 +254,7 @@ async def main() -> None:
                                  paths=["a"], rows=[])
             assert not ops & {"NodeIndexScan", "NodeByLabelScan", "AllNodesScan"}, (name, ops)
         # Once per relink, one checkout: a code_chunk_tree seek, never the label.
-        for name in ("_SYMBOL_TABLE_CYPHER", "_CALLERS_CYPHER", "_FILE_ANCHORS_CYPHER",
+        for name in ("_SYMBOL_TABLE_CYPHER", "_CALLERS_CYPHER", "_FILE_ANCHORS_CYPHER", "_IMPORT_EDGES_CYPHER",
                      "_DROP_SYMBOL_EDGES_CYPHER"):
             ops = await _explain(driver, getattr(code_index, name), repo_key=REPO, tree_id=T1,
                                  all=False, changed_paths=["a"], touched_symbols=["x"], batch=1)

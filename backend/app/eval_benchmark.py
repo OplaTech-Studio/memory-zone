@@ -328,9 +328,19 @@ def fake_code_graph_query(
                 for n in tree() if n.get("calls") and (
                     p["all"] or n["rel_path"] in changed
                     or any(s.rsplit(".", 1)[-1] in touched for s in n["calls"]))]
-    if "MATCH (c)-[r:CALLS]->() DELETE r" in q:
+    if m := re.search(r"MATCH \(c\)-\[r:(CALLS|IMPLEMENTS)\]->\(\) DELETE r", q):
         ids = set(p["ids"])
-        edges.difference_update({e for e in edges if e[1] == "CALLS" and e[0] in ids})
+        edges.difference_update({e for e in edges if e[1] == m[1] and e[0] in ids})
+        return []
+    if "RETURN DISTINCT src.rel_path AS src, dst.rel_path AS dst" in q or (
+        "MATCH (src)-[r:IMPORTS_FILE]->(dst:CodeChunk)" in q
+    ):
+        paths = {n["chunk_id"]: n["rel_path"] for n in tree()}
+        there = {e: {"src": paths[e[0]], "dst": paths[e[2]]} for e in edges
+                 if e[1] == "IMPORTS_FILE" and e[0] in paths}
+        if "DELETE r" not in q:
+            return list(there.values())
+        edges.difference_update({e for e, ends in there.items() if ends in p["edges"]})
         return []
     if "MERGE (caller)-[:CALLS {symbol: edge.symbol}]->(callee)" in q:
         ids = {n["chunk_id"] for n in tree()}

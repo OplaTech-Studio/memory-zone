@@ -109,7 +109,8 @@ MAX_CALLEES_PER_SYMBOL = 4
 # Bump when the derivation of :CALLS/:IMPLEMENTS changes: every checkout built by an older one
 # rebuilds its graph from stored chunks on its next changing sync (or POST .../relink).
 # 1: bare-name :CALLS. 2: import-aware :CALLS, kode member labels matched, Go method sets.
-GRAPH_VERSION = 3
+# 4: Go :IMPLEMENTS and :IMPORTS_FILE of unchanged files go when they do not hold any more.
+GRAPH_VERSION = 4
 SCOPED_VECTOR_MAX_CHUNKS = 20_000
 _TRIVIAL_GO_1METHOD_IFACES: frozenset[str] = frozenset({"Error", "String", "Close"})
 
@@ -187,6 +188,24 @@ USING INDEX SEEK impl:CodeChunk(chunk_id)
 MATCH (iface:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, chunk_id: edge.iface_id})
 USING INDEX SEEK iface:CodeChunk(chunk_id)
 MERGE (impl)-[:IMPLEMENTS {interface: edge.iface_name}]->(iface)
+"""
+
+# From the types of a package whose methods changed, which can stand in another file than the type.
+_DROP_IMPLEMENTS_CYPHER = _DROP_CALLS_CYPHER.replace(":CALLS", ":IMPLEMENTS")
+
+_IMPORT_EDGES_CYPHER = """
+MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id})-[:IMPORTS_FILE]->(dst:CodeChunk)
+WHERE src.rel_path IS NOT NULL
+RETURN DISTINCT src.rel_path AS src, dst.rel_path AS dst
+"""
+
+_DROP_IMPORTS_CYPHER = """
+UNWIND $edges AS edge
+MATCH (src:CodeChunk {repo_key: $repo_key, tree_id: $tree_id, rel_path: edge.src})
+USING INDEX SEEK src:CodeChunk(repo_key, tree_id, rel_path)
+MATCH (src)-[r:IMPORTS_FILE]->(dst:CodeChunk)
+WHERE dst.rel_path = edge.dst
+DELETE r
 """
 
 _RELINK_IMPORTS_CYPHER = """
@@ -606,8 +625,8 @@ def _commit_manifest(
     write, so the transaction takes SQLite's write lock up front (waiting on busy_timeout)
     instead of failing a read-to-write upgrade.
 
-    With upserts, the checkout's ``graph_version`` drops to 0 in the same transaction until the
-    relink that follows finishes, so a relink that fails or never ends (a restart) leaves the
+    The checkout's ``graph_version`` drops to 0 in the same transaction until the relink that
+    follows finishes, so a relink that fails or never ends (a restart) leaves the
     graph marked stale. ``graph_stale`` in the result: the edges were already stale or built by
     an older derivation before this sync."""
     # ponytail: SQLite dialect insert; the service ships with SQLite only.
@@ -639,10 +658,9 @@ def _commit_manifest(
         state = _recompute(s, repo_key, tree_id, spec)
         # A checkout without a summary row has no edges yet, so nothing of it is stale.
         state["graph_stale"] = before is not None and before < GRAPH_VERSION
-        if upserts:
-            s.execute(update(DBCodeTree).where(
-                DBCodeTree.repo_key == repo_key, DBCodeTree.tree_id == tree_id,
-            ).values(graph_version=0))
+        s.execute(update(DBCodeTree).where(
+            DBCodeTree.repo_key == repo_key, DBCodeTree.tree_id == tree_id,
+        ).values(graph_version=0))
         return state
 
 
@@ -952,7 +970,9 @@ async def sync_files(
             state = await asyncio.to_thread(
                 _commit_manifest, repo_key, tree_id, manifest_rows, deletes, spec)
             t_manifest = time.perf_counter()
-            if changed_paths and state.pop("graph_stale"):
+            # A file that is gone changes the graph too: another one is the first of its Go package now.
+            changed_paths += deletes
+            if state.pop("graph_stale"):
                 # Edges built by an older derivation, or a relink that never finished: rebuild
                 # the whole checkout's graph once from what is stored (no re-upload).
                 try:
@@ -960,7 +980,7 @@ async def sync_files(
                 except Exception:
                     logger.warning("Code graph rebuild failed for %s/%s; the next sync retries",
                                    repo_key, tree_id, exc_info=True)
-            elif changed_paths and await _relink_graph_edges(
+            elif await _relink_graph_edges(
                 driver, repo_key, tree_id, changed_paths, sorted(touched_symbols),
             ):
                 await asyncio.to_thread(_set_graph_version, repo_key, tree_id, GRAPH_VERSION)
@@ -1386,9 +1406,10 @@ async def _relink_graph_edges(
     touched_symbols: list[str],
     full: bool = False,
 ) -> bool:
-    """Materialise :CALLS, :IMPLEMENTS and :IMPORTS_FILE edges for ``changed_paths``: outgoing
-    ones, and incoming ones from untouched files whose target chunk was replaced by DETACH
-    DELETE. ``full`` rebuilds every edge of the checkout (``changed_paths`` lists every file).
+    """Materialise :CALLS, :IMPLEMENTS and :IMPORTS_FILE edges for ``changed_paths``, which are
+    written or gone: outgoing ones, and incoming ones from untouched files whose target chunk was
+    replaced by DETACH DELETE. Those between untouched files that no longer hold are dropped.
+    ``full`` rebuilds every edge of the checkout (``changed_paths`` lists every file).
 
     :CALLS resolve in Python against the checkout's symbol table and the callers' import
     bindings (``code_ast.CallResolver``); a caller outside ``changed_paths`` that calls a name a
@@ -1440,24 +1461,34 @@ async def _relink_graph_edges(
                 changed_paths=path_batch, touched_symbols=[] if full else touched_symbols,
             )
         if full or any(p.endswith(".go") for p in changed_paths):
+            if not full:
+                dirs = {posixpath.dirname(p) for p in changed_paths if p.endswith(".go")}
+                types = [r["chunk_id"] for r in table if r.get("language") == "go"
+                         and r.get("symbol_kind") in ("struct", "type")
+                         and posixpath.dirname(r["rel_path"]) in dirs]
+                for part in _batched(types, NEO4J_ROWS_PER_TX):
+                    await driver.execute_query(_DROP_IMPLEMENTS_CYPHER, repo_key=repo_key,
+                                               tree_id=tree_id, ids=part)
             impl_edges = _go_implements_edges(table, None if full else changed_set)
             for part in _batched(impl_edges, NEO4J_ROWS_PER_TX):
                 await driver.execute_query(_RELINK_GO_IMPLEMENTS_CYPHER, repo_key=repo_key,
                                            tree_id=tree_id, edges=part)
 
-        # :IMPORTS_FILE
+        # :IMPORTS_FILE. All of them are compared, as a file that comes or goes also moves the
+        # imports of files that did not change: that of a Go package leads to its first file.
         if len(anchors) >= 2:
             go_pkg_idx = code_ast.build_go_package_index(known_paths)
-            import_edges: list[dict[str, str]] = []
-            for src_path, a in anchors.items():
+            wanted = {
+                (src_path, dst_path) for src_path, a in anchors.items()
                 for dst_path in code_ast.resolve_internal_imports(
-                    src_path, list(a.get("imports") or []), known_paths, go_pkg_idx
-                ):
-                    if src_path in changed_set or dst_path in changed_set:
-                        import_edges.append({"src": src_path, "dst": dst_path})
-            for edge_batch in _batched(import_edges, NEO4J_ROWS_PER_TX):
-                await driver.execute_query(_RELINK_IMPORTS_CYPHER, repo_key=repo_key,
-                                           tree_id=tree_id, edges=edge_batch)
+                    src_path, list(a.get("imports") or []), known_paths, go_pkg_idx)
+            }
+            res = await driver.execute_query(_IMPORT_EDGES_CYPHER, repo_key=repo_key, tree_id=tree_id)
+            there = {(r["src"], r["dst"]) for r in res.records}
+            for query, pairs in ((_DROP_IMPORTS_CYPHER, there - wanted),
+                                 (_RELINK_IMPORTS_CYPHER, wanted - there)):
+                for part in _batched([{"src": s, "dst": d} for s, d in sorted(pairs)], NEO4J_ROWS_PER_TX):
+                    await driver.execute_query(query, repo_key=repo_key, tree_id=tree_id, edges=part)
         return True
     except Exception:
         logger.warning(
@@ -1520,7 +1551,7 @@ async def _rederive_graph_fields(driver: Any, repo_key: str, tree_id: str, paths
 
 async def _rebuild_graph(driver: Any, repo_key: str, tree_id: str) -> dict[str, Any]:
     """Re-derive every chunk's graph fields from stored content and rebuild the checkout's
-    :CALLS and :IMPLEMENTS edges (and any missing :IMPORTS_FILE). Holds no lock itself."""
+    :CALLS and :IMPLEMENTS edges, and set its :IMPORTS_FILE right. Holds no lock itself."""
     paths = sorted((await asyncio.to_thread(_load_manifest, repo_key, tree_id)).keys())
     chunks = await _rederive_graph_fields(driver, repo_key, tree_id, paths)
     dropped = await _delete_loop(driver, _DROP_SYMBOL_EDGES_CYPHER, repo_key=repo_key,

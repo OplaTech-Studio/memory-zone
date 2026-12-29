@@ -741,6 +741,60 @@ def check_multi_batch_edges_match_single_batch() -> None:
     print(f"OK  multi-batch sync yields the same {len(one)} :CALLS/:IMPLEMENTS/:IMPORTS_FILE edges as one batch")
 
 
+def check_unchanged_files_follow() -> None:
+    """After each sync the graph is that of a fresh checkout of the same files, also between files
+    that did not change: a Go type and its methods stand in different files, and an import leads to
+    the first file of a package."""
+    driver, tree, n = GraphAwareFakeNeo4j(), "9" * 32, 0
+    g = SimpleNamespace(driver=driver, embedder=None)
+    run, stop = ("func (s *shell) Run() error { return nil }\n", "func (s *shell) Stop() error { return nil }\n")
+    files = {
+        "tools/iface.go": "package tools\n\ntype Tool interface {\n\tRun() error\n\tStop() error\n}\n",
+        "tools/shell.go": "package tools\n\ntype shell struct{}\n",
+        "tools/shell_run.go": "package tools\n\n" + run + stop,
+        "cmd/main.go": 'package main\n\nimport "example.com/m/internal/d"\n\nfunc main() { d.Value() }\n',
+        "internal/d/m.go": "package d\n\nfunc Value() int { return 1 }\n",
+        "web/app.ts": "import { x } from './lib';\n\nexport const y = x;\n",
+        "web/lib/index.ts": "export const x = 1;\n",
+    }
+
+    def edges_of(tree_id: str) -> set:
+        of = {c["chunk_id"]: c["tree_id"] for c in driver.nodes}
+        return graph_edges(e for e in driver.edges if of[e[0]] == tree_id)
+
+    def sync(write: dict[str, str] = {}, gone: tuple[str, ...] = ()) -> set:  # noqa: B006 (never changed)
+        nonlocal n
+        n += 1
+        files.update(write)
+        for path in gone:
+            del files[path]
+        as_sent = lambda some: [{"rel_path": p, "content": c} for p, c in some.items()]  # noqa: E731
+        res = asyncio.run(code_index.index_raw_files(g, REPO, tree, as_sent(write), list(gone)))
+        assert res["in_sync"], res
+        asyncio.run(code_index.index_raw_files(g, REPO, f"{n:032x}", as_sent(files)))
+        fresh, here = edges_of(f"{n:032x}"), edges_of(tree)
+        assert here == fresh, f"left behind: {here - fresh}\nmissing: {fresh - here}"
+        return {(a.split("#")[0], b.split("#")[0]) for a, kind, _, b in here if kind != "CALLS"}
+
+    implements, imports = ("tools/shell.go", "tools/iface.go"), ("cmd/main.go", "internal/d/m.go")
+    assert {implements, imports, ("web/app.ts", "web/lib/index.ts")} <= sync(dict(files))
+    assert implements not in sync({"tools/shell_run.go": "package tools\n\n" + run})
+    assert implements in sync({"tools/shell_stop.go": "package tools\n\n" + stop})
+    assert implements not in sync(gone=("tools/shell_stop.go",)), "a sync that only deletes"
+    first = ("cmd/main.go", "internal/d/a.go")
+    assert first in sync({"internal/d/a.go": "package d\n\nfunc Helper() int { return 2 }\n"})
+    assert imports in sync(gone=("internal/d/a.go",)), "the import led to the file that is gone"
+    assert ("web/app.ts", "web/lib.ts") in sync({"web/lib.ts": "export const x = 2;\n"})
+
+    # What an older version left behind goes with the rebuild that its graph gets.
+    ids = {c["rel_path"]: c["chunk_id"] for c in driver.nodes if c["tree_id"] == tree and c["is_file_anchor"]}
+    driver.edges |= {(ids["cmd/main.go"], "IMPORTS_FILE", ids["web/app.ts"], ""),
+                     (ids["tools/shell.go"], "IMPLEMENTS", ids["tools/iface.go"], "Tool")}
+    code_index._set_graph_version(REPO, tree, 3)
+    assert implements not in sync({"web/lib.ts": "export const x = 3;\n"})
+    print("OK  a method, a first file or a module that comes or goes moves the edges of unchanged files")
+
+
 class _SlowCountingDriver:
     """Answers every graph query with no rows after a delay, counting the queries it ran."""
 
@@ -808,6 +862,7 @@ def main() -> None:
     check_incremental_graph_and_isolation()
     check_links_and_siblings()
     check_multi_batch_edges_match_single_batch()
+    check_unchanged_files_follow()
     check_concurrent_graph_requests_share_one_run()
     print("test_code_graph: OK")
 

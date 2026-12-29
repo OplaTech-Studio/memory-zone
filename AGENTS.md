@@ -115,7 +115,7 @@ frontend/src/
 - The words of a search go to `code_chunk_fts_folded` when they have no tone marks, and to `code_chunk_fts` when they have some, or when the first one finds nothing or is still being filled. The start creates the folded one and does not wait for it.
 - `root_hash` is SHA-256 over the sorted `rel_path \0 sha256 \n` pairs and must stay byte-identical to the Go client in `kode`.
 - `:CALLS` resolve through the caller file's imports (`code_ast.CallResolver`), never by bare name across packages. A chunk stores its call references (`F`, `pkg.F`, `x.M`, `.M`) and its file anchor the import bindings; kode sends neither, so the server derives them from the chunk text, parsing a chunk alone when kode's redaction broke the whole-file parse.
-- Edges are derived data. When their derivation changes, bump `code_index.GRAPH_VERSION`: each checkout whose `code_trees.graph_version` is older rebuilds its graph from the stored chunks on its next sync that changes a file, or at once through `POST /code/{repo_key}/{tree_id}/relink`. A relink that fails or is cut short leaves `graph_version` at 0, so the next changing sync rebuilds it.
+- Edges are derived data. When their derivation changes, bump `code_index.GRAPH_VERSION`: each checkout whose `code_trees.graph_version` is older rebuilds its graph from the stored chunks on its next sync that changes or deletes a file, or at once through `POST /code/{repo_key}/{tree_id}/relink`. A relink that fails or is cut short leaves `graph_version` at 0, so the next changing sync rebuilds it. After every sync the `:IMPLEMENTS` and `:IMPORTS_FILE` edges are those of a fresh checkout of the same files, also between files that did not change; `app.test_code_graph` pins this.
 
 ### Code index API
 
