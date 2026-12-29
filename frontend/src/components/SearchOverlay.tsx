@@ -104,9 +104,10 @@ export default function SearchOverlay({
   const form = useRef<HTMLFormElement>(null);
   const [copied, copy] = useCopied(contextBlock);
 
-  // Another kind of result needs another search; the form is not there while the panel is closed.
+  // Another kind of result needs another search, if there is a question. The form is not there while
+  // the panel is closed.
   useEffect(() => {
-    form.current?.requestSubmit();
+    if (form.current?.checkValidity()) form.current.requestSubmit();
   }, [searchType]);
 
   const close = () => {
@@ -221,7 +222,7 @@ export default function SearchOverlay({
           </p>
         ) : searchError || unanswered ? (
           <p role="status" className="py-12 text-center text-muted leading-relaxed">
-            {searchError ?? "Could not search this memory. Check your connection and try again."}
+            {searchError ?? "Write a question above and press Enter."}
           </p>
         ) : searchType === "context" && contextBudget ? (
           <>
