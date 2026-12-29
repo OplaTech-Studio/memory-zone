@@ -413,7 +413,21 @@ def check_documents() -> None:
 
 
 def check_two_uploads_at_once() -> None:
-    from app.routes.memory import _take_in, _turn
+    from app.routes.memory import _take_in, _turn, upload_document
+
+    async def names_at_once(*names: str) -> list:
+        async def one(name):
+            with SessionLocal() as db:
+                return await upload_document(
+                    project_id="app", file=SimpleNamespace(filename=name, file=io.BytesIO(name.encode())),
+                    doc_id=None, title=None, force=False, api_user=SimpleNamespace(username="x"), db=db)
+        return await asyncio.gather(*map(one, names), return_exceptions=True)
+
+    # As one after the other: names that only the id takes for one get an id of their own.
+    taken = asyncio.run(names_at_once("Đà Nẵng.md", "Da-Nang.md", "Đa Nang.md", "Đà Nẵng.md"))
+    assert all(isinstance(r, dict) for r in taken), f"refused, and taken when it is sent again: {taken}"
+    ids = [r["doc_id"] for r in taken]
+    assert ids[0] == ids[3] and len(set(ids)) == 3, ids
 
     async def upload_at_once():
         async def one(name, body):

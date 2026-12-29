@@ -1184,13 +1184,18 @@ async def upload_document(
     filename = unicodedata.normalize("NFC", file.filename or "document")
     title = unicodedata.normalize("NFC", (title or "").strip())
     chosen = (doc_id or "").strip()
-    doc_id = chosen or _doc_id_for(filename, {
-        i: name for i, name in db.query(DBKbDocument.doc_id, DBKbDocument.filename)
-        .filter(DBKbDocument.project_id == project_id)
-    })
-    db.commit()  # gives the connection back: a dozen uploads that wait would hold all there are
-    if problem := scope_error(doc_id, "doc_id"):
-        raise HTTPException(status_code=400, detail=problem)
+
+    def id_now() -> str:
+        found = chosen or _doc_id_for(filename, {
+            i: name for i, name in db.query(DBKbDocument.doc_id, DBKbDocument.filename)
+            .filter(DBKbDocument.project_id == project_id)
+        })
+        db.commit()  # gives the connection back: a dozen uploads that wait would hold all there are
+        if problem := scope_error(found, "doc_id"):
+            raise HTTPException(status_code=400, detail=problem)
+        return found
+
+    doc_id = id_now()
 
     data = file.file.read(settings.kb_max_upload_bytes + 1)
     if len(data) > settings.kb_max_upload_bytes:
@@ -1201,10 +1206,14 @@ async def upload_document(
     if not data:
         raise HTTPException(status_code=400, detail="File is empty")
 
-    async with _turn(project_id, doc_id):
-        return await _take_in(
-            db, project_id, doc_id, bool(chosen), filename, data, title, force, api_user.username
-        )
+    while True:
+        async with _turn(project_id, doc_id):
+            # While this one waited, "Hà Nội.md" may have taken the id that "Ha-Noi.md" would get.
+            if (now := id_now()) == doc_id:
+                return await _take_in(
+                    db, project_id, doc_id, bool(chosen), filename, data, title, force, api_user.username
+                )
+        doc_id = now
 
 
 router.add_api_route(
