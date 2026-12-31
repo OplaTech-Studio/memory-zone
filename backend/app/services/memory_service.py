@@ -115,6 +115,92 @@ async def _left_behind(
     )
 
 
+def episodes_of(
+    *,
+    group_id: str,
+    agent_id: str | None,
+    message: str,
+    saga_name: str | None,
+    username: str,
+    role: str | None,
+    reference_time: datetime,
+) -> list[dict]:
+    """The arguments of ``add_episode`` for each part that a message is stored in, most times one.
+    Nothing but the message goes into them, so that they can be told ahead (services/lookahead.py).
+    """
+    selected_saga = saga_name or "default_saga"
+    # Prefix the role onto the body so message episodes preserve who said what.
+    body = f"{role}: {message}" if role else message
+    # A knowledge-base chunk is not a conversation turn, and the difference is not
+    # cosmetic: graphiti prompts entity extraction differently for message and text, and
+    # source_description is what /memory/context shows as contributed_by. A document chunk
+    # credited to the person who uploaded it would read as their claim; credited to the
+    # document, a reader can go and check the source. The saga carries the document id
+    # because that is already how a re-upload finds the previous version.
+    doc = doc_id_of(selected_saga) if is_doc_saga(selected_saga) else None
+    episode_name = (
+        f"Document {doc}" if doc
+        else (f"Message from {agent_id} (by {username})" if agent_id
+              else f"Message from {username}")
+    )
+    source_description = (
+        f"Document: {doc} (uploaded by {username})" if doc
+        else f"Added by developer: {username}"
+    )
+    # Split an oversized body rather than sending it whole. Extraction puts the entire
+    # episode in one prompt, and vLLM refuses the request outright once prompt + reserved
+    # output passes the model window ("This model's maximum context length is ...",
+    # HTTP 400) — which fails the job and dead-letters the caller's message. A KB document
+    # is already chunked at upload; a message arrives here unbounded, and an agent pasting
+    # a log or a transcript is exactly the case that overflows.
+    #
+    # chunk() is the KB splitter, reused: it cuts on paragraphs rather than mid-sentence
+    # and gives each part a breadcrumb, which matters more here than for a document —
+    # previous_episode_uuids=[] below means each part is extracted with no sight of the
+    # others, so without the breadcrumb part 3 names nothing an extractor can attach to.
+    parts = (
+        [body] if settings.max_episode_chars <= 0 or len(body) <= settings.max_episode_chars
+        else chunk(body, episode_name, settings.max_episode_chars)
+    )
+    return [
+        dict(
+            # agent_id is optional; without one the episode is simply attributed to the
+            # user, rather than reading "Message from None".
+            name=(
+                episode_name if len(parts) == 1
+                else f"{episode_name} (part {index}/{len(parts)})"
+            ),
+            episode_body=part,
+            source=EpisodeType.text if doc else EpisodeType.message,
+            source_description=source_description,
+            reference_time=reference_time,
+            group_id=group_id,
+            saga=selected_saga,
+            # Empty, not None. None makes graphiti fetch "context": the last
+            # RELEVANT_SCHEMA_LIMIT (10) episodes in this group_id — and it does *not* pass
+            # the saga down to retrieve_episodes, even though that function takes one. So the
+            # window is the last 10 episodes of the whole group regardless of session, topic
+            # or author, and those episodes are fed to entity extraction, to node dedup, and
+            # to summarize_context, whose prompt asks an LLM to summarise one entity while
+            # showing it all ten. Co-occurrence then becomes attribution: a person written
+            # about in one session acquired an attribute discussed in an unrelated one, and
+            # the wrong summary is persisted on the node, not just returned once.
+            #
+            # enforce_scope cannot catch this — the poisoned node carries the correct
+            # group_id. It is contamination inside the boundary, not a leak across it.
+            #
+            # An empty list takes the get_by_uuids branch, whose WHERE uuid IN [] matches
+            # nothing, so each episode is extracted on its own. That is what this service
+            # already promises callers: add_memory's own contract is one self-contained fact
+            # per call, "rather than relying on the surrounding conversation for context".
+            # If multi-turn threading is ever wanted, patch retrieve_episodes to honour the
+            # saga instead of widening this back to None.
+            previous_episode_uuids=[],
+        )
+        for index, part in enumerate(parts, start=1)
+    ]
+
+
 async def ingest_and_auto_process(
     graphiti: Graphiti,
     group_id: str,
@@ -137,54 +223,24 @@ async def ingest_and_auto_process(
     build (returns a malformed AddEpisodeResults). The manual /communities/build endpoint works.
 
     ``previous_episode_uuids=[]`` disables graphiti's own context window, and that is the fix
-    for facts bleeding between unrelated memories — see the comment at the call site.
+    for facts bleeding between unrelated memories — see the comment in ``episodes_of``.
 
     Updates the ``ingestion_jobs`` row (if ``job_id`` given) to ``done``. A failure is raised and
     leaves the row open: whether the job is tried again is the worker's decision, and it refuses
     a job whose row is already terminal.
     """
     try:
-        selected_saga = saga_name or "default_saga"
-        # Prefix the role onto the body so message episodes preserve who said what.
-        body = f"{role}: {message}" if role else message
-        # A knowledge-base chunk is not a conversation turn, and the difference is not
-        # cosmetic: graphiti prompts entity extraction differently for message and text, and
-        # source_description is what /memory/context shows as contributed_by. A document chunk
-        # credited to the person who uploaded it would read as their claim; credited to the
-        # document, a reader can go and check the source. The saga carries the document id
-        # because that is already how a re-upload finds the previous version.
-        doc = doc_id_of(selected_saga) if is_doc_saga(selected_saga) else None
-        episode_name = (
-            f"Document {doc}" if doc
-            else (f"Message from {agent_id} (by {username})" if agent_id
-                  else f"Message from {username}")
+        episodes = episodes_of(
+            group_id=group_id, agent_id=agent_id, message=message, saga_name=saga_name,
+            username=username, role=role,
+            reference_time=reference_time or datetime.now(timezone.utc),
         )
-        source_description = (
-            f"Document: {doc} (uploaded by {username})" if doc
-            else f"Added by developer: {username}"
-        )
-        # Split an oversized body rather than sending it whole. Extraction puts the entire
-        # episode in one prompt, and vLLM refuses the request outright once prompt + reserved
-        # output passes the model window ("This model's maximum context length is ...",
-        # HTTP 400) — which fails the job and dead-letters the caller's message. A KB document
-        # is already chunked at upload; a message arrives here unbounded, and an agent pasting
-        # a log or a transcript is exactly the case that overflows.
-        #
-        # chunk() is the KB splitter, reused: it cuts on paragraphs rather than mid-sentence
-        # and gives each part a breadcrumb, which matters more here than for a document —
-        # previous_episode_uuids=[] below means each part is extracted with no sight of the
-        # others, so without the breadcrumb part 3 names nothing an extractor can attach to.
-        parts = (
-            [body] if settings.max_episode_chars <= 0 or len(body) <= settings.max_episode_chars
-            else chunk(body, episode_name, settings.max_episode_chars)
-        )
-        if len(parts) > 1:
+        if len(episodes) > 1:
             logger.info(
                 "Episode split into %d parts (%d chars, limit %d)",
-                len(parts), len(body), settings.max_episode_chars,
+                len(episodes), len(message), settings.max_episode_chars,
                 extra={"job_id": job_id, "group_id": group_id},
             )
-        episode_time = reference_time or datetime.now(timezone.utc)
         project_id = project_of(group_id)
         await asyncio.to_thread(register_group, project_id, group_id)
         # Usage is counted per job through a context variable that the instrumented OpenAI
@@ -195,49 +251,16 @@ async def ingest_and_auto_process(
         touched: list[str] = []
         already_done, edges = await asyncio.to_thread(load_progress, job_id)
         try:
-            for index, part in enumerate(parts, start=1):
+            for index, episode in enumerate(episodes, start=1):
                 if index <= already_done:
                     continue
-                # agent_id is optional; without one the episode is simply attributed to the
-                # user, rather than reading "Message from None".
-                name = (
-                    episode_name if len(parts) == 1
-                    else f"{episode_name} (part {index}/{len(parts)})"
-                )
                 result = None
                 if started_before and index == already_done + 1:
                     result = await _left_behind(
-                        graphiti, selected_saga, group_id, name, part, episode_time
+                        graphiti, episode["saga"], group_id, episode["name"],
+                        episode["episode_body"], episode["reference_time"],
                     )
-                result = result or await graphiti.add_episode(
-                    name=name,
-                    episode_body=part,
-                    source=EpisodeType.text if doc else EpisodeType.message,
-                    source_description=source_description,
-                    reference_time=episode_time,
-                    group_id=group_id,
-                    saga=selected_saga,
-                    # Empty, not None. None makes graphiti fetch "context": the last
-                    # RELEVANT_SCHEMA_LIMIT (10) episodes in this group_id — and it does *not* pass
-                    # the saga down to retrieve_episodes, even though that function takes one. So the
-                    # window is the last 10 episodes of the whole group regardless of session, topic
-                    # or author, and those episodes are fed to entity extraction, to node dedup, and
-                    # to summarize_context, whose prompt asks an LLM to summarise one entity while
-                    # showing it all ten. Co-occurrence then becomes attribution: a person written
-                    # about in one session acquired an attribute discussed in an unrelated one, and
-                    # the wrong summary is persisted on the node, not just returned once.
-                    #
-                    # enforce_scope cannot catch this — the poisoned node carries the correct
-                    # group_id. It is contamination inside the boundary, not a leak across it.
-                    #
-                    # An empty list takes the get_by_uuids branch, whose WHERE uuid IN [] matches
-                    # nothing, so each episode is extracted on its own. That is what this service
-                    # already promises callers: add_memory's own contract is one self-contained fact
-                    # per call, "rather than relying on the surrounding conversation for context".
-                    # If multi-turn threading is ever wanted, patch retrieve_episodes to honour the
-                    # saga instead of widening this back to None.
-                    previous_episode_uuids=[],
-                )
+                result = result or await graphiti.add_episode(**episode)
                 # resolved + invalidated edges: everything this episode added or retired.
                 touched.extend(e.uuid for e in result.edges)
                 await asyncio.to_thread(
