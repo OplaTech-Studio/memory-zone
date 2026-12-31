@@ -11,9 +11,10 @@ An answer belongs to the exact question. If the graph has changed in between so 
 is compared with other facts, the question reads differently and is asked again. What ends up in
 the graph is therefore what a run without look-ahead would have asked for, too.
 
-To ask little in vain, a rehearsal goes in two steps. Which entities and facts a message holds does
-not depend on the graph, and is always asked. What they are to those in the graph is asked once no
-earlier message under way names one of the same entities.
+To ask little in vain, a rehearsal goes in two steps. Which entities and facts a message holds, and
+since when, does not depend on the graph, and is always asked. What they are to those in the graph
+is asked once no earlier message under way names one of the same entities, and only as long as
+enough of these answers turn out to be of use.
 
 A rehearsal can never harm its message: it writes nothing, its failure is not the job's, and what
 it leaves is thrown away with the job. Everything here runs on the event loop of the ingest worker.
@@ -29,7 +30,7 @@ from collections.abc import Callable
 
 from graphiti_core.nodes import EpisodicNode
 from graphiti_core.utils.datetime_utils import utc_now
-from graphiti_core.utils.maintenance.edge_operations import extract_edges
+from graphiti_core.utils.maintenance.edge_operations import _extract_edge_timestamps, extract_edges
 from graphiti_core.utils.maintenance.node_operations import extract_nodes
 
 from app.groups import project_of
@@ -40,6 +41,11 @@ logger = logging.getLogger(__name__)
 
 # Without rehearsals after the provider refused one: they are the first that can do without it.
 REST_SECONDS = 60
+# Comparing a message with the graph ahead of time is kept up while at least this share of the answers
+# is used, and otherwise tried again with every so many messages: where everything is about the same
+# things, each message changes what the next one is compared with.
+WORTH = 0.5
+TRY_AGAIN_AFTER = 10
 
 
 class _Ahead:
@@ -52,6 +58,7 @@ class _Ahead:
         self.rehearsal: asyncio.Task | None = None  # None while it is stored without one
         self.stored_now = False
         self.asked: list[str] = []
+        self.compared: list[str] = []  # the questions of the second step
 
 
 _rehearsed: contextvars.ContextVar[_Ahead | None] = contextvars.ContextVar("rehearsed", default=None)
@@ -76,6 +83,8 @@ class Lookahead:
         self._answers: dict[str, asyncio.Task] = {}
         self._moved = asyncio.Event()
         self._rest_until = 0.0
+        self._used = 1.0  # the share of the answers of the second step, the last ones count most
+        self._skipped = 0
         self._dry = copy.copy(graphiti)
         self._dry._process_episode_data = _save_nothing
         self._add_episode = graphiti.add_episode
@@ -98,6 +107,8 @@ class Lookahead:
                     task.add_done_callback(lambda t: self._keep_no_failure(key, t))
                     self._answers[key] = task
                     mine.asked.append(key)
+                    if once and mine.names is not None:
+                        mine.compared.append(key)
                 return await _answer(self._answers[key])
             answer = self._answers.pop(key, None) if once else self._answers.get(key)
             if answer is not None:
@@ -133,6 +144,7 @@ class Lookahead:
             if (task := self._answers.pop(key, None)) is not None:
                 task.cancel()
         ahead.asked.clear()
+        ahead.compared.clear()
 
     # ── Messages ────────────────────────────────────────────────────────────────────────
 
@@ -166,22 +178,27 @@ class Lookahead:
             self._wake()
             while self._waits(ahead):
                 await self._moved.wait()
-            await self._dry.add_episode(**episode)
+            if self._worth_comparing():
+                await self._dry.add_episode(**episode)
         except Exception as e:
             # Its answers too: one of them may be what it failed for.
             self._drop_answers(ahead)
             logger.info("A look-ahead ended early, its message is not touched: %s: %s", type(e).__name__, e)
 
     async def _extract(self, episode: dict) -> frozenset[str]:
-        """Ask what ``add_episode`` asks first, with the words it asks it in."""
+        """Ask what ``add_episode`` asks whatever the graph holds, with the words it asks it in:
+        which entities, which facts between them, and since when each fact is true."""
         node = EpisodicNode(
             name=episode["name"], group_id=episode["group_id"], labels=[], source=episode["source"],
             content=episode["episode_body"], source_description=episode["source_description"],
             created_at=utc_now(), valid_at=episode["reference_time"],
         )
         nodes, _ = await extract_nodes(self._dry.clients, node, [])
-        await extract_edges(
+        edges = await extract_edges(
             self._dry.clients, node, nodes, [], {("Entity", "Entity"): []}, episode["group_id"]
+        )
+        await asyncio.gather(
+            *(_extract_edge_timestamps(self._dry.llm_client, edge, node) for edge in edges)
         )
         return frozenset(" ".join(n.name.lower().split()) for n in nodes)
 
@@ -191,6 +208,13 @@ class Lookahead:
             and (other.names is None or other.names & ahead.names)
             for other in self._ahead.values()
         )
+
+    def _worth_comparing(self) -> bool:
+        if self._used >= WORTH or self._skipped >= TRY_AGAIN_AFTER:
+            self._skipped = 0
+            return True
+        self._skipped += 1
+        return False
 
     def _wake(self) -> None:
         self._moved.set()
@@ -209,6 +233,9 @@ class Lookahead:
         try:
             return await self._add_episode(**episode)
         finally:
+            if ahead.compared:
+                left = sum(key in self._answers for key in ahead.compared)
+                self._used += ((1 - left / len(ahead.compared)) - self._used) / 4
             self._forget(identity)
 
     def _forget(self, identity: tuple) -> None:

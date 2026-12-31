@@ -5,13 +5,14 @@ Pins:
 1. With look-ahead the graph ends up as without it, in the same order, and no question is asked
    twice when it is the same; the model is asked about several messages at a time.
 2. A message about the same entity waits for the one before it with what depends on the graph. An
-   answer to a question that has changed since is not used: the new question is asked.
+   answer to a question that has changed since is not used: the new question is asked. When that
+   happens all the time, no more is asked in vain.
 3. A rehearsal that fails harms nothing: no attempt is lost, nothing is in the ledger, and the
    provider is left alone for a while when it was the one that refused. An answer that made a
    rehearsal fail is not given to the message.
 4. A flush in between takes the answers with it, and its messages do not come into the graph.
 5. A stop ends the rehearsals and leaves their messages in the queue.
-6. The tokens of a rehearsal are counted for its project.
+6. The tokens of a rehearsal are counted for its project, also when several count at once.
 7. The parts of a long message are rehearsed as well.
 
 The worker, the queue and graphiti's extraction are real. What compares a message with the graph is
@@ -24,6 +25,7 @@ import os
 import re
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 os.environ.setdefault("NEO4J_PASSWORD", "x")
@@ -36,19 +38,20 @@ import openai  # noqa: E402
 from graphiti_core.nodes import EpisodicNode  # noqa: E402
 from graphiti_core.prompts.models import Message  # noqa: E402
 from graphiti_core.utils.datetime_utils import utc_now  # noqa: E402
-from graphiti_core.utils.maintenance.edge_operations import extract_edges  # noqa: E402
+from graphiti_core.utils.maintenance.edge_operations import _extract_edge_timestamps, extract_edges  # noqa: E402
 from graphiti_core.utils.maintenance.node_operations import extract_nodes  # noqa: E402
 
 from app import worker  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.models.database import (  # noqa: E402
-    Base, DBIngestionJob, DBProject, DBQueueItem, SessionLocal, engine,
+    Base, DBIngestionJob, DBProject, DBProjectTokenUsage, DBQueueItem, SessionLocal, engine,
 )
 from app.services import lookahead, memory_service  # noqa: E402
 from app.services.graphiti_service import job_token_usage  # noqa: E402
 from app.services.queue import INGEST, publish  # noqa: E402
 
 PAUSE = 0.05  # of the model
+COUNT_TOKENS = memory_service._add_project_tokens
 
 
 def _between(text: str, tag: str) -> str:
@@ -69,7 +72,8 @@ class Model:
             about = text
         else:
             kind = response_model.__name__
-            about = _between(text, "CURRENT MESSAGE" if kind == "ExtractedEntities" else "CURRENT_MESSAGE")
+            tag = {"ExtractedEntities": "CURRENT MESSAGE", "ExtractedEdges": "CURRENT_MESSAGE"}
+            about = _between(text, tag.get(kind, "FACT"))
         rehearsed = lookahead._rehearsed.get() is not None
         self.asked.append((kind, about, rehearsed))
         self.at_once += 1
@@ -89,7 +93,12 @@ class Model:
         if kind == "ExtractedEntities":
             return {"extracted_entities": [{"name": n, "entity_type_id": 0} for n in dict.fromkeys(names)]}
         if kind == "ExtractedEdges":
-            return {"edges": []}
+            if len(names) != 2:
+                return {"edges": []}
+            return {"edges": [{"source_entity_name": names[0], "target_entity_name": names[1],
+                               "relation_type": "MEETS", "fact": about}]}
+        if kind == "EdgeTimestamps":
+            return {"valid_at": None, "invalid_at": None}
         return {"over": re.findall(r"^- (.*)$", text, re.M)}
 
 
@@ -121,13 +130,15 @@ class Engine:
             source_description=e["source_description"], created_at=utc_now(), valid_at=e["reference_time"],
         )
         nodes, _ = await extract_nodes(self.clients, node, [])
-        await extract_edges(self.clients, node, nodes, [], {("Entity", "Entity"): []}, e["group_id"])
+        edges = await extract_edges(self.clients, node, nodes, [], {("Entity", "Entity"): []}, e["group_id"])
         await self.embedder.create(input_data=[node.content])
         facts = [f["text"] for f in self.graph if not f["over"] and self.related(f["text"], node.content)]
         verdict = await self.llm_client.generate_response(
             [Message(role="user", content="\n".join([node.content, *(f"- {f}" for f in facts)]))],
             response_model="Verdict",
         )
+        for edge in edges:
+            await _extract_edge_timestamps(self.llm_client, edge, node)
         await self._process_episode_data(node, verdict["over"])
         return SimpleNamespace(episode=node, edges=[])
 
@@ -226,7 +237,7 @@ def _ledger() -> list[tuple]:
 
 
 SLOW = ["Anna drinks tea", "Slowly Bert wakes", "Slowly Carla wakes", "Slowly Dora wakes"]
-APART = ["Anna drinks tea", "Bert plays chess", "Carla sings", "Dora runs", "Emil cooks", "Fritz paints"]
+APART = ["Anna drinks tea", "Bert plays chess", "Carla sings", "Dora runs", "Emil meets Gustav", "Fritz paints"]
 
 
 def check_same_graph() -> None:
@@ -257,6 +268,14 @@ def check_dependent_questions() -> None:
     changed = [t for k, t in ahead.questions() if k == "Verdict" and t.startswith("Bert")]
     assert changed == ["Bert drinks coffee", "Bert drinks coffee\n- Anna drinks tea"], changed
     assert set(plain.questions()) <= set(ahead.questions())
+
+    # Where each message changes what the next one meets, comparing ahead is given up, not the rest.
+    words = [f"Name{c} drinks {c}" for c in "abcdefghijklmnopqrst"]
+    plain, ahead = Run(0, by_word).digest(*words), Run(4, by_word).digest(*words)
+    assert plain.engine.graph == ahead.engine.graph
+    in_vain = len(ahead.questions()) - len(plain.questions())
+    assert 0 < in_vain <= 8, f"{in_vain} answers were of no use"
+    assert len([k for k, _ in ahead.questions(rehearsed=True) if k == "ExtractedEntities"]) == 19
     print("2 OK  what depends on an earlier message waits for it, and a changed question is asked anew")
 
 
@@ -364,8 +383,14 @@ def check_tokens() -> None:
         await run.stop()
 
     asyncio.run(main())
-    assert run.tokens == {"p1": 6 * 30, "p2": 2 * 30}, run.tokens
+    assert run.tokens == {"p1": 6 * 30 + 10, "p2": 2 * 30}, run.tokens
     assert run.questions(rehearsed=True)
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: COUNT_TOKENS("p1", 3, 1), range(200)))
+    with SessionLocal() as db:
+        spent = db.query(DBProjectTokenUsage).one()
+        assert (spent.input_tokens, spent.output_tokens) == (600, 200), (spent.input_tokens, spent.output_tokens)
     print("6 OK  the tokens of a rehearsal count for its project")
 
 

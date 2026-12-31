@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -20,27 +21,32 @@ from app.services.kb import chunk, doc_id_of, is_doc_saga
 logger = logging.getLogger(__name__)
 
 
+# The job of a project and the rehearsals of its next ones count for it at the same time.
+_counting = threading.Lock()
+
+
 def _add_project_tokens(project_id: str, input_delta: int, output_delta: int) -> None:
     """Accumulate a project's token spend in its own DB session (safe from a background task)."""
     if input_delta <= 0 and output_delta <= 0:
         return
     from app.models.database import DBProjectTokenUsage, SessionLocal
 
-    db = SessionLocal()
-    try:
-        row = db.query(DBProjectTokenUsage).filter(
-            DBProjectTokenUsage.project_id == project_id
-        ).first()
-        if row is None:
-            row = DBProjectTokenUsage(project_id=project_id, input_tokens=0, output_tokens=0)
-            db.add(row)
-        row.input_tokens += max(0, input_delta)
-        row.output_tokens += max(0, output_delta)
-        db.commit()
-    except Exception:
-        logger.exception("Failed to attribute tokens to project %s", project_id)
-    finally:
-        db.close()
+    with _counting:
+        db = SessionLocal()
+        try:
+            row = db.query(DBProjectTokenUsage).filter(
+                DBProjectTokenUsage.project_id == project_id
+            ).first()
+            if row is None:
+                row = DBProjectTokenUsage(project_id=project_id, input_tokens=0, output_tokens=0)
+                db.add(row)
+            row.input_tokens += max(0, input_delta)
+            row.output_tokens += max(0, output_delta)
+            db.commit()
+        except Exception:
+            logger.exception("Failed to attribute tokens to project %s", project_id)
+        finally:
+            db.close()
 
 
 def load_progress(job_id: str | None) -> tuple[int, list[str]]:
