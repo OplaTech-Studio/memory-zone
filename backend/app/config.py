@@ -156,6 +156,9 @@ class Settings(BaseSettings):
     # one at a time, in order. Each job makes many LLM calls, so raise this only as far as the
     # LLM endpoint's rate limit allows.
     ingest_concurrency: int = 2
+    # How many of the next messages are rehearsed while one is stored (services/lookahead.py), all
+    # projects together. Each asks the LLM several questions at a time, like a job. 0 turns it off.
+    ingest_lookahead: int = 4
 
     # ── Server ────────────────────────────────────────────────────────────
     host: str = "0.0.0.0"

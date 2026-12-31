@@ -20,6 +20,7 @@ meanwhile.
 import asyncio
 import datetime
 import hashlib
+import itertools
 import logging
 import threading
 import time
@@ -41,7 +42,8 @@ from app.services.fact_log import alog_edges, episode_edge_candidates
 from app.services.forgetting import remove_episode
 from app.services.graphiti_service import init_graphiti
 from app.services.kb import doc_id_of, is_doc_saga, sweep_saga
-from app.services.memory_service import ingest_and_auto_process, load_progress
+from app.services.lookahead import Lookahead
+from app.services.memory_service import episodes_of, ingest_and_auto_process, load_progress
 from app.services.queue import (
     COMMUNITIES,
     INGEST,
@@ -51,6 +53,7 @@ from app.services.queue import (
     next_item,
     postpone,
     release_waiting,
+    upcoming,
     wake,
 )
 
@@ -351,20 +354,24 @@ async def _run_job(graphiti, payload: dict) -> None:
     if kind == KB_DELETE:
         await _delete_doc(graphiti, payload)
         return
+    await ingest_and_auto_process(
+        graphiti, **_message(payload), job_id=payload["job_id"],
+        started_before=payload.get("started_before", False),
+    )
+
+
+def _message(payload: dict) -> dict:
     from app.groups import memory_group_id
 
-    await ingest_and_auto_process(
-        graphiti,
-        memory_group_id(payload["project_id"], payload["agent_id"]),
-        payload["agent_id"],
-        payload["message"],
-        payload["saga"],
-        payload["username"],
-        payload["role"],
+    return dict(
+        group_id=memory_group_id(payload["project_id"], payload["agent_id"]),
+        agent_id=payload["agent_id"],
+        message=payload["message"],
+        saga_name=payload["saga"],
+        username=payload["username"],
+        role=payload["role"],
         # When it was sent, not when it is ingested: a job can wait for days.
-        payload.get("reference_time") or payload.get("produced_at"),
-        payload["job_id"],
-        started_before=payload.get("started_before", False),
+        reference_time=payload.get("reference_time") or payload.get("produced_at"),
     )
 
 
@@ -586,6 +593,48 @@ async def handle_message(graphiti, payload: dict) -> str:
     return outcome
 
 
+# ── Look-ahead ──────────────────────────────────────────────────────────────────────────
+
+
+def _next_episodes(
+    running: list[tuple[int, dict]], projects: set[str], limit: int
+) -> tuple[list[tuple[tuple[int, int], dict]], set[int]]:
+    """What is stored next in ``projects``, in order and fairly between them: ``((row, part),
+    episode)``, the further parts of the running messages first. And the rows that still count."""
+    messages = [(i, p) for i, p in running if p["kind"] == INGEST]
+    ids = frozenset(i for i, _ in running)
+    lines = [upcoming(project, ids, limit) for project in sorted(projects)]
+    waiting = [
+        item for turn in itertools.zip_longest(*lines) for item in turn
+        if item is not None and not _is_stale(item[1])
+    ]
+    episodes = []
+    for item_id, payload in messages + waiting:
+        parts = list(enumerate(episodes_of(**_message(payload))))
+        if len(parts) > 1:
+            # Those that are stored, and of a running message the one that is being stored.
+            done = load_progress(payload["job_id"])[0] + (item_id in ids)
+            parts = parts[done:]
+        elif item_id in ids:
+            continue
+        episodes += (((item_id, part), episode) for part, episode in parts)
+    return episodes, {i for i, _ in messages + waiting}
+
+
+async def _look_ahead(ahead: Lookahead, running: list[tuple[int, dict]], allowed: bool) -> None:
+    projects = {p["project_id"] for _, p in running if p.get("project_id")} | ahead.projects
+    if not projects:
+        return
+    try:
+        episodes, alive = await asyncio.to_thread(
+            _next_episodes, running, projects, settings.ingest_lookahead * 2
+        )
+        ahead.prepare(episodes, alive, allowed)
+    except Exception:
+        # The messages themselves go on without it.
+        logger.exception("Could not look ahead")
+
+
 # ── The loops ───────────────────────────────────────────────────────────────────────────
 
 
@@ -603,8 +652,14 @@ async def _run(topic: str) -> None:
     graphiti = await init_graphiti(checks=False)
     limit = _concurrency(topic)
     logger.info("Worker ready: topic=%s concurrency=%d", topic, limit)
-    running: dict[asyncio.Task, tuple[int, str | None, str]] = {}
+    running: dict[asyncio.Task, tuple[int, dict]] = {}
     gate = _QuotaGate()
+    ahead = None
+    if topic == INGEST and settings.ingest_lookahead > 0:
+        ahead = Lookahead(
+            graphiti, settings.ingest_lookahead,
+            lambda e: _quota_error(e) is not None or _away_error(e) is not None,
+        )
 
     async def run_one(item_id: int, payload: dict) -> str:
         outcome = await handle_message(graphiti, payload)
@@ -618,11 +673,11 @@ async def _run(topic: str) -> None:
         while not _shutdown.is_set():
             wake[topic].clear()
             while len(running) < limit:
-                busy = frozenset(p for _, p, _ in running.values() if p)
-                ids = frozenset(i for i, _, _ in running.values())
+                busy = frozenset(p["project_id"] for _, p in running.values() if p.get("project_id"))
+                ids = frozenset(i for i, _ in running.values())
                 probe = gate.refused > 0
                 llm = not gate.closed and not (
-                    probe and any(kind != KB_DELETE for _, _, kind in running.values())
+                    probe and any(p["kind"] != KB_DELETE for _, p in running.values())
                 )
                 try:
                     item = await asyncio.to_thread(next_item, topic, busy, ids, llm, probe)
@@ -636,7 +691,9 @@ async def _run(topic: str) -> None:
                     break
                 item_id, payload = item
                 task = asyncio.create_task(run_one(item_id, payload))
-                running[task] = (item_id, payload.get("project_id"), payload["kind"])
+                running[task] = (item_id, payload)
+            if ahead is not None:
+                await _look_ahead(ahead, list(running.values()), gate.refused == 0)
             if running:
                 # Wake when a slot frees up, or poll for new work every 2s while all slots are
                 # not yet full (an insert also sets the event, but this loop cannot await a
@@ -645,7 +702,7 @@ async def _run(topic: str) -> None:
                     running, timeout=2.0, return_when=asyncio.FIRST_COMPLETED
                 )
                 for task in done:
-                    _, _, kind = running.pop(task)
+                    kind = running.pop(task)[1]["kind"]
                     if task.exception() is not None:
                         logger.error(
                             "Job runner crashed", exc_info=task.exception(),
@@ -657,9 +714,13 @@ async def _run(topic: str) -> None:
                 await asyncio.to_thread(wake[topic].wait, 2.0)
         # Shutting down: let jobs already started finish (or be abandoned with the process at
         # the join timeout; their rows survive and rerun on the next start).
+        if ahead is not None:
+            ahead.stop()
         if running:
             await asyncio.wait(running)
     finally:
+        if ahead is not None:
+            await ahead.close()
         await graphiti.close()
 
 

@@ -31,7 +31,7 @@ All backend suites and frontend checks run offline: no Neo4j, no LLM, no network
 
 ```sh
 cd backend
-for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words search_meaning returning work preflight misuse; do
+for t in contract groups logging bleed flush graph kb queue episode_split mcp_delete mcp_facts mcp_code clustering feed concurrency code code_graph code_kode reranker hooks eval search_words search_meaning returning work preflight misuse lookahead; do
   .venv/bin/python -m app.test_$t || exit 1
 done
 
@@ -73,7 +73,7 @@ backend/
     eval_benchmark.py    Offline & live Neo4j retrieval, reranking, and temporal eval harness
     models/              SQLAlchemy schema (SQLite, WAL) and Pydantic models
     routes/              memory, projects, graph, code, hooks, api_keys, auth, health
-    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, search_words, search_meaning, kb, queue, fact_log
+    services/            graphiti, memory, code_index, code_ast, code_graph, reranker, search_words, search_meaning, kb, queue, lookahead, fact_log
 frontend/src/
   app/                   App Router shell and design tokens
   components/            Dashboard views
@@ -97,6 +97,7 @@ frontend/src/
 
 - Memory is partitioned by `group_id`; code by `(repo_key, tree_id)`. Never write a mutation query that crosses them: flushing a project's memory must leave its code chunks alone, and deleting a checkout must leave facts alone. Cross-links between facts and code symbols/files are resolved dynamically at read time (`repo_key == project_id`).
 - Jobs of one project run one at a time, in order; different projects run in parallel up to `INGEST_CONCURRENCY`. `app.test_concurrency` pins this.
+- While a job is stored, the next messages of its project are rehearsed (`services/lookahead.py`, up to `INGEST_LOOKAHEAD` at once): the same `add_episode` on a copy that saves nothing, for the model's answers alone. The rule above stays true, as only the real run writes, and an answer is used only for exactly the question that was asked. A rehearsal must never write, never touch the ledger or the queue, and never cost its job an attempt. There is none while the provider refuses. `app.test_lookahead` pins this.
 - What came first is told by the rows and never by a clock, which can be set back. A flush takes the queued rows of its project along, and the worker drops a job whose row is gone. A chunk carries the version of its document, and waits while a removal of that document is queued before it. That version (`kb_documents.updated_at`) is a time only in form: it is later than every job of the versions before, and no job is recorded as started before it was queued, so the jobs from it on are those of this version. Only jobs without `by_row`, queued by an older version, go by their times.
 - The process may be killed at any line. The queue rows of a document are committed together with the document's own rows (`publish(payload, db)`), and an attempt that is not the first asks the graph whether the one before it had stored the episode (`memory_service._left_behind`). `app.test_queue` pins both.
 - A `job_id` belongs to the project that sent it. When another project has used the same one, the job gets an id made of both, and the answer names it (`queue.enqueue_once`). A flush forgets its jobs for good: nothing writes a ledger row for a job whose row is gone.

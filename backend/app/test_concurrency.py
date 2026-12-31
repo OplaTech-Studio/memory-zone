@@ -26,6 +26,7 @@ from types import SimpleNamespace
 os.environ.setdefault("NEO4J_PASSWORD", "x")
 os.environ.setdefault("ADMIN_PASSWORD", "x")
 os.environ.setdefault("JWT_SECRET_KEY", "t" * 32)
+os.environ["INGEST_LOOKAHEAD"] = "0"  # has a suite of its own, app.test_lookahead
 DB_PATH = os.path.join(tempfile.mkdtemp(), "concurrency.db")
 os.environ["DATABASE_URL"] = f"sqlite:///{DB_PATH}"
 

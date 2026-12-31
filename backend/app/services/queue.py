@@ -166,6 +166,15 @@ async def publish_once(payload: dict) -> tuple[str, str | None]:
     return await asyncio.to_thread(enqueue_once, _complete(payload))
 
 
+def _removal_first():
+    """Whether a removal of the document that a row belongs to is queued before it."""
+    removal = aliased(DBQueueItem)
+    return select(removal.id).where(
+        removal.kind == KB_DELETE, removal.saga == DBQueueItem.saga,
+        removal.project_id == DBQueueItem.project_id, removal.id < DBQueueItem.id,
+    ).exists()
+
+
 def next_item(
     topic: str,
     busy_projects: frozenset[str] = frozenset(),
@@ -184,18 +193,13 @@ def next_item(
     was not tried for the longest time, so that a job the provider refuses for its own sake is
     not the only one ever tried."""
     global _last_id
-    removal = aliased(DBQueueItem)
-    removal_first = select(removal.id).where(
-        removal.kind == KB_DELETE, removal.saga == DBQueueItem.saga,
-        removal.project_id == DBQueueItem.project_id, removal.id < DBQueueItem.id,
-    ).exists()
     db = SessionLocal()
     try:
         while True:
             query = db.query(DBQueueItem).filter(
                 DBQueueItem.topic == topic,
                 (DBQueueItem.not_before.is_(None)) | (DBQueueItem.not_before <= utcnow()),
-                ~removal_first,
+                ~_removal_first(),
             )
             if not llm:
                 query = query.filter(DBQueueItem.kind == KB_DELETE)
@@ -221,6 +225,26 @@ def next_item(
                 logger.exception("Dropping undecodable queue row %s", row.id)
                 db.delete(row)
                 db.commit()
+    finally:
+        db.close()
+
+
+def upcoming(project_id: str, running_ids: frozenset[int], limit: int) -> list[tuple[int, dict]]:
+    """The messages of a project that ``next_item`` would give out next, for the look-ahead."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(DBQueueItem)
+            .filter(
+                DBQueueItem.topic == INGEST, DBQueueItem.kind == INGEST,
+                DBQueueItem.project_id == project_id, DBQueueItem.id.notin_(running_ids),
+                (DBQueueItem.not_before.is_(None)) | (DBQueueItem.not_before <= utcnow()),
+                ~_removal_first(),
+            )
+            .order_by(DBQueueItem.id)
+            .limit(limit)
+        )
+        return [(row.id, {**decode(row.payload), "queue_id": row.id}) for row in rows]
     finally:
         db.close()
 
