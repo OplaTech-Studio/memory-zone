@@ -376,7 +376,11 @@ def check_tokens() -> None:
     run = Run(4)
 
     async def main():
-        await run.send(*APART)
+        await run.send(*APART[:3])
+        with SessionLocal() as db:  # a row that nobody can read is in nobody's way
+            db.add(DBQueueItem(topic=INGEST, kind=INGEST, project_id="p1", payload="{"))
+            db.commit()
+        await run.send(*APART[3:])
         await run.send("Gerd swims", "Hanna reads", project="p2")
         run.start()
         await run.until(lambda: _waiting() == 0)

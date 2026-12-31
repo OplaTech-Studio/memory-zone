@@ -244,7 +244,13 @@ def upcoming(project_id: str, running_ids: frozenset[int], limit: int) -> list[t
             .order_by(DBQueueItem.id)
             .limit(limit)
         )
-        return [(row.id, {**decode(row.payload), "queue_id": row.id}) for row in rows]
+        items = []
+        for row in rows:
+            try:
+                items.append((row.id, {**decode(row.payload), "queue_id": row.id}))
+            except Exception:
+                pass  # ``next_item`` drops it when it gets there
+        return items
     finally:
         db.close()
 
