@@ -657,6 +657,10 @@ def _record_commit(
     return {"status": "error", "code": st_code, "detail": res}
 
 
+# How many of the newest facts a session begins with.
+NEWEST_FACTS = 12
+
+
 def handle_claude_session_start(
     stdin_text: str,
     cfg_loader: Callable[[Path, str], dict[str, str]] = load_config,
@@ -671,7 +675,8 @@ def handle_claude_session_start(
 
     cwd = Path(payload.get("cwd") or os.getcwd())
     event_name = payload.get("hook_event_name") or "SessionStart"
-    query = (payload.get("prompt") or "").strip() or (
+    prompt = (payload.get("prompt") or "").strip()
+    query = prompt or (
         f"Active architecture decisions, constraints, and recent changes in {cwd.name}"
     )
     cfg = cfg_loader(cwd, "")
@@ -688,6 +693,8 @@ def handle_claude_session_start(
             "max_tokens": 1800,
             "include_code": True,
             "tree_id": cfg["tree_id"],
+            # Without a question what was learned last counts, and not what is like the sentence above.
+            **({} if prompt else {"recent": NEWEST_FACTS}),
         },
         timeout,
     )

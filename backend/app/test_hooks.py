@@ -652,9 +652,12 @@ def check_claude_code_hooks() -> None:
             "tree_id": "a" * 32,
         }
 
+    asked: list[dict] = []
+
     def ok_transport(_m: str, url: str, _h: dict, payload: dict | None, _t: float):
         if url.endswith("/memory/context"):
             assert payload["include_code"] is True
+            asked.append(payload)
             return 200, {
                 "context": "<FACTS>[{\"fact\": \"Use ~/.kode/.env\"}]</FACTS>",
                 "budget": {"assembled_items": 1},
@@ -668,6 +671,13 @@ def check_claude_code_hooks() -> None:
     )
     parsed = json.loads(out_json)
     assert "Use ~/.kode/.env" in parsed["hookSpecificOutput"]["additionalContext"], parsed
+    # A session begins with what was learned last; a prompt is a question and has none of it.
+    hook.handle_claude_session_start(
+        json.dumps({"cwd": "/tmp/kode", "hook_event_name": "UserPromptSubmit", "prompt": "who pays"}),
+        cfg_loader=fake_cfg,
+        transport=ok_transport,
+    )
+    assert asked[0]["recent"] == hook.NEWEST_FACTS and "recent" not in asked[1], asked
 
     # Offline / timeout transport fails open with empty stdout instead of crashing Claude Code.
     def dead_transport(*_a):

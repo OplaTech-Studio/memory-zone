@@ -53,6 +53,9 @@ class RetrieveContextRequest(BaseModel):
     include_code: bool = True
     tree_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     code_limit: int = Field(default=4, ge=1, le=10)
+    # /memory/context puts this many of the newest facts that still hold before those that match.
+    # A session that begins has no question yet, and what is like a made-up one is often nothing.
+    recent: int = Field(default=0, ge=0, le=50)
 
 
 class SearchRequest(RetrieveContextRequest):

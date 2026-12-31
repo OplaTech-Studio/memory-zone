@@ -312,7 +312,7 @@ curl -fsSL http://localhost:8080/hooks/mz_auto_hook.py -o ~/.local/bin/mz_auto_h
 python3 ~/.local/bin/mz_auto_hook.py install-git --project-id my-project
 ```
 
-For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionStart` injects the project context; `Stop` saves the turn after redacting secrets. Both fail open when the server is down.
+For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionStart` injects the newest facts that still hold, what matches the project and its code; `Stop` saves the turn after redacting secrets. Both fail open when the server is down.
 
 ```json
 {
@@ -341,7 +341,7 @@ For Claude Code, add the session hooks to `~/.claude/settings.json`. `SessionSta
 
 ### Skills
 
-The server also offers two workflows over these tools through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview). In Claude Code they are commands; which plans and versions have them is in [its documentation](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). A client without the extension still gets the tools and the server's instructions.
+The server also offers two workflows over these tools through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview). In Claude Code they are commands; which plans and versions have them is in [its documentation](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). On a Team or Enterprise plan an administrator turns them on for a server added like this one with `"disableDirectMcpSkills": false` in the managed settings; the switch for connectors on claude.ai does not reach it. A client without the extension still gets the tools and the server's instructions.
 
 | Skill | What it does |
 |---|---|

@@ -124,6 +124,10 @@ class FakeGraph:
             edge.invalid_at, edge.expired_at = kw["ended"], kw["learned"]
             self.invalidated.append(kw["reason"])
             rows = []
+        elif query in (memory_routes._NEWEST_STORED, memory_routes._NEWEST_FACTS):
+            holds = [e for e in self.edge_map.values() if e.group_id in kw["group_ids"] and not e.expired_at
+                     and not (e.invalid_at and e.invalid_at <= kw["now"])]
+            rows = [{"uuid": e.uuid} for e in sorted(holds, key=lambda e: e.created_at, reverse=True)[:kw["limit"]]]
         elif query is forgetting._ENDS:
             rows = []  # the entities here have no summaries
         elif query is facts_service._ORIGINS:
@@ -439,6 +443,13 @@ def check_search(facts: dict) -> None:
          json={"project_id": "p1", "query": "which card provider", "min_score": 0.5})
     context = call("POST", "/memory/context", 200, json={"project_id": "p1", "query": "cards"})
     assert context["words_only"] is True and live["fact"] in context["context"], context
+    ask = {"project_id": "p1", "query": "nothing is like this", "recent": 50}
+    begun = call("POST", "/memory/context", 200, json=ask)["context"]
+    held = [e for e in G.edge_map.values() if e.group_id == "p1" and not e.expired_at]
+    held = [e.fact for e in sorted(held, key=lambda e: e.created_at, reverse=True)]
+    told = [f["fact"] for f in json.loads(begun.split("<FACTS>")[1].split("</FACTS>")[0])]
+    assert held and told[:len(held)] == held, (held, told)
+    assert len(told) == len(set(told)), told
     G.embedder_down = False
     assert methods[0] == ["bm25", "cosine_similarity"], methods[0]
     assert "words_only" not in search(), "said although the embedder works"

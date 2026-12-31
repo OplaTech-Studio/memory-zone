@@ -817,6 +817,38 @@ async def _gather_code_context(
         return []
 
 
+_HOLDS = "e.expired_at IS NULL AND (e.invalid_at IS NULL OR e.invalid_at > $now)"
+
+# Those that somebody stored as a fact: each has an episode of its own, see ``store_facts``. Of
+# the newest episodes only some lead to a fact that still holds, so more are looked at.
+_NEWEST_STORED = f"""
+MATCH (ep:Episodic) WHERE ep.group_id IN $group_ids AND ep.name STARTS WITH 'Fact from '
+WITH ep ORDER BY ep.created_at DESC LIMIT 5 * $limit
+UNWIND ep.entity_edges AS id
+MATCH ()-[e:RELATES_TO {{uuid: id}}]->() WHERE {_HOLDS}
+RETURN DISTINCT e.uuid AS uuid, e.created_at AS at ORDER BY at DESC, uuid LIMIT $limit
+"""
+
+_NEWEST_FACTS = f"""
+MATCH ()-[e:RELATES_TO]->() WHERE e.group_id IN $group_ids AND {_HOLDS}
+RETURN e.uuid AS uuid ORDER BY e.created_at DESC, uuid LIMIT $limit
+"""
+
+
+async def _newest_facts(graphiti: Graphiti, group_ids: list[str], limit: int) -> list:
+    """The facts that were learned last and still hold. Those that somebody stored come first: a
+    day of conversation gives dozens of facts, and a decision must not get lost behind them."""
+    asked = {"group_ids": group_ids, "limit": limit, "now": datetime.now(timezone.utc)}
+    order: dict[str, None] = {}
+    for query in (_NEWEST_STORED, _NEWEST_FACTS):
+        if len(order) < limit:
+            found = await graphiti.driver.execute_query(query, **asked)
+            order.update(dict.fromkeys(r["uuid"] for r in found.records))
+    wanted = list(order)[:limit]
+    edges = {e.uuid: e for e in await graphiti.edges.entity.get_by_uuids(wanted)} if wanted else {}
+    return [edges[u] for u in wanted if u in edges]
+
+
 @router.post("/memory/context")
 async def get_context(
     req: RetrieveContextRequest,
@@ -856,6 +888,13 @@ async def get_context(
                 enforce_scope(getattr(results, field), req.project_id, f"/memory/context {field}"),
             )
         results.edges = await reranker.rerank_memory_edges(req.query, results.edges)
+        if req.recent and not date_scoped:
+            newest = enforce_scope(
+                await _newest_facts(graphiti, group_ids, req.recent),
+                req.project_id, "/memory/context newest",
+            )
+            known = {e.uuid for e in newest}
+            results.edges = newest + [e for e in results.edges if e.uuid not in known]
         authors = await _fact_authors(graphiti, results.edges, req.project_id)
         # Code chunks represent a checkout snapshot rather than dated events, so date-scoped
         # historical queries stick strictly to dated <FACTS>/<EPISODES>.

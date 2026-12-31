@@ -41,6 +41,7 @@ from app.auth import hash_api_key  # noqa: E402
 from app.groups import register_group  # noqa: E402
 from app.main import api, seed_defaults  # noqa: E402
 from app.models.database import DBAPIKey, DBIngestionJob, DBProject, SessionLocal, init_db  # noqa: E402
+from app.routes import memory as memory_routes  # noqa: E402
 from app.services import code_graph  # noqa: E402
 from app.services.facts import episode_id  # noqa: E402
 from app.services.memory_service import ingest_and_auto_process, load_progress  # noqa: E402
@@ -286,6 +287,23 @@ async def main() -> None:
         r = await client.post("/memory/context", json={"project_id": P1, "query": "fixQueue"})
         assert r.status_code == 200 and "Hàng đợi lỗi" in r.json()["context"], r.text
         assert (await search("elsewhere"))["raw_edges"] == [], "found in another project"
+        begun = {"project_id": P1, "query": "zzz", "recent": 1, "include_code": False}
+        r = await client.post("/memory/context", json=begun)
+        assert "Hàng đợi lỗi" in r.json()["context"], "not the newest fact at the start of a session"
+        # What a conversation gave later does not push a stored fact out.
+        await g.driver.execute_query(
+            "MATCH (a:Entity {group_id: $g}) WITH a LIMIT 1 UNWIND range(1, 5) AS n "
+            "CREATE (a)-[:RELATES_TO {uuid: 'talk-' + n, group_id: $g, name: 'X', fact: 'talk ' + n, episodes: [], "
+            "created_at: datetime() + duration({seconds: n}), valid_at: datetime(), fact_embedding: $v}]->(a)",
+            g=P1, v=emb.vector("talk"))
+        newest = await memory_routes._newest_facts(g, [P1], 50)
+        talk = [n for n, e in enumerate(newest) if e.uuid.startswith("talk-")]
+        assert talk == list(range(len(newest) - 5, len(newest))) and talk[0] > 0, [e.fact for e in newest]
+        assert newest[talk[0]].fact == "talk 5" and not any(e.expired_at for e in newest), newest
+        stored = [e.created_at for e in newest[:talk[0]]]
+        assert stored == sorted(stored, reverse=True), stored
+        assert len(await memory_routes._newest_facts(g, [P1], 1)) == 1
+        await g.driver.execute_query("MATCH ()-[e:RELATES_TO]->() WHERE e.uuid STARTS WITH 'talk-' DELETE e")
         emb.down = False
         body = await search("hang doi", search_type="hybrid")
         assert [c["name"] for c in body["communities"]] == ["Hàng đợi và worker"], body["communities"]
